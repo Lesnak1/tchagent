@@ -14,6 +14,7 @@
     "flop-testnet:faucet": "tsx --env-file=.env.local scripts/flop-testnet-agent.ts --faucet",
     "flop-testnet:reconcile": "tsx --env-file=.env.local scripts/flop-testnet-agent.ts --faucet --reconcile",
     "flop-testnet:spend": "tsx --env-file=.env.local scripts/flop-testnet-agent.ts --spend",
+    "flop-testnet:refund": "tsx --env-file=.env.local scripts/flop-testnet-agent.ts --refund",
     "flop-testnet:run": "tsx --env-file=.env.local scripts/flop-testnet-agent.ts --run"
   },
   "dependencies": {

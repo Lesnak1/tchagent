@@ -3,6 +3,7 @@ import {
   claimDailyFaucet,
   getFlopNetworkConfig,
   probeTestnetHealth,
+  refundExpiredChannel,
   spendTestnetCompute,
 } from '../lib/flop-testnet';
 
@@ -15,13 +16,16 @@ function parseArgs(argv: string[]) {
     return idx >= 0 ? argv[idx + 1] : undefined;
   };
 
+  const refundChannelId = getValue('--refund');
   const mode = flags.has('--doctor')
     ? 'doctor'
-    : flags.has('--faucet') || flags.has('--reconcile')
-      ? 'faucet'
-      : flags.has('--spend')
-        ? 'spend'
-        : 'run';
+    : refundChannelId
+      ? 'refund'
+      : flags.has('--faucet') || flags.has('--reconcile')
+        ? 'faucet'
+        : flags.has('--spend')
+          ? 'spend'
+          : 'run';
 
   const rawVia = getValue('--via');
   const via: 'auto' | 'offer' | 'force' | undefined =
@@ -30,6 +34,7 @@ function parseArgs(argv: string[]) {
 
   return {
     mode,
+    refundChannelId,
     allowDevnetProbe: flags.has('--probe-devnet'),
     viaTechnocoreBot: flags.has('--via-bot'),
     reconcileUnknown: flags.has('--reconcile'),
@@ -58,6 +63,16 @@ async function main() {
     await probeTestnetHealth(seedHex, config, {
       allowDevnetProbe: args.allowDevnetProbe,
     });
+    return;
+  }
+
+  if (args.mode === 'refund' && args.refundChannelId) {
+    console.log(`Refunding expired channel ${args.refundChannelId} on ${config.network}...`);
+    const refundRes = await refundExpiredChannel(seedHex, config, args.refundChannelId);
+    console.log('Refund result:', JSON.stringify(refundRes, null, 2));
+    if (!refundRes.refunded) {
+      process.exit(1);
+    }
     return;
   }
 

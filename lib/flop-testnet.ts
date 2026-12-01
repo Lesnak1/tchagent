@@ -1279,6 +1279,152 @@ export async function claimDailyFaucet(
   };
 }
 
+function formatErrorCauseChain(err: unknown, depth = 0): string[] {
+  if (!err || depth > 4) return [];
+  const out: string[] = [];
+  if (err instanceof AggregateError) {
+    for (const sub of err.errors) {
+      out.push(...formatErrorCauseChain(sub, depth + 1));
+    }
+  }
+  if (err instanceof Error) {
+    if (depth > 0) {
+      out.push(err.message);
+    }
+    if ('cause' in err && err.cause) {
+      out.push(...formatErrorCauseChain(err.cause, depth + 1));
+    }
+  } else if (depth > 0) {
+    out.push(String(err));
+  }
+  return out;
+}
+
+/**
+ * Refunds an expired open ComputeChannel (`block > openedAt + maxDuration`)
+ * via `computeChannel.timeout(channelId)` or an expired forceOpen (`PendingAck`)
+ * via `computeChannel.expireForceOpen(channelId)`.
+ */
+export async function refundExpiredChannel(
+  seedHex: string,
+  config: FlopTestnetEnvConfig,
+  channelIdHex: string
+): Promise<{ refunded: boolean; action: string; details: Record<string, unknown> }> {
+  const normalized = channelIdHex.trim();
+  if (!/^0x[0-9a-fA-F]{64}$/.test(normalized)) {
+    return {
+      refunded: false,
+      action: 'invalid',
+      details: { reason: `Invalid 32-byte hex channelId: ${channelIdHex}` },
+    };
+  }
+
+  const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
+  const api = await connectFlopApi(config.rpcUrl, undefined, {
+    expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+    timeoutMs: 30_000,
+  });
+
+  try {
+    const finHead = await api.rpc.chain.getFinalizedHead();
+    const [at, header] = await Promise.all([
+      api.at(finHead),
+      api.rpc.chain.getHeader(finHead),
+    ]);
+    const finalizedBlock = BigInt(header.number.toString());
+    const raw = await at.query.computeChannel.channels(normalized);
+    const channelOpt = raw as unknown as {
+      isSome?: boolean;
+      unwrap: () => {
+        state: { type: string };
+        openedAt: { toString(): string };
+        escrow: { toString(): string };
+        sla: { maxDuration: { toString(): string } };
+      };
+    };
+
+    if (!channelOpt.isSome) {
+      return {
+        refunded: false,
+        action: 'missing',
+        details: { channelId: normalized, finalizedBlock: finalizedBlock.toString(), reason: 'Channel not found in finalized state.' },
+      };
+    }
+
+    const c = channelOpt.unwrap();
+    const stateType = c.state.type;
+    const openedAt = BigInt(c.openedAt.toString());
+    const maxDuration = BigInt(c.sla.maxDuration.toString());
+    const escrowRaw = BigInt(c.escrow.toString());
+    const timeoutBlock = openedAt + maxDuration;
+
+    if (stateType === 'Closed') {
+      return {
+        refunded: false,
+        action: 'already_closed',
+        details: { channelId: normalized, state: stateType, finalizedBlock: finalizedBlock.toString() },
+      };
+    }
+
+    if (stateType === 'Open') {
+      if (finalizedBlock <= timeoutBlock) {
+        return {
+          refunded: false,
+          action: 'not_expired_yet',
+          details: {
+            channelId: normalized,
+            state: stateType,
+            finalizedBlock: finalizedBlock.toString(),
+            timeoutBlock: timeoutBlock.toString(),
+            blocksRemaining: (timeoutBlock - finalizedBlock + 1n).toString(),
+          },
+        };
+      }
+      const tx = api.tx.computeChannel.timeout(normalized);
+      const txHash = await new Promise<string>((resolve, reject) => {
+        let unsub: (() => void) | undefined;
+        tx.signAndSend(identity.pair, (res) => {
+          if (res.dispatchError) {
+            unsub?.();
+            reject(new Error(`computeChannel.timeout dispatchError: ${res.dispatchError.toString()}`));
+            return;
+          }
+          if (res.status.isFinalized) {
+            unsub?.();
+            resolve(tx.hash.toHex());
+          }
+        })
+          .then((u) => {
+            unsub = u;
+          })
+          .catch(reject);
+      });
+      return {
+        refunded: true,
+        action: 'timeout',
+        details: {
+          channelId: normalized,
+          escrowFlop: formatFlop(escrowRaw),
+          txHash,
+          finalizedBlock: finalizedBlock.toString(),
+        },
+      };
+    }
+
+    return {
+      refunded: false,
+      action: 'unsupported_state',
+      details: {
+        channelId: normalized,
+        state: stateType,
+        finalizedBlock: finalizedBlock.toString(),
+      },
+    };
+  } finally {
+    await api.disconnect();
+  }
+}
+
 /**
  * Executes a genuine organic inference session and settles spend through
  * either an on-chain direct compute channel (`runDirectSession` on
@@ -1415,7 +1561,7 @@ export async function spendTestnetCompute(
         };
       }
 
-      const via = options.via ?? 'auto';
+      const via = options.via ?? 'offer';
       console.log(
         `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens} via=${via}`
       );
@@ -1437,10 +1583,19 @@ export async function spendTestnetCompute(
             { role: 'system', content: taskSpec.systemPrompt },
             { role: 'user', content: taskSpec.turns[0] },
           ],
+          beforeOpen: async (method) => {
+            console.log(`[direct-channel] Submitting on-chain ${method}...`);
+          },
+          onVerified: async (turn) => {
+            console.log(
+              `[direct-channel] Verified inference turn #${turn.turnIndex} (gN=${turn.gN.toString()}); requesting cooperative settlement...`
+            );
+          },
         });
       } catch (err: unknown) {
         const diagnostics = getDirectSessionDiagnostics(err);
         const errMsg = err instanceof Error ? err.message : String(err);
+        const causes = formatErrorCauseChain(err);
         const channelIdBytes =
           err && typeof err === 'object' && 'channelId' in err && err.channelId instanceof Uint8Array
             ? err.channelId
@@ -1450,6 +1605,7 @@ export async function spendTestnetCompute(
           rail: 'direct-compute-channel',
           details: {
             reason: errMsg,
+            ...(causes.length > 0 ? { causes } : {}),
             miner: targetMiner,
             endpoint: targetEndpoint,
             model: targetModel,
