@@ -3,6 +3,10 @@
     {
       "path": "/api/cron",
       "schedule": "0 12 */3 * *"
+    },
+    {
+      "path": "/api/faucet-cron",
+      "schedule": "0 9 * * *"
     }
   ]
 }

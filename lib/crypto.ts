@@ -193,6 +193,41 @@ export function signChallengeBytes(
 }
 
 /**
+ * Derives a Substrate SS58 address (default prefix 42 for FLOP Network) directly
+ * from a 32-byte Ed25519 private seed using pure JS + Node blake2b512 (no WASM).
+ */
+export function seedToSs58(
+  seedHex: string,
+  ss58Format = 42
+): { ss58Address: string; did: string; publicKey: Uint8Array; seedBytes: Uint8Array } {
+  const { did, publicKey, seedBytes } = seedToDid(seedHex);
+  const prefix = Uint8Array.from([ss58Format & 0x3f]);
+  const checksumInput = Buffer.concat([Buffer.from("SS58PRE"), prefix, publicKey]);
+  const hash = crypto.createHash("blake2b512").update(checksumInput).digest();
+  const ss58Address = b58encode(Buffer.concat([prefix, publicKey, hash.subarray(0, 2)]));
+  return { ss58Address, did, publicKey, seedBytes };
+}
+
+/**
+ * Signs a canonical FLOP Testnet agent faucet claim message:
+ * `flop-faucet-agent/v1|<genesisHash>|<ss58Address>|<nonce>`
+ */
+export function signTestnetFaucetClaim(
+  seedHex: string,
+  genesisHash: string,
+  ss58Address: string,
+  nonce: string
+): { signature: string; message: string } {
+  const { seedBytes } = seedToDid(seedHex);
+  const message = `flop-faucet-agent/v1|${genesisHash}|${ss58Address}|${nonce}`;
+  const sigBytes = ed25519.sign(new TextEncoder().encode(message), seedBytes);
+  return {
+    signature: `0x${Buffer.from(sigBytes).toString("hex")}`,
+    message,
+  };
+}
+
+/**
  * Generates an HTLC secret preimage (32 bytes) and its SHA-256 hash.
  */
 export function createHtlcLock(): { secret: string; hash: string } {

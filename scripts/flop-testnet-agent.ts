@@ -4,6 +4,7 @@ import {
   getFlopNetworkConfig,
   probeTestnetHealth,
   refundExpiredChannel,
+  runAutonomousTestnetCycle,
   spendTestnetCompute,
 } from '../lib/flop-testnet';
 
@@ -19,13 +20,15 @@ function parseArgs(argv: string[]) {
   const refundChannelId = getValue('--refund');
   const mode = flags.has('--doctor')
     ? 'doctor'
-    : refundChannelId
-      ? 'refund'
-      : flags.has('--faucet') || flags.has('--reconcile')
-        ? 'faucet'
-        : flags.has('--spend')
-          ? 'spend'
-          : 'run';
+    : flags.has('--cycle')
+      ? 'cycle'
+      : refundChannelId
+        ? 'refund'
+        : flags.has('--faucet') || flags.has('--reconcile')
+          ? 'faucet'
+          : flags.has('--spend')
+            ? 'spend'
+            : 'run';
 
   const rawVia = getValue('--via');
   const via: 'auto' | 'offer' | 'force' | undefined =
@@ -69,6 +72,24 @@ async function main() {
     await probeTestnetHealth(seedHex, config, {
       allowDevnetProbe: args.allowDevnetProbe,
     });
+    return;
+  }
+
+  if (args.mode === 'cycle') {
+    const cycleRes = await runAutonomousTestnetCycle(seedHex, config, {
+      maxAutoEscrowFlop: args.maxAutoEscrowFlop,
+      maxTokens: args.maxTokens,
+      skipFaucet: process.argv.includes('--skip-faucet'),
+      skipSpend: process.argv.includes('--skip-spend'),
+    });
+    console.log(
+      'Cycle result:',
+      JSON.stringify(
+        cycleRes,
+        (_key, value) => (typeof value === 'bigint' ? value.toString() : value),
+        2
+      )
+    );
     return;
   }
 

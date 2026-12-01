@@ -30,6 +30,11 @@ import {
   signChallengeBytes,
   verifyRoomMessage,
 } from './crypto';
+import {
+  fetchOnchainAccountChannels,
+  fetchOnchainAccountVouchers,
+  fetchOnchainFaucetCooldown,
+} from './flop-serverless';
 import { type FlopModelInfo, getLiveFlopModels } from './flop';
 import { DEFAULT_TECHNOCORE_URL, getRoomHealth, postSignedTechnocoreMessage } from './technocore';
 
@@ -1314,6 +1319,21 @@ export async function claimDailyFaucet(
           reason: `Agent faucet not open (${healthRes.error ?? `HTTP ${healthRes.status}`}, faucet=${faucetStatus}, signer=${String(signerOk)}, indexer=${String(indexerOk)}). Aborted before signing.`,
         };
       }
+
+      // Stateless on-chain 24h cooldown check (protects ephemeral CI/serverless runners)
+      const onchainCooldown = await fetchOnchainFaucetCooldown(
+        config.explorerUrl,
+        identity.ss58Address,
+        limitsRes.data?.faucet?.signer
+      );
+      if (onchainCooldown.inCooldown) {
+        return {
+          claimed: false,
+          outcome: 'cooldown',
+          txHash: onchainCooldown.lastGrantTxHash,
+          reason: `Already funded on-chain within 24h (${onchainCooldown.hoursRemaining ?? 0}h remaining, lastGrant=${onchainCooldown.lastGrantAt ?? 'n/a'}).`,
+        };
+      }
     }
 
     const res = await claimTestnetAgentFunds(identity.ss58Address, {
@@ -1528,6 +1548,7 @@ export async function spendTestnetCompute(
     indexerUrl?: string;
     maxTokens?: number;
     via?: 'auto' | 'offer' | 'force';
+    extraAvoidMiners?: string[];
   } = {}
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
@@ -1609,10 +1630,15 @@ export async function spendTestnetCompute(
       let targetEndpoint = explicitMinerUrl;
       let targetModel = options.modelId;
 
-      const recentMiners = (state.completedSessions ?? [])
-        .slice(-2)
-        .map((s) => s.miner)
-        .filter((m): m is string => typeof m === 'string' && m.length > 0);
+      const recentMiners = Array.from(
+        new Set([
+          ...(options.extraAvoidMiners ?? []),
+          ...(state.completedSessions ?? [])
+            .slice(-2)
+            .map((s) => s.miner)
+            .filter((m): m is string => typeof m === 'string' && m.length > 0),
+        ])
+      );
 
       if (!targetMiner || !targetEndpoint || !targetModel) {
         if (!indexerUrl) {
@@ -1891,5 +1917,143 @@ export async function spendTestnetCompute(
     details: {
       reason: 'No active gateway models, FLOP_MINER_URL, or FLOP_API_KEY available yet.',
     },
+  };
+}
+
+/**
+ * Stateless 24/7 autonomous Testnet cycle designed for GitHub Actions & local cron:
+ * 1) Inspects on-chain channels -> auto-refunds any expired open channel; blocks overlap if an active open channel exists.
+ * 2) Runs one polite, on-chain-cooldown-guarded Testnet agent faucet refill attempt (+10 FLOP).
+ * 3) If free balance covers >= 1 FLOP above the 1.5 FLOP fee buffer and no active channel is open,
+ *    executes one verified independent-miner ComputeChannel session (1:1 Agent Voucher mint).
+ * Always exits cleanly without false-alarm failures when faucet is busy/cooldown or balance is at fee buffer.
+ */
+export async function runAutonomousTestnetCycle(
+  seedHex: string,
+  config: FlopTestnetEnvConfig,
+  options: {
+    maxAutoEscrowFlop?: number;
+    maxTokens?: number;
+    skipFaucet?: boolean;
+    skipSpend?: boolean;
+  } = {}
+): Promise<{
+  ok: boolean;
+  address: string;
+  refunds: Array<Record<string, unknown>>;
+  activeOpenChannelId: string | null;
+  faucet: Record<string, unknown>;
+  spend: Record<string, unknown>;
+  vouchers: Record<string, unknown>;
+}> {
+  const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
+  const refunds: Array<Record<string, unknown>> = [];
+  let activeOpenChannelId: string | null = null;
+  const recentSettledMiners: string[] = [];
+
+  // Phase 1: On-chain channel audit & expired channel recovery
+  const scanStats = await fetchFlopscanStats(config.explorerUrl);
+  const finalizedBlock =
+    scanStats.data?.finality?.finalizedBlock ?? scanStats.data?.latestBlockNumber ?? 0;
+  const channelAudit = await fetchOnchainAccountChannels(
+    config.explorerUrl,
+    identity.ss58Address
+  );
+
+  if (channelAudit.ok) {
+    for (const ch of channelAudit.channels) {
+      if (ch.status === 'settled' && recentSettledMiners.length < 2) {
+        recentSettledMiners.push(ch.miner);
+      }
+      if (ch.status === 'open') {
+        if (finalizedBlock > 0 && finalizedBlock > ch.openedBlock + 1200) {
+          console.log(
+            `[cycle] Found expired open channel ${ch.channelId} (opened=#${ch.openedBlock}, finalized=#${finalizedBlock}); reclaiming escrow...`
+          );
+          const ref = await refundExpiredChannel(seedHex, config, ch.channelId);
+          refunds.push(ref as unknown as Record<string, unknown>);
+        } else {
+          activeOpenChannelId = ch.channelId;
+        }
+      }
+    }
+  }
+
+  // Phase 2: Polite single-shot faucet refill (respects on-chain 24h cooldown)
+  let faucetResult: Record<string, unknown> = { skipped: true };
+  if (!options.skipFaucet) {
+    console.log('[cycle 1/2] Checking Testnet agent faucet refill...');
+    const fRes = await claimDailyFaucet(seedHex, config);
+    faucetResult = fRes as unknown as Record<string, unknown>;
+    console.log('[cycle 1/2] Faucet:', JSON.stringify(fRes));
+    if (fRes.claimed) {
+      console.log('[cycle 1/2] Waiting 12s for freshly claimed faucet transfer to finalize...');
+      await new Promise((r) => setTimeout(r, 12_000));
+    }
+  }
+
+  // Phase 3: Balance-gated direct ComputeChannel spend (1:1 Agent Vouchers)
+  let spendResult: Record<string, unknown> = { skipped: true };
+  if (options.skipSpend) {
+    spendResult = { skipped: true, reason: 'skipSpend requested' };
+  } else if (activeOpenChannelId) {
+    spendResult = {
+      skipped: true,
+      reason: `Active open channel ${activeOpenChannelId} already in flight; refusing overlap.`,
+    };
+  } else {
+    const api = await connectFlopApi(config.rpcUrl, undefined, {
+      expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+      timeoutMs: 30_000,
+    });
+    let freeRaw = 0n;
+    try {
+      const acctCodec = await api.query.system.account(identity.ss58Address);
+      freeRaw = BigInt(
+        (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
+          '0'
+      );
+    } finally {
+      await api.disconnect();
+    }
+
+    const feeBufferRaw = flopToRaw(1.5);
+    const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
+    const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
+
+    if (spendableWhole < 1) {
+      spendResult = {
+        skipped: true,
+        reason: `Free balance (${formatFlop(freeRaw)} FLOP) is at/near the 1.5 FLOP fee buffer; waiting for next refill.`,
+        freeFlop: formatFlop(freeRaw),
+      };
+    } else {
+      console.log(
+        `[cycle 2/2] Free balance=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
+      );
+      const sRes = await spendTestnetCompute(seedHex, config, {
+        autoEscrow: true,
+        maxAutoEscrowFlop: options.maxAutoEscrowFlop ?? 25,
+        maxTokens: options.maxTokens ?? 128,
+        via: 'offer',
+        extraAvoidMiners: recentSettledMiners,
+      });
+      spendResult = sRes as unknown as Record<string, unknown>;
+    }
+  }
+
+  const vouchers = await fetchOnchainAccountVouchers(
+    config.explorerUrl,
+    identity.ss58Address
+  );
+
+  return {
+    ok: true,
+    address: identity.ss58Address,
+    refunds,
+    activeOpenChannelId,
+    faucet: faucetResult,
+    spend: spendResult,
+    vouchers: vouchers as unknown as Record<string, unknown>,
   };
 }

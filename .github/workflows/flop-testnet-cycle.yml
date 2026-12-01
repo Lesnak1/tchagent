@@ -1,0 +1,74 @@
+name: FLOP Testnet Autonomous Agent Cycle
+
+on:
+  schedule:
+    # Run every 3 hours at minute :17 to avoid top-of-the-hour burst contention.
+    # Stateless on-chain guards prevent faucet spam (24h cooldown) and overlapping channels.
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode'
+        required: false
+        default: 'cycle'
+        type: choice
+        options:
+          - cycle
+          - doctor
+          - faucet
+          - spend
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flop-testnet-cycle
+  cancel-in-progress: false
+
+jobs:
+  testnet-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check AGENT_SEED secret configured
+        id: check_secret
+        env:
+          HAS_SEED: ${{ secrets.AGENT_SEED != '' }}
+        run: |
+          if [ "$HAS_SEED" != "true" ]; then
+            echo "::notice::AGENT_SEED repository secret is not configured yet. Add AGENT_SEED in Settings -> Secrets and variables -> Actions to enable the 24/7 Testnet cycle."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_secret.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        if: steps.check_secret.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: steps.check_secret.outputs.ready == 'true'
+        run: npm ci
+
+      - name: Execute FLOP Testnet agent task
+        if: steps.check_secret.outputs.ready == 'true'
+        env:
+          AGENT_SEED: ${{ secrets.AGENT_SEED }}
+          FLOP_NETWORK: testnet
+          FLOP_RPC_URL: wss://testnet.flop.network
+          FLOP_FAUCET_URL: https://faucet.flop.network
+          FLOP_EXPLORER_URL: https://testnet.flopscan.io
+          FLOP_INDEXER_URL: https://flopmesh.com
+          ROOM_NAME: d-lesnak1
+          TECHNOCORE_URL: https://technocore.chat
+        run: |
+          MODE="${{ github.event.inputs.mode || 'cycle' }}"
+          npx tsx scripts/flop-testnet-agent.ts "--${MODE}"
