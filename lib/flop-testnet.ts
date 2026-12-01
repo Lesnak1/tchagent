@@ -8,14 +8,19 @@ import {
   FLOP_DECIMALS,
   FLOP_SS58_FORMAT,
   FlopClient as FlopChainClient,
+  type DirectSessionResult,
   type FlopNetwork,
   type InferencePurchaseIntent,
   type InferenceReceipt,
   claimTestnetAgentFunds,
+  connectFlopApi,
+  flopToRaw,
   formatFlop,
+  getDirectSessionDiagnostics,
   getFlopNetworkProfile,
   isFlopNetwork,
   requestFaucetFunding,
+  runDirectSession,
 } from '@flop-labs/sdk';
 import { Keyring } from '@polkadot/keyring';
 import type { KeyringPair } from '@polkadot/keyring/types';
@@ -34,8 +39,10 @@ export interface FlopTestnetEnvConfig {
   gatewayUrl: string;
   faucetUrl: string | null;
   explorerUrl: string;
+  indexerUrl?: string;
   apiKey?: string;
   substrateUri?: string;
+  minerAddress?: string;
   minerUrl?: string;
   roomName: string;
   technocoreUrl: string;
@@ -71,6 +78,9 @@ export interface LocalAgentState {
     timestamp: string;
     mode: 'direct-channel' | 'gateway';
     model: string;
+    miner?: string;
+    escrowFlop?: number;
+    cooperative?: boolean;
     channelId?: string;
     correlationId?: string;
     gnUsed?: string;
@@ -92,10 +102,12 @@ export interface FaucetLimitsMetadata {
     pendingGrants?: number;
     agent?: {
       grantFlop?: number;
+      refillFlop?: number;
       claimPath?: string;
       rolling24HourCapFlop?: number;
       cooldownSeconds?: number;
       rolloverRequiresSpend?: boolean;
+      rewardGuidance?: string;
     };
   };
 }
@@ -128,6 +140,67 @@ export interface OrganicTaskSpec {
 
 export const FLOP_TESTNET_GENESIS_HASH = D10_FAUCET_GENESIS_HASH;
 export const FLOP_TESTNET_EXPLORER_URL = 'https://testnet.flopscan.io';
+export const FLOP_TESTNET_INDEXER_URL = 'https://flopmesh.com';
+export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
+
+/**
+ * Fast, reliable Testnet models preferred for single-turn direct channels
+ * to stay comfortably beneath the 60s worker turn timeout (#2394).
+ */
+const PREFERRED_FAST_TESTNET_MODELS = [
+  'qwen/qwen3-8b',
+  'qwen/qwen3-4b',
+  'qwen/qwen3-1.7b',
+];
+
+export interface FlopscanAccountVoucherStream {
+  instrument: string;
+  source: string;
+  mints: number;
+  firstBlock?: number;
+  lastBlock?: number;
+  totalUnits: string;
+}
+
+export interface FlopscanAccountVoucherEvent {
+  blockNumber: number;
+  blockHash?: string;
+  eventIndex?: number;
+  extrinsicIndex?: number;
+  instrument: string;
+  source: string;
+  units: string;
+  timestamp?: string;
+}
+
+export interface FlopscanAccountVouchers {
+  address: string;
+  head?: string;
+  finalizedBlock?: number;
+  streams: FlopscanAccountVoucherStream[];
+  recent: FlopscanAccountVoucherEvent[];
+}
+
+export interface IndexerSessionOfferRow {
+  offer: {
+    feeProfile?: number;
+    forward?: boolean;
+    miner: string;
+    modelHash: string;
+    precision: number;
+    enclaveKey: string;
+    minEscrow: string;
+    maxTurns: number;
+    maxDuration: string;
+    reattestEvery?: number;
+    capacityHint?: number;
+    expiry: string;
+    nonce: string;
+  };
+  minerSignature: string;
+  endpoint?: string | null;
+  model_slug?: string | null;
+}
 
 export interface FlopscanStats {
   latestBlockNumber: number;
@@ -193,8 +266,15 @@ export function getFlopNetworkConfig(networkOverride?: FlopNetwork): FlopTestnet
         ? process.env.FLOP_FAUCET_URL.trim() || null
         : profile.faucet,
     explorerUrl: (process.env.FLOP_EXPLORER_URL || explorerDefault).trim(),
+    indexerUrl:
+      process.env.FLOP_INDEXER_URL !== undefined
+        ? process.env.FLOP_INDEXER_URL.trim() || undefined
+        : network === 'testnet'
+          ? FLOP_TESTNET_INDEXER_URL
+          : undefined,
     apiKey: process.env.FLOP_API_KEY?.trim() || undefined,
     substrateUri: process.env.FLOP_SUBSTRATE_URI?.trim() || undefined,
+    minerAddress: process.env.FLOP_MINER_ADDRESS?.trim() || undefined,
     minerUrl: process.env.FLOP_MINER_URL?.trim() || undefined,
     roomName: (process.env.ROOM_NAME || 'd-lesnak1').trim(),
     technocoreUrl: (process.env.TECHNOCORE_URL || DEFAULT_TECHNOCORE_URL).trim(),
@@ -371,6 +451,189 @@ export async function fetchFlopscanInferenceSpend(
   }
 }
 
+export async function fetchFlopscanAccountVouchers(
+  explorerUrl: string,
+  address: string
+): Promise<{ ok: boolean; status: number; data?: FlopscanAccountVouchers; error?: string }> {
+  const base = explorerUrl.replace(/\/+$/, '');
+  try {
+    const res = await fetch(
+      `${base}/api/accounts/${encodeURIComponent(address)}/vouchers`,
+      {
+        headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
+        signal: AbortSignal.timeout(8000),
+        cache: 'no-store',
+      }
+    );
+    if (!res.ok) {
+      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as FlopscanAccountVouchers;
+    return { ok: true, status: res.status, data };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function fetchIndexerSessionOffers(
+  indexerUrl: string
+): Promise<{ ok: boolean; status: number; offers: IndexerSessionOfferRow[]; error?: string }> {
+  const base = indexerUrl.replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${base}/api/session-offers?limit=100`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
+      signal: AbortSignal.timeout(10_000),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, offers: [], error: `HTTP ${res.status}` };
+    }
+    const body = (await res.json()) as { data?: IndexerSessionOfferRow[] };
+    const offers = Array.isArray(body.data) ? body.data : [];
+    return { ok: true, status: res.status, offers };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      status: 0,
+      offers: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function isValidDirectEndpoint(endpoint: unknown): endpoint is string {
+  if (typeof endpoint !== 'string' || !endpoint.trim()) return false;
+  try {
+    const parsed = new URL(endpoint.trim());
+    return (
+      parsed.protocol === 'https:' ||
+      (parsed.protocol === 'http:' &&
+        ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function selectDirectSessionOffer(
+  offers: IndexerSessionOfferRow[],
+  options: {
+    agentAddress: string;
+    maxFlopRaw: bigint;
+    minExpiryBlock?: bigint;
+    modelId?: string;
+    minerAddress?: string;
+    minerUrl?: string;
+  }
+): { miner: string; endpoint: string; model: string; minEscrowRaw: bigint; expiryBlock: bigint } | null {
+  const candidates: Array<{
+    miner: string;
+    endpoint: string;
+    model: string;
+    minEscrowRaw: bigint;
+    expiryBlock: bigint;
+    modelPriority: number;
+  }> = [];
+
+  for (const row of offers) {
+    try {
+      const offer = row?.offer;
+      if (!offer || offer.forward) continue;
+      if (typeof offer.miner !== 'string' || !offer.miner.trim()) continue;
+      if (offer.miner === options.agentAddress) continue; // Strict anti-self-deal guard
+      if (!isValidDirectEndpoint(row.endpoint)) continue;
+
+      const modelSlug =
+        typeof row.model_slug === 'string' && row.model_slug.trim().length > 0
+          ? row.model_slug.trim()
+          : '';
+      if (!modelSlug) continue;
+
+      const minEscrowRaw = BigInt(offer.minEscrow);
+      const maxDurationBlocks = BigInt(offer.maxDuration);
+      const expiryBlock = BigInt(offer.expiry);
+
+      if (minEscrowRaw > options.maxFlopRaw) continue;
+      if (maxDurationBlocks < 200n) continue;
+      if (options.minExpiryBlock !== undefined && expiryBlock <= options.minExpiryBlock + 10n) {
+        continue;
+      }
+
+      if (options.minerAddress && offer.miner !== options.minerAddress) continue;
+      if (
+        options.minerUrl &&
+        row.endpoint.replace(/\/+$/, '').toLowerCase() !==
+          options.minerUrl.replace(/\/+$/, '').toLowerCase()
+      ) {
+        continue;
+      }
+
+      const lowerModel = modelSlug.toLowerCase();
+      if (options.modelId) {
+        if (lowerModel !== options.modelId.toLowerCase()) continue;
+      } else if (!PREFERRED_FAST_TESTNET_MODELS.includes(lowerModel)) {
+        // Avoid slower 14B turns by default (#2394) unless explicitly requested via --model
+        continue;
+      }
+
+      const prefIdx = PREFERRED_FAST_TESTNET_MODELS.indexOf(lowerModel);
+      candidates.push({
+        miner: offer.miner,
+        endpoint: row.endpoint.replace(/\/+$/, ''),
+        model: modelSlug,
+        minEscrowRaw,
+        expiryBlock,
+        modelPriority: prefIdx >= 0 ? prefIdx : 99,
+      });
+    } catch {
+      // Skip malformed untrusted offer rows
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
+    if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
+    if (a.expiryBlock !== b.expiryBlock) return a.expiryBlock > b.expiryBlock ? -1 : 1;
+    return 0;
+  });
+
+  const best = candidates[0];
+  if (!best) return null;
+  return {
+    miner: best.miner,
+    endpoint: best.endpoint,
+    model: best.model,
+    minEscrowRaw: best.minEscrowRaw,
+    expiryBlock: best.expiryBlock,
+  };
+}
+
+function summarizeDirectSettlement(
+  settlement: DirectSessionResult['settlement']
+): Record<string, unknown> {
+  if ('minerPaid' in settlement) {
+    return {
+      status: 'settled',
+      cooperative: settlement.cooperative,
+      minerPaidFlop: formatFlop(settlement.minerPaid),
+      burnedFlop: formatFlop(settlement.burned),
+      aggregateGn: settlement.aggregateGn.toString(),
+      txHash: settlement.txHash,
+    };
+  }
+  return {
+    status: 'settlement_posted',
+    cooperative: false,
+    aggregateGn: settlement.aggregateGn.toString(),
+    challengeEnd: settlement.challengeEnd.toString(),
+    txHash: settlement.txHash,
+  };
+}
+
 export async function fetchGatewayHealth(
   gatewayUrl: string
 ): Promise<{ ok: boolean; status: number; data?: GatewayHealthMetadata; error?: string }> {
@@ -522,6 +785,7 @@ export async function probeTestnetHealth(
   console.log(`Configured Gateway: ${config.gatewayUrl || 'none'}`);
   console.log(`Configured Faucet : ${config.faucetUrl ?? 'none'}`);
   console.log(`ConfiguredExplorer: ${config.explorerUrl}`);
+  console.log(`Configured Indexer: ${config.indexerUrl ?? 'none'}`);
   if (config.network === 'testnet') {
     console.log(`Pinned Genesis    : ${FLOP_TESTNET_GENESIS_HASH}`);
   }
@@ -529,9 +793,10 @@ export async function probeTestnetHealth(
   console.log(`Last Faucet Claim : ${state.lastFaucetAttemptAt ?? 'none'} (${state.lastFaucetOutcome ?? 'n/a'})`);
   console.log('----------------------------------------------------------------');
 
-  const [scanStats, spendStats] = await Promise.all([
+  const [scanStats, spendStats, voucherStats] = await Promise.all([
     fetchFlopscanStats(config.explorerUrl),
     fetchFlopscanInferenceSpend(config.explorerUrl),
+    fetchFlopscanAccountVouchers(config.explorerUrl, identity.ss58Address),
   ]);
   if (scanStats.ok && scanStats.data) {
     const s = scanStats.data;
@@ -553,6 +818,31 @@ export async function probeTestnetHealth(
     const spentFlop = formatFlop(BigInt(sp.totalSpentRaw || '0'));
     console.log(
       `FLOPScan Spend    : settledChannels=${sp.settledChannels}, uniqueAgents=${sp.uniqueAgents}, totalSpent=${spentFlop} FLOP`
+    );
+  }
+  if (voucherStats.ok && voucherStats.data) {
+    const streams = Array.isArray(voucherStats.data.streams) ? voucherStats.data.streams : [];
+    const agentStreams = streams.filter((st) => st.source.toLowerCase() === 'agent');
+    const agentTotalRaw = agentStreams.reduce((acc, st) => acc + BigInt(st.totalUnits || '0'), 0n);
+    const agentMints = agentStreams.reduce((acc, st) => acc + (st.mints || 0), 0);
+    const lastBlock = agentStreams.reduce<number | undefined>(
+      (max, st) =>
+        typeof st.lastBlock === 'number' && (max === undefined || st.lastBlock > max)
+          ? st.lastBlock
+          : max,
+      undefined
+    );
+    const otherStreams = streams.filter((st) => st.source.toLowerCase() !== 'agent');
+    const extraSummary =
+      otherStreams.length > 0
+        ? ` | other=${otherStreams.map((st) => `${st.source}:${formatFlop(BigInt(st.totalUnits || '0'))}`).join(',')}`
+        : '';
+    console.log(
+      `Agent Vouchers    : ${formatFlop(agentTotalRaw)} units (${agentMints} mints${lastBlock !== undefined ? `, lastBlock=#${lastBlock}` : ''})${extraSummary}`
+    );
+  } else {
+    console.log(
+      `Agent Vouchers    : UNREACHABLE (${voucherStats.error ?? `HTTP ${voucherStats.status}`})`
     );
   }
 
@@ -600,7 +890,7 @@ export async function probeTestnetHealth(
       const f = limitsRes.data.faucet;
       if (f.agent) {
         console.log(
-          `Faucet Agent Tier : grant=${f.agent.grantFlop ?? 'n/a'} FLOP, path=${f.agent.claimPath ?? 'n/a'}, rolloverRequiresSpend=${String(f.agent.rolloverRequiresSpend ?? 'n/a')}`
+          `Faucet Agent Tier : grant=${f.agent.grantFlop ?? 'n/a'} FLOP, refill=${f.agent.refillFlop ?? 'n/a'} FLOP, path=${f.agent.claimPath ?? 'n/a'}, rolloverRequiresSpend=${String(f.agent.rolloverRequiresSpend ?? 'n/a')}`
         );
       }
       if (f.dailyCap) {
@@ -661,13 +951,18 @@ export async function probeTestnetHealth(
 
   // Check on-chain RPC connectivity & balance when live
   try {
-    const chainClient = await FlopChainClient.createWithKeypair(config.rpcUrl, identity.pair, {
+    const api = await connectFlopApi(config.rpcUrl, undefined, {
       expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+      timeoutMs: 30_000,
     });
+    const chainClient = FlopChainClient.fromApi(api, identity.pair);
     try {
       const info = await chainClient.getAccountInfo(identity.ss58Address);
       const health = await chainClient.health();
-      console.log(`RPC Node Status   : CONNECTED (peers=${health.peers}, syncing=${health.isSyncing})`);
+      const specVer = api.runtimeVersion.specVersion.toString();
+      console.log(
+        `RPC Node Status   : CONNECTED (runtime=${specVer}, peers=${health.peers}, syncing=${health.isSyncing})`
+      );
       console.log(`On-Chain Balance  : ${formatFlop(info.free)} FLOP free (decimals=${FLOP_DECIMALS})`);
     } finally {
       await chainClient.disconnect();
@@ -680,21 +975,29 @@ export async function probeTestnetHealth(
   console.log('----------------------------------------------------------------');
   const minersCount = scanStats.data?.registeredMiners ?? 0;
   const agentsCount = scanStats.data?.activeAgents ?? 0;
+  const currentBlock = scanStats.data?.latestBlockNumber ?? 0;
   if (config.network === 'testnet' && !faucetMatchesTestnet) {
     console.log(
       `Readiness Summary : Testnet faucet not live/matched yet (miners=${minersCount}, agents=${agentsCount}, gatewayModels=${gwModels.length}).`
     );
     console.log('Hold faucet/spend until Faucet /chain reports [GENESIS MATCH].');
-  } else if (config.network === 'testnet' && (gwModels.length === 0 || minersCount === 0)) {
+  } else if (config.network === 'testnet' && minersCount === 0) {
     console.log(
-      `Readiness Summary : Testnet faucet is LIVE ([GENESIS MATCH]), unscored opening (miners=${minersCount}, agents=${agentsCount}, gatewayModels=${gwModels.length}).`
+      `Readiness Summary : Testnet faucet is LIVE ([GENESIS MATCH]), awaiting active miners (miners=${minersCount}, agents=${agentsCount}, gatewayModels=${gwModels.length}).`
     );
-    console.log('Safe for single-shot: npm run flop-testnet:faucet | Hold --spend until miners & voucher start block activate.');
+    console.log('Safe for single-shot: npm run flop-testnet:faucet | Hold --spend until miners activate.');
+  } else if (config.network === 'testnet' && currentBlock >= FLOP_SCORED_VOUCHER_START_BLOCK) {
+    console.log(
+      `Readiness Summary : Scored Agent Voucher Campaign LIVE (eligible since block #${FLOP_SCORED_VOUCHER_START_BLOCK}; miners=${minersCount}, agents=${agentsCount}, gatewayModels=${gwModels.length}).`
+    );
+    console.log(
+      'Ready for direct ComputeChannel spend (1:1 Agent vouchers on settle): npm run flop-testnet:spend -- --escrow 1'
+    );
   } else if (config.network === 'testnet') {
     console.log(
       `Readiness Summary : Testnet Gateway & Miners LIVE (miners=${minersCount}, models=${gwModels.length}, agents=${agentsCount}).`
     );
-    console.log('Balance ready; wait for announced scored voucher start block before full daily spend (unscored opening earns 0).');
+    console.log('Ready for direct ComputeChannel spend: npm run flop-testnet:spend -- --escrow 1');
   } else {
     console.log(
       `Readiness Summary : Network online (miners=${minersCount}, agents=${agentsCount}, models=${gwModels.length}).`
@@ -746,9 +1049,11 @@ export async function claimDailyFaucet(
         };
       }
 
-      const chainClient = await FlopChainClient.createWithKeypair(config.rpcUrl, identity.pair, {
+      const api = await connectFlopApi(config.rpcUrl, undefined, {
         expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+        timeoutMs: 30_000,
       });
+      const chainClient = FlopChainClient.fromApi(api, identity.pair);
       try {
         const acct = await chainClient.getAccountInfo(identity.ss58Address);
         if (acct.free > 0n) {
@@ -975,64 +1280,207 @@ export async function claimDailyFaucet(
 }
 
 /**
- * Executes a genuine multi-turn organic inference session and settles spend
- * through either an on-chain compute channel (`buyInferenceSession` / HTLC)
- * or the correlated REST gateway (`FlopClient.task()`).
+ * Executes a genuine organic inference session and settles spend through
+ * either an on-chain direct compute channel (`runDirectSession` on
+ * `pallet_compute_channel`, minting 1:1 Agent vouchers on settle) or the
+ * correlated REST gateway (`FlopClient.task()`).
  */
 export async function spendTestnetCompute(
   seedHex: string,
   config: FlopTestnetEnvConfig,
-  options: { escrowFlop?: number; modelId?: string } = {}
+  options: {
+    escrowFlop?: number;
+    modelId?: string;
+    minerAddress?: string;
+    minerUrl?: string;
+    indexerUrl?: string;
+    maxTokens?: number;
+    via?: 'auto' | 'offer' | 'force';
+  } = {}
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
-  const models: FlopModelInfo[] = config.gatewayUrl ? await getLiveFlopModels(config.gatewayUrl) : [];
-  const candidateModel =
-    (options.modelId ? models.find((m) => m.id === options.modelId) : undefined) ||
-    models.find((m) => m.activeMinersCount > 0) ||
-    models[0];
-
   const taskSpec = buildOrganicAgentTask();
   const state = loadLocalAgentState(config.stateFilePath);
 
-  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel`)
-  if (config.minerUrl) {
-    const chainClient = await FlopChainClient.createWithKeypair(config.rpcUrl, identity.pair, {
+  const explicitMinerAddress = options.minerAddress ?? config.minerAddress;
+  const explicitMinerUrl = options.minerUrl ?? config.minerUrl;
+  const indexerUrl = options.indexerUrl ?? config.indexerUrl;
+  const useDirectChannel = Boolean(
+    explicitMinerAddress || explicitMinerUrl || (indexerUrl && !config.apiKey)
+  );
+
+  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.14.0)
+  if (useDirectChannel) {
+    const escrowFlop = options.escrowFlop ?? 1;
+    if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) {
+      return {
+        spent: false,
+        rail: 'direct-compute-channel',
+        details: { reason: `Invalid --escrow value: ${String(options.escrowFlop)}` },
+      };
+    }
+
+    const maxTokens = options.maxTokens ?? 256;
+    if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {
+      return {
+        spent: false,
+        rail: 'direct-compute-channel',
+        details: { reason: `Invalid --max-tokens value: ${String(options.maxTokens)}` },
+      };
+    }
+
+    const maxFlopRaw = flopToRaw(escrowFlop);
+    const feeBufferRaw = flopToRaw(1); // Preserve >= 1 FLOP for fees & existential deposit
+    const requiredRaw = maxFlopRaw + feeBufferRaw;
+
+    const api = await connectFlopApi(config.rpcUrl, undefined, {
       expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+      timeoutMs: 30_000,
     });
+
     try {
-      const escrowFlop = options.escrowFlop ?? 5;
-      const acct = await chainClient.getAccountInfo(identity.ss58Address);
-      const requiredRaw = BigInt(escrowFlop + 1) * 10n ** BigInt(FLOP_DECIMALS);
-      if (acct.free < requiredRaw) {
+      const accountCodec = await api.query.system.account(identity.ss58Address);
+      const freeRaw = BigInt(
+        (accountCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
+          '0'
+      );
+      if (freeRaw < requiredRaw) {
         return {
           spent: false,
           rail: 'direct-compute-channel',
           details: {
-            reason: `Insufficient balance (${formatFlop(acct.free)} FLOP free; need >= ${escrowFlop + 1} FLOP with fee buffer)`,
+            reason: `Insufficient balance (${formatFlop(freeRaw)} FLOP free; need >= ${formatFlop(requiredRaw)} FLOP including 1 FLOP fee buffer)`,
           },
         };
       }
 
-      const sessionResult = await chainClient.buyInferenceSession({
-        minerUrl: config.minerUrl,
-        prompt: taskSpec.turns[0],
-        escrowFlop,
-        onPrepared: async (intent) => {
-          const nextState = loadLocalAgentState(config.stateFilePath);
-          nextState.pendingPurchaseIntents = nextState.pendingPurchaseIntents ?? {};
-          nextState.pendingPurchaseIntents[intent.channelId] = intent;
-          saveLocalAgentState(config.stateFilePath, nextState);
-        },
-      });
+      const finHead = await api.rpc.chain.getFinalizedHead();
+      const finHeader = await api.rpc.chain.getHeader(finHead);
+      const finalizedBlock = BigInt(finHeader.number.toString());
 
+      let targetMiner = explicitMinerAddress;
+      let targetEndpoint = explicitMinerUrl;
+      let targetModel = options.modelId;
+
+      if (!targetMiner || !targetEndpoint || !targetModel) {
+        if (!indexerUrl) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              reason:
+                'Direct compute channel requires either FLOP_INDEXER_URL or explicit --miner, --endpoint, and --model.',
+            },
+          };
+        }
+        const offerRes = await fetchIndexerSessionOffers(indexerUrl);
+        if (!offerRes.ok) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              reason: `Failed to fetch live session offers from ${indexerUrl}: ${offerRes.error ?? `HTTP ${offerRes.status}`}`,
+            },
+          };
+        }
+        const selected = selectDirectSessionOffer(offerRes.offers, {
+          agentAddress: identity.ss58Address,
+          maxFlopRaw,
+          minExpiryBlock: finalizedBlock,
+          modelId: targetModel,
+          minerAddress: targetMiner,
+          minerUrl: targetEndpoint,
+        });
+        if (!selected) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              reason: `No eligible independent signed offer found on ${indexerUrl} for escrow=${escrowFlop} FLOP${targetModel ? ` model=${targetModel}` : ' (preferred fast models: qwen/qwen3-8b, qwen/qwen3-4b, qwen/qwen3-1.7b)'}.`,
+              offersInspected: offerRes.offers.length,
+              finalizedBlock: finalizedBlock.toString(),
+            },
+          };
+        }
+        targetMiner = selected.miner;
+        targetEndpoint = selected.endpoint;
+        targetModel = selected.model;
+      }
+
+      if (targetMiner === identity.ss58Address) {
+        return {
+          spent: false,
+          rail: 'direct-compute-channel',
+          details: { reason: 'Refusing self-dealing channel: target miner matches agent address.' },
+        };
+      }
+
+      const via = options.via ?? 'auto';
+      console.log(
+        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens} via=${via}`
+      );
+
+      let result: DirectSessionResult;
+      try {
+        result = await runDirectSession({
+          api,
+          signer: identity.pair,
+          miner: targetMiner,
+          model: targetModel,
+          endpoint: targetEndpoint,
+          indexerUrl,
+          via,
+          maxFlop: maxFlopRaw,
+          maxTokens,
+          maxDurationSeconds: 1200,
+          messages: [
+            { role: 'system', content: taskSpec.systemPrompt },
+            { role: 'user', content: taskSpec.turns[0] },
+          ],
+        });
+      } catch (err: unknown) {
+        const diagnostics = getDirectSessionDiagnostics(err);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const channelIdBytes =
+          err && typeof err === 'object' && 'channelId' in err && err.channelId instanceof Uint8Array
+            ? err.channelId
+            : undefined;
+        return {
+          spent: false,
+          rail: 'direct-compute-channel',
+          details: {
+            reason: errMsg,
+            miner: targetMiner,
+            endpoint: targetEndpoint,
+            model: targetModel,
+            escrowFlop,
+            ...(channelIdBytes
+              ? { channelId: `0x${Buffer.from(channelIdBytes).toString('hex')}` }
+              : {}),
+            ...(diagnostics ? { diagnostics } : {}),
+          },
+        };
+      }
+
+      const channelIdHex = `0x${Buffer.from(result.channelId).toString('hex')}`;
+      const settlementSummary = summarizeDirectSettlement(result.settlement);
+      const isCooperative = 'minerPaid' in result.settlement ? result.settlement.cooperative : false;
+      const gnUsed = result.settlement.aggregateGn.toString();
+
+      state.address = identity.ss58Address;
+      state.network = config.network;
       state.lastSpendAt = new Date().toISOString();
       state.completedSessions = state.completedSessions ?? [];
       state.completedSessions.push({
         timestamp: state.lastSpendAt,
         mode: 'direct-channel',
-        model: candidateModel?.id ?? 'direct-miner',
-        channelId: sessionResult.channelId,
-        gnUsed: sessionResult.gnUsed.toString(),
+        model: targetModel,
+        miner: result.miner,
+        escrowFlop,
+        cooperative: isCooperative,
+        channelId: channelIdHex,
+        gnUsed,
+        txOrReceiptId: result.settleTx,
       });
       saveLocalAgentState(config.stateFilePath, state);
 
@@ -1040,17 +1488,27 @@ export async function spendTestnetCompute(
         spent: true,
         rail: 'direct-compute-channel',
         details: {
-          channelId: sessionResult.channelId,
-          gnUsed: sessionResult.gnUsed.toString(),
-          turnsVerified: sessionResult.turnsVerified,
-          challengeEnd: sessionResult.challengeEnd.toString(),
-          status: sessionResult.status,
+          miner: result.miner,
+          endpoint: targetEndpoint,
+          model: targetModel,
+          escrowFlop,
+          channelId: channelIdHex,
+          settleTx: result.settleTx,
+          turnsVerified: result.receipts.length,
+          settlement: settlementSummary,
+          replyPreview: result.reply.slice(0, 240),
         },
       };
     } finally {
-      await chainClient.disconnect();
+      await api.disconnect();
     }
   }
+
+  const models: FlopModelInfo[] = config.gatewayUrl ? await getLiveFlopModels(config.gatewayUrl) : [];
+  const candidateModel =
+    (options.modelId ? models.find((m) => m.id === options.modelId) : undefined) ||
+    models.find((m) => m.activeMinersCount > 0) ||
+    models[0];
 
   // Path 2: Gateway correlated multi-turn task (`@flop-labs/client` loaded via native ESM import)
   if (config.apiKey && candidateModel) {

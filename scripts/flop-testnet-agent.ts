@@ -23,6 +23,11 @@ function parseArgs(argv: string[]) {
         ? 'spend'
         : 'run';
 
+  const rawVia = getValue('--via');
+  const via: 'auto' | 'offer' | 'force' | undefined =
+    rawVia === 'auto' || rawVia === 'offer' || rawVia === 'force' ? rawVia : undefined;
+  const rawMaxTokens = getValue('--max-tokens');
+
   return {
     mode,
     allowDevnetProbe: flags.has('--probe-devnet'),
@@ -30,6 +35,11 @@ function parseArgs(argv: string[]) {
     reconcileUnknown: flags.has('--reconcile'),
     networkOverride: getValue('--network') as FlopNetwork | undefined,
     modelId: getValue('--model'),
+    minerAddress: getValue('--miner'),
+    minerUrl: getValue('--endpoint'),
+    indexerUrl: getValue('--indexer'),
+    via,
+    maxTokens: rawMaxTokens ? Number(rawMaxTokens) : undefined,
     escrowFlop: getValue('--escrow') ? Number(getValue('--escrow')) : undefined,
   };
 }
@@ -71,8 +81,20 @@ async function main() {
     const spendRes = await spendTestnetCompute(seedHex, config, {
       escrowFlop: args.escrowFlop,
       modelId: args.modelId,
+      minerAddress: args.minerAddress,
+      minerUrl: args.minerUrl,
+      indexerUrl: args.indexerUrl,
+      maxTokens: args.maxTokens,
+      via: args.via,
     });
-    console.log('Spend result:', JSON.stringify(spendRes, null, 2));
+    console.log(
+      'Spend result:',
+      JSON.stringify(
+        spendRes,
+        (_key, value) => (typeof value === 'bigint' ? value.toString() : value),
+        2
+      )
+    );
     if (!spendRes.spent) {
       process.exit(1);
     }
