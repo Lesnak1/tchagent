@@ -34,6 +34,7 @@ function parseArgs(argv: string[]) {
 
   const rawEscrow = getValue('--escrow');
   const autoEscrow = rawEscrow?.toLowerCase() === 'auto';
+  const rawMaxEscrow = getValue('--max-escrow');
 
   return {
     mode,
@@ -49,6 +50,7 @@ function parseArgs(argv: string[]) {
     via,
     maxTokens: rawMaxTokens ? Number(rawMaxTokens) : undefined,
     autoEscrow,
+    maxAutoEscrowFlop: rawMaxEscrow ? Number(rawMaxEscrow) : undefined,
     escrowFlop: rawEscrow && !autoEscrow ? Number(rawEscrow) : undefined,
   };
 }
@@ -93,6 +95,10 @@ async function main() {
       }
       return;
     }
+    if (faucetRes.claimed) {
+      console.log('Waiting 12s for freshly claimed faucet transfer to finalize on-chain...');
+      await new Promise((resolve) => setTimeout(resolve, 12_000));
+    }
   }
 
   if (args.mode === 'spend' || args.mode === 'run') {
@@ -100,6 +106,7 @@ async function main() {
     const spendRes = await spendTestnetCompute(seedHex, config, {
       escrowFlop: args.escrowFlop,
       autoEscrow: args.autoEscrow || (args.mode === 'run' && args.escrowFlop === undefined),
+      maxAutoEscrowFlop: args.maxAutoEscrowFlop,
       modelId: args.modelId,
       minerAddress: args.minerAddress,
       minerUrl: args.minerUrl,

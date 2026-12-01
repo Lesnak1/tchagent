@@ -759,8 +759,68 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       systemPrompt:
         'You are a protocol economist evaluating Proof-of-Useful-Inference compute markets.',
       turns: [
-        `[${daySeed}] Compare fixed per-token posted pricing vs. challenger-verified execution quotes in decentralized GPU networks. How do dispute windows deter lazy inference?',`,
+        `[${daySeed}] Compare fixed per-token posted pricing vs. challenger-verified execution quotes in decentralized GPU networks. How do dispute windows deter lazy inference?`,
         'Summarize two quantitative metrics a dashboard should track to spot latency degradation before slash thresholds trigger.',
+      ],
+    },
+    {
+      id: `finality-lag-safety-${daySeed}`,
+      topic: 'Finality lag and mortal transaction eras',
+      systemPrompt:
+        'You are a blockchain infrastructure engineer analyzing Substrate transaction lifecycles.',
+      turns: [
+        `[${daySeed}] Why do mortal transaction eras protect clients against indefinite mempool replay, and what goes wrong when an RPC node falls behind finalized head by half an era?`,
+        'List three defensive pre-flight checks a wallet submitter should perform before signing an escrow-locking extrinsic.',
+      ],
+    },
+    {
+      id: `merkle-transcript-commitments-${daySeed}`,
+      topic: 'Merkle transcript commitments for multi-turn inference',
+      systemPrompt:
+        'You are a protocol security engineer reviewing off-chain execution receipts.',
+      turns: [
+        `[${daySeed}] How does chaining per-turn input/output hashes into a Merkle transcript root prevent a miner from omitting or reordering earlier turns during cooperative settlement?`,
+        'Describe one edge case where an agent should refuse to sign a turn acknowledgement even after receiving valid text output.',
+      ],
+    },
+    {
+      id: `tee-calibration-leases-${daySeed}`,
+      topic: 'Hardware calibration leases and burst caps',
+      systemPrompt:
+        'You are a distributed GPU scheduling engineer reviewing capacity leases.',
+      turns: [
+        `[${daySeed}] Why should a decentralized inference marketplace expire hardware calibration leases after a fixed block window, and how do burst caps prevent fake throughput claims?`,
+        'Explain how a client should handle a miner whose live calibration cap drops mid-session.',
+      ],
+    },
+    {
+      id: `da-evidence-retention-${daySeed}`,
+      topic: 'Data availability retention classes for auditability',
+      systemPrompt:
+        'You are a storage protocol engineer analyzing short-lived dispute data availability.',
+      turns: [
+        `[${daySeed}] Contrast ephemeral vs. long-term data availability commitments for inference dispute resolution. What minimal metadata must be pinned on-chain to verify retrieval?`,
+        'Outline a concise verification flow for a challenger checking whether published transcript bytes match the settled root.',
+      ],
+    },
+    {
+      id: `rate-limiting-backpressure-${daySeed}`,
+      topic: 'Queue backpressure and anti-bot faucet pacing',
+      systemPrompt:
+        'You are a backend SRE designing fair public API queues under adversarial traffic.',
+      turns: [
+        `[${daySeed}] Distinguish definitive server refusals (e.g. queue full with explicit retry pacing) from ambiguous 5xx timeouts in a funded transaction gateway, and explain why client backoff protects shared capacity.`,
+        'Provide a compact policy for jittered retry intervals and circuit breaking in autonomous CLI agents.',
+      ],
+    },
+    {
+      id: `multi-operator-routing-${daySeed}`,
+      topic: 'Multi-operator routing and single-slot contention',
+      systemPrompt:
+        'You are a distributed systems architect optimizing client routing across heterogeneous compute nodes.',
+      turns: [
+        `[${daySeed}] When multiple independent compute providers advertise capacity-1 offers with short block expiries, what client selection heuristics minimize timeout rates without central coordination?`,
+        'Describe two telemetry signals a client can read from public chain history to avoid overloaded endpoints.',
       ],
     },
   ];
@@ -1461,6 +1521,7 @@ export async function spendTestnetCompute(
   options: {
     escrowFlop?: number;
     autoEscrow?: boolean;
+    maxAutoEscrowFlop?: number;
     modelId?: string;
     minerAddress?: string;
     minerUrl?: string;
@@ -1470,8 +1531,10 @@ export async function spendTestnetCompute(
   } = {}
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
-  const taskSpec = buildOrganicAgentTask();
   const state = loadLocalAgentState(config.stateFilePath);
+  const dayOffset = Math.floor(Date.now() / 86_400_000);
+  const sessionOffset = state.completedSessions?.length ?? 0;
+  const taskSpec = buildOrganicAgentTask(dayOffset + sessionOffset);
 
   const explicitMinerAddress = options.minerAddress ?? config.minerAddress;
   const explicitMinerUrl = options.minerUrl ?? config.minerUrl;
@@ -1507,8 +1570,13 @@ export async function spendTestnetCompute(
 
       let escrowFlop = options.escrowFlop ?? 3;
       if (options.autoEscrow) {
-        const freeFlopWhole = Number((freeRaw - feeBufferRaw) / 10n ** BigInt(FLOP_DECIMALS));
-        escrowFlop = Math.min(Math.max(freeFlopWhole, 0), 10);
+        const cap =
+          options.maxAutoEscrowFlop && Number.isFinite(options.maxAutoEscrowFlop) && options.maxAutoEscrowFlop > 0
+            ? options.maxAutoEscrowFlop
+            : 25;
+        const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
+        const freeFlopWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
+        escrowFlop = Math.min(Math.max(freeFlopWhole, 0), cap);
       }
 
       if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) {
