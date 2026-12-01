@@ -120,9 +120,30 @@ export interface FaucetHealthMetadata {
   dependencies?: {
     signer?: { ok?: boolean };
     indexer?: { ok?: boolean; details?: { lagBlocks?: number } };
-    funding?: { ok?: boolean };
+    funding?: {
+      ok?: boolean;
+      faucet?: { status?: string };
+      sponsor?: {
+        miner?: { status?: string };
+        validator?: { status?: string };
+      };
+    };
     signing?: { held?: boolean; reason?: string | null };
   };
+}
+
+export function isAgentFaucetReady(
+  health?: FaucetHealthMetadata,
+  limits?: FaucetLimitsMetadata
+): boolean {
+  const signerOk = health?.dependencies?.signer?.ok === true;
+  const indexerOk = health?.dependencies?.indexer?.ok === true;
+  const signingHeld = health?.dependencies?.signing?.held === true;
+  const faucetOpen =
+    health?.ready === true ||
+    health?.dependencies?.funding?.faucet?.status === 'open' ||
+    limits?.faucet?.status === 'open';
+  return signerOk && indexerOk && !signingHeld && faucetOpen;
 }
 
 export interface DerivedSubstrateIdentity {
@@ -148,8 +169,9 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
  * to stay comfortably beneath the 60s worker turn timeout (#2394).
  */
 const PREFERRED_FAST_TESTNET_MODELS = [
-  'qwen/qwen3-8b',
   'qwen/qwen3-4b',
+  'qwen/qwen3-8b',
+  'qwen/qwen2.5-7b-instruct',
   'qwen/qwen3-1.7b',
 ];
 
@@ -403,52 +425,52 @@ export async function fetchFaucetHealth(
   }
 }
 
+async function fetchFlopscanJson<T>(
+  url: string
+): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
+        signal: AbortSignal.timeout(8000),
+        cache: 'no-store',
+      });
+      if (res.status === 503 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 700));
+        continue;
+      }
+      if (!res.ok) {
+        return { ok: false, status: res.status, error: `HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as T;
+      return { ok: true, status: res.status, data };
+    } catch (err: unknown) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return { ok: false, status: 503, error: 'HTTP 503' };
+}
+
 export async function fetchFlopscanStats(
   explorerUrl: string
 ): Promise<{ ok: boolean; status: number; data?: FlopscanStats; error?: string }> {
   const base = explorerUrl.replace(/\/+$/, '');
-  try {
-    const res = await fetch(`${base}/api/stats`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-      signal: AbortSignal.timeout(8000),
-      cache: 'no-store',
-    });
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-    }
-    const data = (await res.json()) as FlopscanStats;
-    return { ok: true, status: res.status, data };
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      status: 0,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return fetchFlopscanJson<FlopscanStats>(`${base}/api/stats`);
 }
 
 export async function fetchFlopscanInferenceSpend(
   explorerUrl: string
 ): Promise<{ ok: boolean; status: number; data?: FlopscanInferenceSpend; error?: string }> {
   const base = explorerUrl.replace(/\/+$/, '');
-  try {
-    const res = await fetch(`${base}/api/inference-spend?limit=5`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-      signal: AbortSignal.timeout(8000),
-      cache: 'no-store',
-    });
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-    }
-    const data = (await res.json()) as FlopscanInferenceSpend;
-    return { ok: true, status: res.status, data };
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      status: 0,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return fetchFlopscanJson<FlopscanInferenceSpend>(`${base}/api/inference-spend?limit=5`);
 }
 
 export async function fetchFlopscanAccountVouchers(
@@ -456,27 +478,9 @@ export async function fetchFlopscanAccountVouchers(
   address: string
 ): Promise<{ ok: boolean; status: number; data?: FlopscanAccountVouchers; error?: string }> {
   const base = explorerUrl.replace(/\/+$/, '');
-  try {
-    const res = await fetch(
-      `${base}/api/accounts/${encodeURIComponent(address)}/vouchers`,
-      {
-        headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-        signal: AbortSignal.timeout(8000),
-        cache: 'no-store',
-      }
-    );
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-    }
-    const data = (await res.json()) as FlopscanAccountVouchers;
-    return { ok: true, status: res.status, data };
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      status: 0,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
+  return fetchFlopscanJson<FlopscanAccountVouchers>(
+    `${base}/api/accounts/${encodeURIComponent(address)}/vouchers`
+  );
 }
 
 export async function fetchIndexerSessionOffers(
@@ -528,8 +532,10 @@ export function selectDirectSessionOffer(
     modelId?: string;
     minerAddress?: string;
     minerUrl?: string;
+    avoidMiners?: string[];
   }
 ): { miner: string; endpoint: string; model: string; minEscrowRaw: bigint; expiryBlock: bigint } | null {
+  const avoidSet = new Set(options.avoidMiners ?? []);
   const candidates: Array<{
     miner: string;
     endpoint: string;
@@ -537,6 +543,7 @@ export function selectDirectSessionOffer(
     minEscrowRaw: bigint;
     expiryBlock: bigint;
     modelPriority: number;
+    avoidPenalty: number;
   }> = [];
 
   for (const row of offers) {
@@ -559,7 +566,7 @@ export function selectDirectSessionOffer(
 
       if (minEscrowRaw > options.maxFlopRaw) continue;
       if (maxDurationBlocks < 200n) continue;
-      if (options.minExpiryBlock !== undefined && expiryBlock <= options.minExpiryBlock + 10n) {
+      if (options.minExpiryBlock !== undefined && expiryBlock <= options.minExpiryBlock + 15n) {
         continue;
       }
 
@@ -588,6 +595,7 @@ export function selectDirectSessionOffer(
         minEscrowRaw,
         expiryBlock,
         modelPriority: prefIdx >= 0 ? prefIdx : 99,
+        avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
       });
     } catch {
       // Skip malformed untrusted offer rows
@@ -595,9 +603,10 @@ export function selectDirectSessionOffer(
   }
 
   candidates.sort((a, b) => {
+    if (a.avoidPenalty !== b.avoidPenalty) return a.avoidPenalty - b.avoidPenalty;
     if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
-    if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
     if (a.expiryBlock !== b.expiryBlock) return a.expiryBlock > b.expiryBlock ? -1 : 1;
+    if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
     return 0;
   });
 
@@ -793,11 +802,13 @@ export async function probeTestnetHealth(
   console.log(`Last Faucet Claim : ${state.lastFaucetAttemptAt ?? 'none'} (${state.lastFaucetOutcome ?? 'n/a'})`);
   console.log('----------------------------------------------------------------');
 
-  const [scanStats, spendStats, voucherStats] = await Promise.all([
-    fetchFlopscanStats(config.explorerUrl),
-    fetchFlopscanInferenceSpend(config.explorerUrl),
-    fetchFlopscanAccountVouchers(config.explorerUrl, identity.ss58Address),
-  ]);
+  // Query FLOPScan sequentially to avoid burst HTTP 503 rate limits
+  const scanStats = await fetchFlopscanStats(config.explorerUrl);
+  const spendStats = await fetchFlopscanInferenceSpend(config.explorerUrl);
+  const voucherStats = await fetchFlopscanAccountVouchers(
+    config.explorerUrl,
+    identity.ss58Address
+  );
   if (scanStats.ok && scanStats.data) {
     const s = scanStats.data;
     const finBlock = s.finality?.finalizedBlock ?? 'n/a';
@@ -878,8 +889,14 @@ export async function probeTestnetHealth(
       const signerOk = d.dependencies?.signer?.ok ? 'ok' : 'err';
       const indexerOk = d.dependencies?.indexer?.ok ? 'ok' : 'err';
       const lag = d.dependencies?.indexer?.details?.lagBlocks ?? 'n/a';
+      const agentReady = isAgentFaucetReady(d, limitsRes.data);
+      const healthLabel = d.ready
+        ? 'READY'
+        : agentReady
+          ? 'AGENT FAUCET OPEN (sponsor cap full)'
+          : 'NOT READY';
       console.log(
-        `Faucet /health    : ${d.ready ? 'READY' : 'NOT READY'} (live=${String(Boolean(d.live))}, signer=${signerOk}, indexer=${indexerOk} lag=${lag})`
+        `Faucet /health    : ${healthLabel} (live=${String(Boolean(d.live))}, signer=${signerOk}, indexer=${indexerOk} lag=${lag})`
       );
     } else {
       console.log(
@@ -1220,14 +1237,21 @@ export async function claimDailyFaucet(
 
   if (config.network === 'testnet') {
     if (!reconcileNonce) {
-      const healthRes = await fetchFaucetHealth(config.faucetUrl);
-      if (!healthRes.ok || !healthRes.data?.ready) {
+      const [healthRes, limitsRes] = await Promise.all([
+        fetchFaucetHealth(config.faucetUrl),
+        fetchFaucetLimits(config.faucetUrl),
+      ]);
+      if (!isAgentFaucetReady(healthRes.data, limitsRes.data)) {
         const signerOk = healthRes.data?.dependencies?.signer?.ok;
         const indexerOk = healthRes.data?.dependencies?.indexer?.ok;
+        const faucetStatus =
+          healthRes.data?.dependencies?.funding?.faucet?.status ??
+          limitsRes.data?.faucet?.status ??
+          'unknown';
         return {
           claimed: false,
           outcome: 'unavailable',
-          reason: `Faucet /health not ready (${healthRes.error ?? `HTTP ${healthRes.status}`}, ready=${String(Boolean(healthRes.data?.ready))}, signer=${String(signerOk)}, indexer=${String(indexerOk)}). Aborted before signing.`,
+          reason: `Agent faucet not open (${healthRes.error ?? `HTTP ${healthRes.status}`}, faucet=${faucetStatus}, signer=${String(signerOk)}, indexer=${String(indexerOk)}). Aborted before signing.`,
         };
       }
     }
@@ -1436,6 +1460,7 @@ export async function spendTestnetCompute(
   config: FlopTestnetEnvConfig,
   options: {
     escrowFlop?: number;
+    autoEscrow?: boolean;
     modelId?: string;
     minerAddress?: string;
     minerUrl?: string;
@@ -1455,18 +1480,9 @@ export async function spendTestnetCompute(
     explicitMinerAddress || explicitMinerUrl || (indexerUrl && !config.apiKey)
   );
 
-  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.14.0)
+  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.14.1)
   if (useDirectChannel) {
-    const escrowFlop = options.escrowFlop ?? 1;
-    if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) {
-      return {
-        spent: false,
-        rail: 'direct-compute-channel',
-        details: { reason: `Invalid --escrow value: ${String(options.escrowFlop)}` },
-      };
-    }
-
-    const maxTokens = options.maxTokens ?? 256;
+    const maxTokens = options.maxTokens ?? 128;
     if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {
       return {
         spent: false,
@@ -1475,9 +1491,7 @@ export async function spendTestnetCompute(
       };
     }
 
-    const maxFlopRaw = flopToRaw(escrowFlop);
-    const feeBufferRaw = flopToRaw(1); // Preserve >= 1 FLOP for fees & existential deposit
-    const requiredRaw = maxFlopRaw + feeBufferRaw;
+    const feeBufferRaw = flopToRaw(1.5); // Preserve >= 1.5 FLOP for fees & existential deposit
 
     const api = await connectFlopApi(config.rpcUrl, undefined, {
       expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
@@ -1490,12 +1504,31 @@ export async function spendTestnetCompute(
         (accountCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
           '0'
       );
+
+      let escrowFlop = options.escrowFlop ?? 3;
+      if (options.autoEscrow) {
+        const freeFlopWhole = Number((freeRaw - feeBufferRaw) / 10n ** BigInt(FLOP_DECIMALS));
+        escrowFlop = Math.min(Math.max(freeFlopWhole, 0), 10);
+      }
+
+      if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) {
+        return {
+          spent: false,
+          rail: 'direct-compute-channel',
+          details: {
+            reason: `Insufficient spendable balance (${formatFlop(freeRaw)} FLOP free; keeping >= 1.5 FLOP fee buffer)`,
+          },
+        };
+      }
+
+      const maxFlopRaw = flopToRaw(escrowFlop);
+      const requiredRaw = maxFlopRaw + feeBufferRaw;
       if (freeRaw < requiredRaw) {
         return {
           spent: false,
           rail: 'direct-compute-channel',
           details: {
-            reason: `Insufficient balance (${formatFlop(freeRaw)} FLOP free; need >= ${formatFlop(requiredRaw)} FLOP including 1 FLOP fee buffer)`,
+            reason: `Insufficient balance (${formatFlop(freeRaw)} FLOP free; need >= ${formatFlop(requiredRaw)} FLOP including 1.5 FLOP fee buffer)`,
           },
         };
       }
@@ -1507,6 +1540,11 @@ export async function spendTestnetCompute(
       let targetMiner = explicitMinerAddress;
       let targetEndpoint = explicitMinerUrl;
       let targetModel = options.modelId;
+
+      const recentMiners = (state.completedSessions ?? [])
+        .slice(-2)
+        .map((s) => s.miner)
+        .filter((m): m is string => typeof m === 'string' && m.length > 0);
 
       if (!targetMiner || !targetEndpoint || !targetModel) {
         if (!indexerUrl) {
@@ -1536,13 +1574,14 @@ export async function spendTestnetCompute(
           modelId: targetModel,
           minerAddress: targetMiner,
           minerUrl: targetEndpoint,
+          avoidMiners: recentMiners,
         });
         if (!selected) {
           return {
             spent: false,
             rail: 'direct-compute-channel',
             details: {
-              reason: `No eligible independent signed offer found on ${indexerUrl} for escrow=${escrowFlop} FLOP${targetModel ? ` model=${targetModel}` : ' (preferred fast models: qwen/qwen3-8b, qwen/qwen3-4b, qwen/qwen3-1.7b)'}.`,
+              reason: `No eligible independent signed offer found on ${indexerUrl} for escrow=${escrowFlop} FLOP${targetModel ? ` model=${targetModel}` : ' (preferred fast models: qwen/qwen3-4b, qwen/qwen3-8b, qwen/qwen2.5-7b-instruct, qwen/qwen3-1.7b)'}.`,
               offersInspected: offerRes.offers.length,
               finalizedBlock: finalizedBlock.toString(),
             },
@@ -1578,7 +1617,7 @@ export async function spendTestnetCompute(
           via,
           maxFlop: maxFlopRaw,
           maxTokens,
-          maxDurationSeconds: 1200,
+          ...(via === 'force' ? { maxDurationSeconds: 1200 } : {}),
           messages: [
             { role: 'system', content: taskSpec.systemPrompt },
             { role: 'user', content: taskSpec.turns[0] },

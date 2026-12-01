@@ -32,6 +32,9 @@ function parseArgs(argv: string[]) {
     rawVia === 'auto' || rawVia === 'offer' || rawVia === 'force' ? rawVia : undefined;
   const rawMaxTokens = getValue('--max-tokens');
 
+  const rawEscrow = getValue('--escrow');
+  const autoEscrow = rawEscrow?.toLowerCase() === 'auto';
+
   return {
     mode,
     refundChannelId,
@@ -45,7 +48,8 @@ function parseArgs(argv: string[]) {
     indexerUrl: getValue('--indexer'),
     via,
     maxTokens: rawMaxTokens ? Number(rawMaxTokens) : undefined,
-    escrowFlop: getValue('--escrow') ? Number(getValue('--escrow')) : undefined,
+    autoEscrow,
+    escrowFlop: rawEscrow && !autoEscrow ? Number(rawEscrow) : undefined,
   };
 }
 
@@ -95,6 +99,7 @@ async function main() {
     console.log(`[2/2] Executing organic inference spend on ${config.network}...`);
     const spendRes = await spendTestnetCompute(seedHex, config, {
       escrowFlop: args.escrowFlop,
+      autoEscrow: args.autoEscrow || (args.mode === 'run' && args.escrowFlop === undefined),
       modelId: args.modelId,
       minerAddress: args.minerAddress,
       minerUrl: args.minerUrl,
