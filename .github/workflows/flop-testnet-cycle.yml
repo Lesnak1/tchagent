@@ -2,9 +2,9 @@ name: FLOP Testnet Autonomous Agent Cycle
 
 on:
   schedule:
-    # Run every 3 hours at minute :17 to avoid top-of-the-hour burst contention.
+    # Run every 2 hours at minute :23 to avoid top-of-the-hour burst contention.
     # Stateless on-chain guards prevent faucet spam (24h cooldown) and overlapping channels.
-    - cron: '17 */3 * * *'
+    - cron: '23 */2 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -17,6 +17,11 @@ on:
           - doctor
           - faucet
           - spend
+      max_sessions:
+        description: 'Max inference sessions in cycle mode (1-5)'
+        required: false
+        default: '3'
+        type: string
 
 permissions:
   contents: read
@@ -71,4 +76,9 @@ jobs:
           TECHNOCORE_URL: https://technocore.chat
         run: |
           MODE="${{ github.event.inputs.mode || 'cycle' }}"
-          npx tsx scripts/flop-testnet-agent.ts "--${MODE}"
+          if [ "$MODE" = "cycle" ]; then
+            MAX_SESSIONS="${{ github.event.inputs.max_sessions || '3' }}"
+            npx tsx scripts/flop-testnet-agent.ts --cycle --max-sessions "$MAX_SESSIONS"
+          else
+            npx tsx scripts/flop-testnet-agent.ts "--${MODE}"
+          fi

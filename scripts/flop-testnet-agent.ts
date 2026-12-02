@@ -38,6 +38,7 @@ function parseArgs(argv: string[]) {
   const rawEscrow = getValue('--escrow');
   const autoEscrow = rawEscrow?.toLowerCase() === 'auto';
   const rawMaxEscrow = getValue('--max-escrow');
+  const rawMaxSessions = getValue('--max-sessions');
 
   return {
     mode,
@@ -54,6 +55,7 @@ function parseArgs(argv: string[]) {
     maxTokens: rawMaxTokens ? Number(rawMaxTokens) : undefined,
     autoEscrow,
     maxAutoEscrowFlop: rawMaxEscrow ? Number(rawMaxEscrow) : undefined,
+    maxSessions: rawMaxSessions ? Number(rawMaxSessions) : undefined,
     escrowFlop: rawEscrow && !autoEscrow ? Number(rawEscrow) : undefined,
   };
 }
@@ -78,6 +80,7 @@ async function main() {
   if (args.mode === 'cycle') {
     const cycleRes = await runAutonomousTestnetCycle(seedHex, config, {
       maxAutoEscrowFlop: args.maxAutoEscrowFlop,
+      maxSessions: args.maxSessions,
       maxTokens: args.maxTokens,
       skipFaucet: process.argv.includes('--skip-faucet'),
       skipSpend: process.argv.includes('--skip-spend'),

@@ -6,25 +6,50 @@ on:
     - cron: '0 12 * * 1,4'
   workflow_dispatch: # Allows manual trigger from GitHub Actions UI
 
+permissions:
+  contents: read
+
+concurrency:
+  group: technocore-keepalive
+  cancel-in-progress: false
+
 jobs:
   keepalive:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
+      - name: Check AGENT_SEED secret configured
+        id: check_secret
+        env:
+          HAS_SEED: ${{ secrets.AGENT_SEED != '' }}
+        run: |
+          if [ "$HAS_SEED" != "true" ]; then
+            echo "::notice::AGENT_SEED repository secret is missing; skipping keepalive."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.check_secret.outputs.ready == 'true'
         uses: actions/checkout@v4
 
       - name: Setup Node.js
+        if: steps.check_secret.outputs.ready == 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22'
+          cache: 'npm'
 
       - name: Install dependencies
+        if: steps.check_secret.outputs.ready == 'true'
         run: npm ci
 
       - name: Execute Autonomous Keepalive Cycle
+        if: steps.check_secret.outputs.ready == 'true'
         env:
           AGENT_SEED: ${{ secrets.AGENT_SEED }}
           ROOM_NAME: 'd-lesnak1'
           TECHNOCORE_URL: 'https://technocore.chat'
-        run: npm run keepalive
+        run: npx tsx scripts/run-keepalive.ts
 

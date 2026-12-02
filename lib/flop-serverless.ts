@@ -86,7 +86,8 @@ async function fetchJsonWithRetry<T>(
   url: string,
   timeoutMs = 8000
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const res = await fetch(url, {
         headers: {
@@ -96,8 +97,8 @@ async function fetchJsonWithRetry<T>(
         signal: AbortSignal.timeout(timeoutMs),
         cache: 'no-store',
       });
-      if (res.status === 503 && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 700));
+      if ((res.status === 503 || res.status === 429) && attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
         continue;
       }
       if (!res.ok) {
@@ -106,8 +107,8 @@ async function fetchJsonWithRetry<T>(
       const data = (await res.json()) as T;
       return { ok: true, status: res.status, data };
     } catch (err: unknown) {
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 500));
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
         continue;
       }
       return {
@@ -138,7 +139,7 @@ export async function fetchOnchainFaucetCooldown(
       success?: boolean;
       timestamp?: number;
     }>
-  >(`${base}/api/accounts/${encodeURIComponent(address)}/transactions?limit=20`);
+  >(`${base}/api/accounts/${encodeURIComponent(address)}/transactions?limit=50`);
 
   if (!res.ok || !Array.isArray(res.data)) {
     return {

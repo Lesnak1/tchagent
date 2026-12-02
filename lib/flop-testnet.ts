@@ -1924,8 +1924,10 @@ export async function spendTestnetCompute(
  * Stateless 24/7 autonomous Testnet cycle designed for GitHub Actions & local cron:
  * 1) Inspects on-chain channels -> auto-refunds any expired open channel; blocks overlap if an active open channel exists.
  * 2) Runs one polite, on-chain-cooldown-guarded Testnet agent faucet refill attempt (+10 FLOP).
- * 3) If free balance covers >= 1 FLOP above the 1.5 FLOP fee buffer and no active channel is open,
- *    executes one verified independent-miner ComputeChannel session (1:1 Agent Voucher mint).
+ * 3) While free balance covers >= 1 FLOP above the 1.5 FLOP fee buffer and no active channel is open,
+ *    executes up to `maxSessions` (default 3) verified independent-miner ComputeChannel sessions
+ *    (1:1 Agent Voucher mint), rotating across distinct miners and failing over up to 3 miners if
+ *    an individual offer expires or refuses before opening a channel.
  * Always exits cleanly without false-alarm failures when faucet is busy/cooldown or balance is at fee buffer.
  */
 export async function runAutonomousTestnetCycle(
@@ -1933,6 +1935,8 @@ export async function runAutonomousTestnetCycle(
   config: FlopTestnetEnvConfig,
   options: {
     maxAutoEscrowFlop?: number;
+    maxSessions?: number;
+    maxMinerAttemptsPerSession?: number;
     maxTokens?: number;
     skipFaucet?: boolean;
     skipSpend?: boolean;
@@ -1944,17 +1948,39 @@ export async function runAutonomousTestnetCycle(
   activeOpenChannelId: string | null;
   faucet: Record<string, unknown>;
   spend: Record<string, unknown>;
+  sessions: Array<Record<string, unknown>>;
   vouchers: Record<string, unknown>;
 }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
   const refunds: Array<Record<string, unknown>> = [];
   let activeOpenChannelId: string | null = null;
-  const recentSettledMiners: string[] = [];
+  const avoidMiners = new Set<string>();
 
-  // Phase 1: On-chain channel audit & expired channel recovery
+  const maxSessions = Math.min(
+    Math.max(
+      typeof options.maxSessions === 'number' && Number.isFinite(options.maxSessions)
+        ? Math.floor(options.maxSessions)
+        : 3,
+      1
+    ),
+    5
+  );
+  const maxMinerAttempts = Math.min(
+    Math.max(
+      typeof options.maxMinerAttemptsPerSession === 'number' &&
+        Number.isFinite(options.maxMinerAttemptsPerSession)
+        ? Math.floor(options.maxMinerAttemptsPerSession)
+        : 3,
+      1
+    ),
+    5
+  );
+
+  // Phase 1: On-chain channel audit & expired channel recovery (paced to avoid FLOPScan 503 bursts)
   const scanStats = await fetchFlopscanStats(config.explorerUrl);
   const finalizedBlock =
     scanStats.data?.finality?.finalizedBlock ?? scanStats.data?.latestBlockNumber ?? 0;
+  await new Promise((r) => setTimeout(r, 500));
   const channelAudit = await fetchOnchainAccountChannels(
     config.explorerUrl,
     identity.ss58Address
@@ -1962,8 +1988,8 @@ export async function runAutonomousTestnetCycle(
 
   if (channelAudit.ok) {
     for (const ch of channelAudit.channels) {
-      if (ch.status === 'settled' && recentSettledMiners.length < 2) {
-        recentSettledMiners.push(ch.miner);
+      if (ch.status === 'settled' && avoidMiners.size < 3) {
+        avoidMiners.add(ch.miner);
       }
       if (ch.status === 'open') {
         if (finalizedBlock > 0 && finalizedBlock > ch.openedBlock + 1200) {
@@ -1992,7 +2018,24 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
-  // Phase 3: Balance-gated direct ComputeChannel spend (1:1 Agent Vouchers)
+  const readFreeBalanceRaw = async (): Promise<bigint> => {
+    const api = await connectFlopApi(config.rpcUrl, undefined, {
+      expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+      timeoutMs: 30_000,
+    });
+    try {
+      const acctCodec = await api.query.system.account(identity.ss58Address);
+      return BigInt(
+        (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
+          '0'
+      );
+    } finally {
+      await api.disconnect();
+    }
+  };
+
+  // Phase 3: Balance-gated direct ComputeChannel spend (1:1 Agent Vouchers, multi-miner failover)
+  const sessions: Array<Record<string, unknown>> = [];
   let spendResult: Record<string, unknown> = { skipped: true };
   if (options.skipSpend) {
     spendResult = { skipped: true, reason: 'skipSpend requested' };
@@ -2002,46 +2045,97 @@ export async function runAutonomousTestnetCycle(
       reason: `Active open channel ${activeOpenChannelId} already in flight; refusing overlap.`,
     };
   } else {
-    const api = await connectFlopApi(config.rpcUrl, undefined, {
-      expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-      timeoutMs: 30_000,
-    });
-    let freeRaw = 0n;
-    try {
-      const acctCodec = await api.query.system.account(identity.ss58Address);
-      freeRaw = BigInt(
-        (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
-          '0'
-      );
-    } finally {
-      await api.disconnect();
-    }
-
     const feeBufferRaw = flopToRaw(1.5);
-    const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
-    const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
+    const maxEscrowPerSession = options.maxAutoEscrowFlop ?? 50;
 
-    if (spendableWhole < 1) {
-      spendResult = {
-        skipped: true,
-        reason: `Free balance (${formatFlop(freeRaw)} FLOP) is at/near the 1.5 FLOP fee buffer; waiting for next refill.`,
-        freeFlop: formatFlop(freeRaw),
-      };
-    } else {
-      console.log(
-        `[cycle 2/2] Free balance=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
-      );
-      const sRes = await spendTestnetCompute(seedHex, config, {
-        autoEscrow: true,
-        maxAutoEscrowFlop: options.maxAutoEscrowFlop ?? 25,
-        maxTokens: options.maxTokens ?? 128,
-        via: 'offer',
-        extraAvoidMiners: recentSettledMiners,
-      });
-      spendResult = sRes as unknown as Record<string, unknown>;
+    for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
+      const freeRaw = await readFreeBalanceRaw();
+      const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
+      const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
+
+      if (spendableWhole < 1) {
+        if (sessions.length === 0) {
+          spendResult = {
+            skipped: true,
+            reason: `Free balance (${formatFlop(freeRaw)} FLOP) is at/near the 1.5 FLOP fee buffer; waiting for next refill.`,
+            freeFlop: formatFlop(freeRaw),
+          };
+        } else {
+          console.log(
+            `[cycle 2/2] Remaining free balance (${formatFlop(freeRaw)} FLOP) is at fee buffer after ${sessions.length} session(s); done.`
+          );
+        }
+        break;
+      }
+
+      let sessionSettled = false;
+      let openedChannelAndFailed = false;
+      let lastAttemptResult: Record<string, unknown> | null = null;
+
+      for (let attempt = 1; attempt <= maxMinerAttempts; attempt++) {
+        console.log(
+          `[cycle 2/2] Session ${sessionIdx}/${maxSessions} (attempt ${attempt}/${maxMinerAttempts}): free=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
+        );
+        const sRes = await spendTestnetCompute(seedHex, config, {
+          autoEscrow: true,
+          maxAutoEscrowFlop: maxEscrowPerSession,
+          maxTokens: options.maxTokens ?? 128,
+          via: 'offer',
+          extraAvoidMiners: Array.from(avoidMiners),
+        });
+        lastAttemptResult = sRes as unknown as Record<string, unknown>;
+
+        const usedMiner =
+          typeof sRes.details?.miner === 'string' && sRes.details.miner.length > 0
+            ? sRes.details.miner
+            : undefined;
+        if (usedMiner) {
+          avoidMiners.add(usedMiner);
+        }
+
+        if (sRes.spent) {
+          sessionSettled = true;
+          sessions.push(lastAttemptResult);
+          spendResult = lastAttemptResult;
+          break;
+        }
+
+        const openedChannelId =
+          typeof sRes.details?.channelId === 'string' ? sRes.details.channelId : undefined;
+        if (openedChannelId) {
+          // A channel was opened on-chain and did not settle cleanly; stop immediately to avoid overlapping channels.
+          activeOpenChannelId = openedChannelId;
+          openedChannelAndFailed = true;
+          spendResult = lastAttemptResult;
+          console.log(
+            `[cycle 2/2] Session failed after opening channel ${openedChannelId}; stopping to prevent overlap (will auto-refund after timeout if unsettled).`
+          );
+          break;
+        }
+
+        console.log(
+          `[cycle 2/2] Pre-open attempt ${attempt}/${maxMinerAttempts} failed (${String(sRes.details?.reason ?? 'unknown')}); ${attempt < maxMinerAttempts ? 'failing over to another independent miner...' : 'giving up for this cycle.'}`
+        );
+        if (attempt < maxMinerAttempts) {
+          await new Promise((r) => setTimeout(r, 3_000));
+        }
+      }
+
+      if (!sessionSettled) {
+        if (!openedChannelAndFailed && lastAttemptResult && sessions.length === 0) {
+          spendResult = lastAttemptResult;
+        }
+        break;
+      }
+
+      if (sessionIdx < maxSessions) {
+        console.log('[cycle 2/2] Waiting 10s for settlement finality before checking remaining balance...');
+        await new Promise((r) => setTimeout(r, 10_000));
+      }
     }
   }
 
+  await new Promise((r) => setTimeout(r, 500));
   const vouchers = await fetchOnchainAccountVouchers(
     config.explorerUrl,
     identity.ss58Address
@@ -2054,6 +2148,7 @@ export async function runAutonomousTestnetCycle(
     activeOpenChannelId,
     faucet: faucetResult,
     spend: spendResult,
+    sessions,
     vouchers: vouchers as unknown as Record<string, unknown>,
   };
 }

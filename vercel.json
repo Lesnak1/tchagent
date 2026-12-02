@@ -6,7 +6,7 @@
     },
     {
       "path": "/api/faucet-cron",
-      "schedule": "0 9 * * *"
+      "schedule": "15 16 * * *"
     }
   ]
 }
