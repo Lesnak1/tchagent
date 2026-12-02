@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { safeSecretEquals } from '@/lib/crypto';
 import { runServerlessFaucetClaim } from '@/lib/flop-serverless';
 
 export const dynamic = 'force-dynamic';
@@ -8,7 +9,7 @@ export async function GET(request: NextRequest) {
   const authHeader = request.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
 
-  if (cronSecret && authHeader !== `Bearer ${cronSecret}`) {
+  if (cronSecret && !safeSecretEquals(authHeader, `Bearer ${cronSecret}`)) {
     return NextResponse.json(
       { error: 'Unauthorized: Invalid or missing CRON_SECRET' },
       { status: 401 }

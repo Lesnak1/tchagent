@@ -1,0 +1,459 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import test from 'node:test';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { Keyring } from '@polkadot/keyring';
+import { cryptoWaitReady } from '@polkadot/util-crypto';
+import {
+  D10_FAUCET_GENESIS_HASH,
+  FLOP_SS58_FORMAT,
+  d10AgentClaimMessage,
+  flopToRaw,
+} from '@flop-labs/sdk';
+import {
+  b58decode,
+  b58encode,
+  createHtlcLock,
+  didToPublicKey,
+  safeSecretEquals,
+  seedToDid,
+  seedToSs58,
+  signRoomMessage,
+  signTestnetFaucetClaim,
+  verifyRoomMessage,
+} from '../lib/crypto';
+import {
+  FLOP_TESTNET_FAUCET_SIGNER,
+  FLOP_TESTNET_GENESIS_HASH,
+  fetchOnchainFaucetCooldown,
+  formatRawFlop,
+  runServerlessFaucetClaim,
+  sanitizeFaucetBody,
+} from '../lib/flop-serverless';
+import {
+  type IndexerSessionOfferRow,
+  buildOrganicAgentTask,
+  isAgentFaucetReady,
+  sanitizeFaucetError,
+  selectDirectSessionOffer,
+} from '../lib/flop-testnet';
+import { buildTclkOffer } from '../lib/tclk';
+
+// Strictly synthetic deterministic test seeds (NEVER a real wallet seed)
+const TEST_SEED_A = '11'.repeat(32);
+const TEST_SEED_B = '22'.repeat(32);
+
+function makeOffer(overrides: {
+  miner?: string;
+  endpoint?: string | null;
+  model?: string | null;
+  minEscrowFlop?: number;
+  maxDuration?: string;
+  expiry?: string;
+  capacityHint?: number;
+  forward?: boolean;
+} = {}): IndexerSessionOfferRow {
+  return {
+    offer: {
+      miner: overrides.miner ?? '5MinerDefault11111111111111111111111111111111111',
+      modelHash: '0x' + 'aa'.repeat(32),
+      precision: 1,
+      enclaveKey: '0x' + 'bb'.repeat(32),
+      minEscrow: flopToRaw(overrides.minEscrowFlop ?? 3).toString(),
+      maxTurns: 4,
+      maxDuration: overrides.maxDuration ?? '1200',
+      capacityHint: overrides.capacityHint ?? 1,
+      expiry: overrides.expiry ?? '600000',
+      nonce: '1',
+      forward: overrides.forward ?? false,
+    },
+    minerSignature: '0x' + 'cc'.repeat(64),
+    endpoint: overrides.endpoint === undefined ? 'https://m1.flopmesh.com' : overrides.endpoint,
+    model_slug: overrides.model === undefined ? 'qwen/qwen3-4b' : overrides.model,
+  };
+}
+
+async function withMockServer(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+  fn: (baseUrl: string) => Promise<void>
+): Promise<void> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
+}
+
+test('crypto: pure-JS SS58 derivation matches Polkadot.js Keyring byte-for-byte', async () => {
+  await cryptoWaitReady();
+  const keyring = new Keyring({ type: 'ed25519', ss58Format: FLOP_SS58_FORMAT });
+
+  for (const seed of [TEST_SEED_A, TEST_SEED_B]) {
+    const pure = seedToSs58(seed, FLOP_SS58_FORMAT);
+    const pair = keyring.addFromSeed(Buffer.from(seed, 'hex'));
+    assert.equal(pure.ss58Address, pair.address);
+    assert.deepEqual(didToPublicKey(pure.did), pure.publicKey);
+  }
+});
+
+test('crypto: base58 preserves leading zeros and faucet claim message matches @flop-labs/sdk', () => {
+  const raw = Uint8Array.from([0, 0, 1, 2, 3, 255]);
+  const enc = b58encode(raw);
+  assert.ok(enc.startsWith('11'));
+  assert.deepEqual(b58decode(enc), raw);
+
+  const { ss58Address, publicKey } = seedToSs58(TEST_SEED_A, 42);
+  const nonce = '1796200000000';
+  const signed = signTestnetFaucetClaim(TEST_SEED_A, FLOP_TESTNET_GENESIS_HASH, ss58Address, nonce);
+  assert.equal(FLOP_TESTNET_GENESIS_HASH, D10_FAUCET_GENESIS_HASH);
+  assert.equal(signed.message, d10AgentClaimMessage(ss58Address, nonce));
+
+  const sigBytes = Buffer.from(signed.signature.slice(2), 'hex');
+  assert.equal(sigBytes.length, 64);
+  assert.equal(
+    ed25519.verify(sigBytes, new TextEncoder().encode(signed.message), publicKey),
+    true
+  );
+});
+
+test('crypto: Technocore room signatures reject tampering and safeSecretEquals enforces exact match', () => {
+  const { did } = seedToDid(TEST_SEED_A);
+  const { signature } = signRoomMessage(TEST_SEED_A, 'd-lesnak1', 12345, 'hello world');
+  assert.equal(verifyRoomMessage(did, 'd-lesnak1', 12345, 'hello world', signature), true);
+  assert.equal(verifyRoomMessage(did, '/r/d-lesnak1/', 12345, 'hello world', signature), true);
+  assert.equal(verifyRoomMessage(did, 'd-lesnak1', 12346, 'hello world', signature), false);
+  assert.equal(verifyRoomMessage(did, 'd-lesnak1', 12345, 'tampered', signature), false);
+  assert.equal(verifyRoomMessage(did, 'other-room', 12345, 'hello world', signature), false);
+
+  assert.equal(safeSecretEquals('Bearer secret-123', 'Bearer secret-123'), true);
+  assert.equal(safeSecretEquals('Bearer secret-124', 'Bearer secret-123'), false);
+  assert.equal(safeSecretEquals('short', 'Bearer secret-123'), false);
+  assert.equal(safeSecretEquals(null, 'secret'), false);
+  assert.equal(safeSecretEquals(undefined, 'secret'), false);
+});
+
+test('offer selection: enforces anti-self-deal, expiry, budget, fast-model preference, fallback, capacity, and failover', () => {
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const minerFastLowCap = '5MinerFastLowCap11111111111111111111111111111111';
+  const minerFastHighCap = '5MinerFastHighCap1111111111111111111111111111111';
+  const minerLargeCheap = '5MinerLargeCheap11111111111111111111111111111111';
+
+  const offers: IndexerSessionOfferRow[] = [
+    // Must be rejected: self-dealing
+    makeOffer({ miner: agent, model: 'qwen/qwen3-4b', minEscrowFlop: 1, capacityHint: 99 }),
+    // Must be rejected: forward offer
+    makeOffer({ miner: '5ForwardMiner', forward: true, minEscrowFlop: 1 }),
+    // Must be rejected: near expiry (<= finalized + 15)
+    makeOffer({ miner: '5ExpiringMiner', expiry: '586015', minEscrowFlop: 1 }),
+    // Must be rejected: insecure HTTP remote endpoint
+    makeOffer({ miner: '5HttpMiner', endpoint: 'http://evil.example.com', minEscrowFlop: 1 }),
+    // Valid fast offers
+    makeOffer({ miner: minerFastLowCap, model: 'qwen/qwen3-4b', minEscrowFlop: 4, capacityHint: 1 }),
+    makeOffer({ miner: minerFastHighCap, model: 'qwen/qwen3-4b', minEscrowFlop: 4, capacityHint: 4 }),
+    // Valid larger cheaper fallback offer (2.5 FLOP)
+    makeOffer({ miner: minerLargeCheap, model: 'qwen/qwen3-14b', minEscrowFlop: 2.5, capacityHint: 1 }),
+  ];
+
+  // 1. With 10 FLOP budget, prefers fast model + higher capacityHint over larger model & self-deal
+  const first = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+  });
+  assert.equal(first?.miner, minerFastHighCap);
+  assert.equal(first?.model, 'qwen/qwen3-4b');
+
+  // 2. Hard-excluding failed miner falls over cleanly to second fast miner
+  const second = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    excludeMiners: [minerFastHighCap],
+  });
+  assert.equal(second?.miner, minerFastLowCap);
+
+  // 3. Hard-excluding all fast miners falls back automatically to qwen/qwen3-14b instead of failing
+  const fallback = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    excludeMiners: [minerFastHighCap, minerFastLowCap],
+  });
+  assert.equal(fallback?.miner, minerLargeCheap);
+  assert.equal(fallback?.model, 'qwen/qwen3-14b');
+
+  // 4. With 3 FLOP budget (below 4 FLOP fast offers), automatically falls back to 2.5 FLOP 14B offer
+  const lowBudget = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(3),
+    minExpiryBlock: 586000n,
+  });
+  assert.equal(lowBudget?.miner, minerLargeCheap);
+
+  // 5. Hard-excluding EVERY valid miner returns null (never retries a failed miner!)
+  const none = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    excludeMiners: [minerFastHighCap, minerFastLowCap, minerLargeCheap],
+  });
+  assert.equal(none, null);
+});
+
+test('faucet helpers: readiness, Cloudflare Error 1015 HTML sanitization, and raw FLOP formatting', () => {
+  // Agent faucet open even when overall ready=false (sponsor cap full)
+  assert.equal(
+    isAgentFaucetReady(
+      {
+        ready: false,
+        dependencies: {
+          signer: { ok: true },
+          indexer: { ok: true },
+          signing: { held: false },
+          funding: { faucet: { status: 'open' } },
+        },
+      },
+      { network: 'testnet', faucet: { status: 'open' } }
+    ),
+    true
+  );
+
+  // Signing held must block claim
+  assert.equal(
+    isAgentFaucetReady({
+      ready: true,
+      dependencies: {
+        signer: { ok: true },
+        indexer: { ok: true },
+        signing: { held: true },
+      },
+    }),
+    false
+  );
+
+  const cfHtml = '<!DOCTYPE html><html><title>Access denied | Error 1015 You are being rate limited</title></html>';
+  assert.equal(
+    sanitizeFaucetError(cfHtml, 429),
+    'HTTP 429 - Cloudflare rate limited (Error 1015)'
+  );
+  assert.equal(sanitizeFaucetBody(cfHtml, 429), 'Cloudflare rate limited (Error 1015)');
+  assert.equal(sanitizeFaucetBody('<html><body>502 Bad Gateway</body></html>', 502), 'Non-JSON HTML error response');
+  assert.equal(formatRawFlop('8000000000000000000'), '8');
+  assert.equal(formatRawFlop('1889800000000000000'), '1.8898');
+});
+
+test('serverless faucet: retries FLOPScan 503, enforces on-chain 24h cooldown, genesis pin, and strict 200 validation', async () => {
+  const { ss58Address, publicKey } = seedToSs58(TEST_SEED_A, 42);
+  let txCalls = 0;
+  let faucetPosts = 0;
+  let mode: 'cooldown' | 'genesis_mismatch' | 'busy' | 'bad_200' | 'ok' = 'cooldown';
+
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || '/';
+      if (url.includes('/api/accounts/') && url.includes('/transactions')) {
+        txCalls++;
+        if (txCalls === 1) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Era-T reader unavailable' }));
+          return;
+        }
+        const txs =
+          mode === 'cooldown'
+            ? [
+                {
+                  hash: '0x' + '11'.repeat(32),
+                  sender: FLOP_TESTNET_FAUCET_SIGNER,
+                  success: true,
+                  timestamp: Date.now() - 2 * 3_600_000, // 2h ago -> active cooldown
+                },
+              ]
+            : [
+                {
+                  hash: '0x' + '22'.repeat(32),
+                  sender: FLOP_TESTNET_FAUCET_SIGNER,
+                  success: true,
+                  timestamp: Date.now() - 30 * 3_600_000, // 30h ago -> expired
+                },
+                {
+                  hash: '0x' + '33'.repeat(32),
+                  sender: FLOP_TESTNET_FAUCET_SIGNER,
+                  success: false, // failed tx must NOT trigger cooldown
+                  timestamp: Date.now() - 60_000,
+                },
+              ];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(txs));
+        return;
+      }
+
+      if (url === '/chain') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            genesisHash:
+              mode === 'genesis_mismatch' ? '0x' + '00'.repeat(32) : FLOP_TESTNET_GENESIS_HASH,
+          })
+        );
+        return;
+      }
+
+      if (url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ready: true,
+            dependencies: {
+              signer: { ok: true },
+              indexer: { ok: true },
+              signing: { held: false },
+              funding: { faucet: { status: 'open' } },
+            },
+          })
+        );
+        return;
+      }
+
+      if (url === '/limits') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            faucet: {
+              status: 'open',
+              signer: FLOP_TESTNET_FAUCET_SIGNER,
+              agent: { claimPath: '/v1/testnet/agent-claims' },
+            },
+          })
+        );
+        return;
+      }
+
+      if (url === '/v1/testnet/agent-claims' && req.method === 'POST') {
+        faucetPosts++;
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            address: string;
+            nonce: string;
+            signature: string;
+          };
+          // Verify cryptographic Ed25519 signature posted by runServerlessFaucetClaim
+          const msg = d10AgentClaimMessage(body.address, body.nonce);
+          const okSig = ed25519.verify(
+            Buffer.from(body.signature.slice(2), 'hex'),
+            new TextEncoder().encode(msg),
+            publicKey
+          );
+          assert.equal(okSig, true);
+
+          if (mode === 'busy') {
+            res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+            res.end(JSON.stringify({ reason: 'faucet_busy', error: 'The claim queue is full.' }));
+          } else if (mode === 'bad_200') {
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end('<html>proxy splash</html>');
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                success: true,
+                amount: 10,
+                txHash: '0x' + 'ab'.repeat(32),
+                status: 'included',
+              })
+            );
+          }
+        });
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      // 1. Cooldown check retries FLOPScan 503 and blocks faucet POST completely
+      const cd = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(cd.checked, true);
+      assert.equal(cd.inCooldown, true);
+      assert.equal(txCalls, 2); // retried transient 503
+
+      const rCooldown = await runServerlessFaucetClaim(TEST_SEED_A, {
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+      });
+      assert.equal(rCooldown.claimed, false);
+      assert.equal(rCooldown.outcome, 'cooldown_onchain');
+      assert.equal(faucetPosts, 0);
+
+      // 2. Genesis mismatch aborts before POST
+      mode = 'genesis_mismatch';
+      const rGen = await runServerlessFaucetClaim(TEST_SEED_A, {
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+      });
+      assert.equal(rGen.claimed, false);
+      assert.equal(rGen.outcome, 'genesis_mismatch');
+      assert.equal(faucetPosts, 0);
+
+      // 3. Definitive faucet_busy -> outcome 'refused' (not 'unknown')
+      mode = 'busy';
+      const rBusy = await runServerlessFaucetClaim(TEST_SEED_A, {
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+      });
+      assert.equal(rBusy.claimed, false);
+      assert.equal(rBusy.outcome, 'refused');
+      assert.equal(rBusy.refusalCode, 'faucet_busy');
+      assert.equal(rBusy.retryAfterSeconds, 1);
+
+      // 4. Malformed HTTP 200 HTML must NEVER be marked claimed=true
+      mode = 'bad_200';
+      const rBad = await runServerlessFaucetClaim(TEST_SEED_A, {
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+      });
+      assert.equal(rBad.claimed, false);
+      assert.equal(rBad.outcome, 'unknown');
+
+      // 5. Valid HTTP 200 with verified Ed25519 signature -> claimed=true
+      mode = 'ok';
+      const rOk = await runServerlessFaucetClaim(TEST_SEED_A, {
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+      });
+      assert.equal(rOk.claimed, true);
+      assert.equal(rOk.outcome, 'accepted');
+      assert.equal(rOk.txHash, '0x' + 'ab'.repeat(32));
+    }
+  );
+});
+
+test('tclk and organic tasks: valid framing and distinct task rotation', () => {
+  const { did } = seedToDid(TEST_SEED_A);
+  const offer = buildTclkOffer(did, '5000000');
+  assert.ok(offer.formattedMessage.startsWith('tclk1 '));
+  assert.equal(offer.payload.from, did);
+  assert.ok(offer.payload.expiresMs < offer.payload.claimByMs);
+  assert.ok(offer.payload.claimByMs < offer.payload.refundAfterMs);
+
+  const lock1 = createHtlcLock();
+  const lock2 = createHtlcLock();
+  assert.equal(lock1.secret.length, 64);
+  assert.equal(lock1.hash.length, 64);
+  assert.notEqual(lock1.hash, lock2.hash);
+
+  const t0 = buildOrganicAgentTask(0);
+  const t1 = buildOrganicAgentTask(1);
+  assert.notEqual(t0.topic, t1.topic);
+  assert.equal(t0.turns.length, 2);
+});

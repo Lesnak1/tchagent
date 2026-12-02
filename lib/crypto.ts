@@ -236,3 +236,14 @@ export function createHtlcLock(): { secret: string; hash: string } {
   const hash = crypto.createHash("sha256").update(secretBytes).digest("hex");
   return { secret, hash };
 }
+
+/**
+ * Constant-time string comparison for bearer/admin secrets.
+ */
+export function safeSecretEquals(provided: string | null | undefined, expected: string): boolean {
+  if (typeof provided !== "string") return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}

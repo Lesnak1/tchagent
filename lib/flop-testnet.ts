@@ -433,15 +433,16 @@ export async function fetchFaucetHealth(
 async function fetchFlopscanJson<T>(
   url: string
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const res = await fetch(url, {
         headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
         signal: AbortSignal.timeout(8000),
         cache: 'no-store',
       });
-      if (res.status === 503 && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 700));
+      if ((res.status === 502 || res.status === 503 || res.status === 429) && attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
         continue;
       }
       if (!res.ok) {
@@ -450,8 +451,8 @@ async function fetchFlopscanJson<T>(
       const data = (await res.json()) as T;
       return { ok: true, status: res.status, data };
     } catch (err: unknown) {
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 500));
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
         continue;
       }
       return {
@@ -492,26 +493,38 @@ export async function fetchIndexerSessionOffers(
   indexerUrl: string
 ): Promise<{ ok: boolean; status: number; offers: IndexerSessionOfferRow[]; error?: string }> {
   const base = indexerUrl.replace(/\/+$/, '');
-  try {
-    const res = await fetch(`${base}/api/session-offers?limit=100`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-      signal: AbortSignal.timeout(10_000),
-      cache: 'no-store',
-    });
-    if (!res.ok) {
-      return { ok: false, status: res.status, offers: [], error: `HTTP ${res.status}` };
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(`${base}/api/session-offers?limit=100`, {
+        headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
+        signal: AbortSignal.timeout(10_000),
+        cache: 'no-store',
+      });
+      if ((res.status === 502 || res.status === 503 || res.status === 429) && attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+        continue;
+      }
+      if (!res.ok) {
+        return { ok: false, status: res.status, offers: [], error: `HTTP ${res.status}` };
+      }
+      const body = (await res.json()) as { data?: IndexerSessionOfferRow[] };
+      const offers = Array.isArray(body.data) ? body.data : [];
+      return { ok: true, status: res.status, offers };
+    } catch (err: unknown) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        continue;
+      }
+      return {
+        ok: false,
+        status: 0,
+        offers: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
-    const body = (await res.json()) as { data?: IndexerSessionOfferRow[] };
-    const offers = Array.isArray(body.data) ? body.data : [];
-    return { ok: true, status: res.status, offers };
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      status: 0,
-      offers: [],
-      error: err instanceof Error ? err.message : String(err),
-    };
   }
+  return { ok: false, status: 503, offers: [], error: 'HTTP 503' };
 }
 
 function isValidDirectEndpoint(endpoint: unknown): endpoint is string {
@@ -538,15 +551,18 @@ export function selectDirectSessionOffer(
     minerAddress?: string;
     minerUrl?: string;
     avoidMiners?: string[];
+    excludeMiners?: string[];
   }
 ): { miner: string; endpoint: string; model: string; minEscrowRaw: bigint; expiryBlock: bigint } | null {
   const avoidSet = new Set(options.avoidMiners ?? []);
+  const excludeSet = new Set(options.excludeMiners ?? []);
   const candidates: Array<{
     miner: string;
     endpoint: string;
     model: string;
     minEscrowRaw: bigint;
     expiryBlock: bigint;
+    capacityHint: number;
     modelPriority: number;
     avoidPenalty: number;
   }> = [];
@@ -557,6 +573,7 @@ export function selectDirectSessionOffer(
       if (!offer || offer.forward) continue;
       if (typeof offer.miner !== 'string' || !offer.miner.trim()) continue;
       if (offer.miner === options.agentAddress) continue; // Strict anti-self-deal guard
+      if (excludeSet.has(offer.miner)) continue; // Hard-skip miners that already failed this cycle
       if (!isValidDirectEndpoint(row.endpoint)) continue;
 
       const modelSlug =
@@ -579,26 +596,30 @@ export function selectDirectSessionOffer(
       if (
         options.minerUrl &&
         row.endpoint.replace(/\/+$/, '').toLowerCase() !==
-          options.minerUrl.replace(/\/+$/, '').toLowerCase()
+        options.minerUrl.replace(/\/+$/, '').toLowerCase()
       ) {
         continue;
       }
 
       const lowerModel = modelSlug.toLowerCase();
-      if (options.modelId) {
-        if (lowerModel !== options.modelId.toLowerCase()) continue;
-      } else if (!PREFERRED_FAST_TESTNET_MODELS.includes(lowerModel)) {
-        // Avoid slower 14B turns by default (#2394) unless explicitly requested via --model
+      if (options.modelId && lowerModel !== options.modelId.toLowerCase()) {
         continue;
       }
 
+      // Prefer fast models first (#2394), but allow automatic fallback to larger/new models
+      // if no fast model matches current budget or offer inventory.
       const prefIdx = PREFERRED_FAST_TESTNET_MODELS.indexOf(lowerModel);
+      const capacityHint =
+        typeof offer.capacityHint === 'number' && Number.isFinite(offer.capacityHint) && offer.capacityHint > 0
+          ? Math.floor(offer.capacityHint)
+          : 1;
       candidates.push({
         miner: offer.miner,
         endpoint: row.endpoint.replace(/\/+$/, ''),
         model: modelSlug,
         minEscrowRaw,
         expiryBlock,
+        capacityHint,
         modelPriority: prefIdx >= 0 ? prefIdx : 99,
         avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
       });
@@ -610,6 +631,7 @@ export function selectDirectSessionOffer(
   candidates.sort((a, b) => {
     if (a.avoidPenalty !== b.avoidPenalty) return a.avoidPenalty - b.avoidPenalty;
     if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
+    if (a.capacityHint !== b.capacityHint) return b.capacityHint - a.capacityHint;
     if (a.expiryBlock !== b.expiryBlock) return a.expiryBlock > b.expiryBlock ? -1 : 1;
     if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
     return 0;
@@ -732,9 +754,9 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `substrate-invariants-${daySeed}`,
       topic: 'Substrate pallet escrow invariants',
       systemPrompt:
-        'You are a careful systems engineer analyzing state-transition invariants. Keep answers concrete and concise.',
+        'You are a careful systems engineer analyzing state-transition invariants. Return concise, structured markdown with concrete calculations or checklists.',
       turns: [
-        `[${daySeed}] Explain three failure modes when settling an off-chain payment channel against an on-chain escrow with finite dispute windows, and how strict nonce monotonicity prevents replay.`,
+        `[${daySeed}] Compare four payment-channel settlement paths (cooperative close, force_settle + finalize, open timeout, and expire_force_open) in a compact markdown table with columns: trigger condition, finality deadline, funds recipient, and replay/nonce guard. Then compute the net fee overhead for a 10 FLOP escrow settled in 1 turn vs 3 turns assuming 0.055 FLOP per extrinsic.`,
         'Now write a minimal checklist of invariant assertions an automated integration test should check after force_settle followed by finalize.',
       ],
     },
@@ -742,9 +764,9 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `distributed-idempotency-${daySeed}`,
       topic: 'Idempotent API reconciliation after network timeouts',
       systemPrompt:
-        'You are a reliability engineer designing payment clients. Focus on ambiguous timeout handling.',
+        'You are a reliability engineer designing payment clients. Focus on ambiguous timeout handling and structured state tables.',
       turns: [
-        `[${daySeed}] Why should a client never automatically retry a POST fund or settlement request after an HTTP 503 or socket timeout? Contrast at-least-once delivery with idempotency-key reconciliation.`,
+        `[${daySeed}] Given 4 HTTP failure classes (429 rate_limit with Retry-After=3600, 503 faucet_busy with Retry-After=1, 502 Bad Gateway HTML, and client socket timeout after 25s), build a structured decision table classifying each as definitive refusal vs ambiguous unknown, safe retry rule, and reconciliation query before retrying.`,
         'Give a compact state machine (states + allowed transitions) for recovering cleanly from an unknown transaction outcome.',
       ],
     },
@@ -752,9 +774,9 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `ed25519-multicodec-${daySeed}`,
       topic: 'Ed25519 did:key verification and canonical signing',
       systemPrompt:
-        'You are a cryptography engineer reviewing message authentication protocols.',
+        'You are a cryptography engineer reviewing message authentication protocols. Give concrete byte layouts and test vectors.',
       turns: [
-        `[${daySeed}] Explain why domain-separating signed payloads (e.g. "<namespace>|<room>|<nonce>|<value>") prevents cross-protocol signature reuse, and why unpadded base64url canonical checks matter.`,
+        `[${daySeed}] Compare W3C did:key (Ed25519 multicodec 0xed01 + base58btc) and Substrate SS58 (prefix 42 + 32-byte pubkey + 2-byte blake2b512 checksum) in a structured comparison table (byte length, prefix bytes, checksum algorithm, failure modes). Explain why domain-separated payloads ("<ns>|<genesis>|<addr>|<nonce>") block cross-chain replay.`,
         'List 4 concrete unit tests that verify signature rejection on tampered delimiters, replayed nonces, and trailing padding.',
       ],
     },
@@ -762,9 +784,9 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `poui-microstructure-${daySeed}`,
       topic: 'Verifiable decentralized inference economics',
       systemPrompt:
-        'You are a protocol economist evaluating Proof-of-Useful-Inference compute markets.',
+        'You are a protocol economist evaluating Proof-of-Useful-Inference compute markets. Include quantitative examples.',
       turns: [
-        `[${daySeed}] Compare fixed per-token posted pricing vs. challenger-verified execution quotes in decentralized GPU networks. How do dispute windows deter lazy inference?`,
+        `[${daySeed}] Compare 3 inference pricing models (legacy escrow-capped pricing, fixed per-G_n spot pricing, and forward capacity leases) in a comparison table covering predictable agent cost, miner utilization incentives, and self-mining resistance. Calculate effective cost per 1,000 G_n when BasePerTurn=0.05 FLOP and pricePerGn=0.001 FLOP across 1,000 vs 5,000 G_n turns.`,
         'Summarize two quantitative metrics a dashboard should track to spot latency degradation before slash thresholds trigger.',
       ],
     },
@@ -772,9 +794,9 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `finality-lag-safety-${daySeed}`,
       topic: 'Finality lag and mortal transaction eras',
       systemPrompt:
-        'You are a blockchain infrastructure engineer analyzing Substrate transaction lifecycles.',
+        'You are a blockchain infrastructure engineer analyzing Substrate transaction lifecycles. Be structured and quantitative.',
       turns: [
-        `[${daySeed}] Why do mortal transaction eras protect clients against indefinite mempool replay, and what goes wrong when an RPC node falls behind finalized head by half an era?`,
+        `[${daySeed}] Analyze 4 Substrate RPC edge cases (64-block mortal era with 35-block finality lag, dropped mempool tx, usurped nonce, and best-block vs finalized-block channel reads) in a markdown table with impact, detection signal, and exact client recovery action.`,
         'List three defensive pre-flight checks a wallet submitter should perform before signing an escrow-locking extrinsic.',
       ],
     },
@@ -782,9 +804,9 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `merkle-transcript-commitments-${daySeed}`,
       topic: 'Merkle transcript commitments for multi-turn inference',
       systemPrompt:
-        'You are a protocol security engineer reviewing off-chain execution receipts.',
+        'You are a protocol security engineer reviewing off-chain execution receipts. Provide structured analysis.',
       turns: [
-        `[${daySeed}] How does chaining per-turn input/output hashes into a Merkle transcript root prevent a miner from omitting or reordering earlier turns during cooperative settlement?`,
+        `[${daySeed}] Compare linear hash chains vs binary Merkle transcript roots for 1-turn, 4-turn, and 16-turn verifiable inference sessions (proof size, omission resistance, reordering resistance, and partial dispute cost) in a comparison table, followed by a 3-step receipt verification summary.`,
         'Describe one edge case where an agent should refuse to sign a turn acknowledgement even after receiving valid text output.',
       ],
     },
@@ -792,9 +814,9 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `tee-calibration-leases-${daySeed}`,
       topic: 'Hardware calibration leases and burst caps',
       systemPrompt:
-        'You are a distributed GPU scheduling engineer reviewing capacity leases.',
+        'You are a distributed GPU scheduling engineer reviewing capacity leases. Include clear capacity calculations.',
       turns: [
-        `[${daySeed}] Why should a decentralized inference marketplace expire hardware calibration leases after a fixed block window, and how do burst caps prevent fake throughput claims?`,
+        `[${daySeed}] Compare 4 GPU miner tiers (1.7B, 4B, 8B, and 14B models) on memory bandwidth, single-turn latency budget under a 60s timeout, capacityHint slot concurrency, and G_n compute density per 256-token turn in a structured table, plus a brief routing recommendation.`,
         'Explain how a client should handle a miner whose live calibration cap drops mid-session.',
       ],
     },
@@ -804,7 +826,7 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       systemPrompt:
         'You are a storage protocol engineer analyzing short-lived dispute data availability.',
       turns: [
-        `[${daySeed}] Contrast ephemeral vs. long-term data availability commitments for inference dispute resolution. What minimal metadata must be pinned on-chain to verify retrieval?`,
+        `[${daySeed}] Contrast ephemeral, challenge-window, and long-term data availability commitments for inference dispute resolution in a structured table (retention window, on-chain bytes pinned, storage cost profile, and challenger failure mode), then summarize the minimum on-chain fields required to verify retrieval.`,
         'Outline a concise verification flow for a challenger checking whether published transcript bytes match the settled root.',
       ],
     },
@@ -814,7 +836,7 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       systemPrompt:
         'You are a backend SRE designing fair public API queues under adversarial traffic.',
       turns: [
-        `[${daySeed}] Distinguish definitive server refusals (e.g. queue full with explicit retry pacing) from ambiguous 5xx timeouts in a funded transaction gateway, and explain why client backoff protects shared capacity.`,
+        `[${daySeed}] Compare 4 faucet admission controls (per-IP WAF rate limit, shared rolling daily cap, dual new/active-wallet queues, and on-chain 24h cooldown verification) in a comparison table covering Sybil resistance, legitimate user UX, and optimal client retry cadence.`,
         'Provide a compact policy for jittered retry intervals and circuit breaking in autonomous CLI agents.',
       ],
     },
@@ -824,7 +846,7 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       systemPrompt:
         'You are a distributed systems architect optimizing client routing across heterogeneous compute nodes.',
       turns: [
-        `[${daySeed}] When multiple independent compute providers advertise capacity-1 offers with short block expiries, what client selection heuristics minimize timeout rates without central coordination?`,
+        `[${daySeed}] Evaluate 4 client routing heuristics (lowest minEscrow, highest capacityHint, longest expiry headroom, and round-robin across recent independent miners) in a markdown table showing contention risk, timeout risk, and failover behavior when a node drops pre-open.`,
         'Describe two telemetry signals a client can read from public chain history to avoid overloaded endpoints.',
       ],
     },
@@ -985,18 +1007,18 @@ export async function probeTestnetHealth(
 
   const [gwModels, gwHealth] = config.gatewayUrl
     ? await Promise.all([
-        getLiveFlopModels(config.gatewayUrl),
-        fetchGatewayHealth(config.gatewayUrl),
-      ])
+      getLiveFlopModels(config.gatewayUrl),
+      fetchGatewayHealth(config.gatewayUrl),
+    ])
     : [
-        [] as FlopModelInfo[],
-        { ok: false, status: 0 } as {
-          ok: boolean;
-          status: number;
-          data?: GatewayHealthMetadata;
-          error?: string;
-        },
-      ];
+      [] as FlopModelInfo[],
+      { ok: false, status: 0 } as {
+        ok: boolean;
+        status: number;
+        data?: GatewayHealthMetadata;
+        error?: string;
+      },
+    ];
 
   if (gwHealth.ok && gwHealth.data) {
     const h = gwHealth.data;
@@ -1389,7 +1411,7 @@ export async function claimDailyFaucet(
   };
 }
 
-function sanitizeFaucetError(raw?: string, httpStatus?: number): string | undefined {
+export function sanitizeFaucetError(raw?: string, httpStatus?: number): string | undefined {
   if (!raw) return undefined;
   const lower = raw.toLowerCase();
   if (lower.includes('<!doctype html') || lower.includes('<html')) {
@@ -1422,10 +1444,111 @@ function formatErrorCauseChain(err: unknown, depth = 0): string[] {
   return out;
 }
 
+async function submitFinalizedExtrinsic(
+  tx: {
+    hash: { toHex(): string };
+    signAndSend(
+      pair: KeyringPair,
+      cb: (res: {
+        dispatchError?: { toString(): string };
+        isError?: boolean;
+        status: {
+          isFinalized?: boolean;
+          isDropped?: boolean;
+          isInvalid?: boolean;
+          isUsurped?: boolean;
+          type?: string;
+        };
+      }) => void
+    ): Promise<() => void>;
+  },
+  pair: KeyringPair,
+  label: string,
+  timeoutMs = 90_000
+): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let unsub: (() => void) | undefined;
+    let settled = false;
+    const finish = (err: Error | null, hash?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        unsub?.();
+      } catch {
+        // Ignore unsubscribe cleanup error
+      }
+      if (err) reject(err);
+      else resolve(hash ?? tx.hash.toHex());
+    };
+    const timer = setTimeout(
+      () => finish(new Error(`${label} timed out after ${timeoutMs}ms waiting for finality`)),
+      timeoutMs
+    );
+
+    tx.signAndSend(pair, (res) => {
+      if (res.dispatchError) {
+        finish(new Error(`${label} dispatchError: ${res.dispatchError.toString()}`));
+        return;
+      }
+      if (
+        res.isError ||
+        res.status.isDropped ||
+        res.status.isInvalid ||
+        res.status.isUsurped
+      ) {
+        finish(new Error(`${label} transaction failed (${res.status.type ?? 'error'})`));
+        return;
+      }
+      if (res.status.isFinalized) {
+        finish(null, tx.hash.toHex());
+      }
+    })
+      .then((u) => {
+        if (settled) {
+          try {
+            u();
+          } catch {
+            // Already settled
+          }
+        } else {
+          unsub = u;
+        }
+      })
+      .catch((err: unknown) => {
+        finish(err instanceof Error ? err : new Error(String(err)));
+      });
+  });
+}
+
+function extractBigIntField(obj: unknown, keys: string[]): bigint | null {
+  if (typeof obj === 'number' && Number.isFinite(obj)) return BigInt(Math.floor(obj));
+  if (typeof obj === 'string' && /^\d+$/.test(obj)) return BigInt(obj);
+  if (!obj || typeof obj !== 'object') return null;
+  const rec = obj as Record<string, unknown>;
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === 'number' && Number.isFinite(val)) return BigInt(Math.floor(val));
+    if (typeof val === 'string' && /^\d+$/.test(val)) return BigInt(val);
+    if (val && typeof val === 'object') {
+      const nested = extractBigIntField(val, keys);
+      if (nested !== null) return nested;
+    }
+  }
+  for (const val of Object.values(rec)) {
+    if (val && typeof val === 'object') {
+      const nested = extractBigIntField(val, keys);
+      if (nested !== null) return nested;
+    }
+  }
+  return null;
+}
+
 /**
- * Refunds an expired open ComputeChannel (`block > openedAt + maxDuration`)
- * via `computeChannel.timeout(channelId)` or an expired forceOpen (`PendingAck`)
- * via `computeChannel.expireForceOpen(channelId)`.
+ * Recovers an eligible non-closed ComputeChannel on finalized state:
+ * - `Open` past `openedAt + maxDuration` -> `computeChannel.timeout(channelId)`
+ * - `PendingAck` past `ackDeadline` -> `computeChannel.expireForceOpen(channelId)`
+ * - `Settling` past `challengeEnd` -> `computeChannel.finalize(channelId)`
  */
 export async function refundExpiredChannel(
   seedHex: string,
@@ -1458,7 +1581,7 @@ export async function refundExpiredChannel(
     const channelOpt = raw as unknown as {
       isSome?: boolean;
       unwrap: () => {
-        state: { type: string };
+        state: { type: string; toJSON?: () => unknown };
         openedAt: { toString(): string };
         escrow: { toString(): string };
         sla: { maxDuration: { toString(): string } };
@@ -1479,6 +1602,7 @@ export async function refundExpiredChannel(
     const maxDuration = BigInt(c.sla.maxDuration.toString());
     const escrowRaw = BigInt(c.escrow.toString());
     const timeoutBlock = openedAt + maxDuration;
+    const stateJson = typeof c.state.toJSON === 'function' ? c.state.toJSON() : undefined;
 
     if (stateType === 'Closed') {
       return {
@@ -1503,27 +1627,72 @@ export async function refundExpiredChannel(
         };
       }
       const tx = api.tx.computeChannel.timeout(normalized);
-      const txHash = await new Promise<string>((resolve, reject) => {
-        let unsub: (() => void) | undefined;
-        tx.signAndSend(identity.pair, (res) => {
-          if (res.dispatchError) {
-            unsub?.();
-            reject(new Error(`computeChannel.timeout dispatchError: ${res.dispatchError.toString()}`));
-            return;
-          }
-          if (res.status.isFinalized) {
-            unsub?.();
-            resolve(tx.hash.toHex());
-          }
-        })
-          .then((u) => {
-            unsub = u;
-          })
-          .catch(reject);
-      });
+      const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.timeout');
       return {
         refunded: true,
         action: 'timeout',
+        details: {
+          channelId: normalized,
+          escrowFlop: formatFlop(escrowRaw),
+          txHash,
+          finalizedBlock: finalizedBlock.toString(),
+        },
+      };
+    }
+
+    if (stateType === 'PendingAck' && typeof api.tx.computeChannel?.expireForceOpen === 'function') {
+      const ackDeadline = extractBigIntField(stateJson, ['ackDeadline', 'ack_deadline', 'pendingAck', 'PendingAck']);
+      if (ackDeadline !== null && finalizedBlock <= ackDeadline) {
+        return {
+          refunded: false,
+          action: 'not_expired_yet',
+          details: {
+            channelId: normalized,
+            state: stateType,
+            finalizedBlock: finalizedBlock.toString(),
+            ackDeadline: ackDeadline.toString(),
+            blocksRemaining: (ackDeadline - finalizedBlock + 1n).toString(),
+          },
+        };
+      }
+      const tx = api.tx.computeChannel.expireForceOpen(normalized);
+      const txHash = await submitFinalizedExtrinsic(
+        tx,
+        identity.pair,
+        'computeChannel.expireForceOpen'
+      );
+      return {
+        refunded: true,
+        action: 'expireForceOpen',
+        details: {
+          channelId: normalized,
+          escrowFlop: formatFlop(escrowRaw),
+          txHash,
+          finalizedBlock: finalizedBlock.toString(),
+        },
+      };
+    }
+
+    if (stateType === 'Settling' && typeof api.tx.computeChannel?.finalize === 'function') {
+      const challengeEnd = extractBigIntField(stateJson, ['challengeEnd', 'challenge_end', 'settling', 'Settling']);
+      if (challengeEnd !== null && finalizedBlock <= challengeEnd) {
+        return {
+          refunded: false,
+          action: 'not_expired_yet',
+          details: {
+            channelId: normalized,
+            state: stateType,
+            finalizedBlock: finalizedBlock.toString(),
+            challengeEnd: challengeEnd.toString(),
+            blocksRemaining: (challengeEnd - finalizedBlock + 1n).toString(),
+          },
+        };
+      }
+      const tx = api.tx.computeChannel.finalize(normalized);
+      const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.finalize');
+      return {
+        refunded: true,
+        action: 'finalize',
         details: {
           channelId: normalized,
           escrowFlop: formatFlop(escrowRaw),
@@ -1567,6 +1736,7 @@ export async function spendTestnetCompute(
     maxTokens?: number;
     via?: 'auto' | 'offer' | 'force';
     extraAvoidMiners?: string[];
+    excludeMiners?: string[];
   } = {}
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
@@ -1584,7 +1754,7 @@ export async function spendTestnetCompute(
 
   // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.14.1)
   if (useDirectChannel) {
-    const maxTokens = options.maxTokens ?? 128;
+    const maxTokens = options.maxTokens ?? 256;
     if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {
       return {
         spent: false,
@@ -1604,7 +1774,7 @@ export async function spendTestnetCompute(
       const accountCodec = await api.query.system.account(identity.ss58Address);
       const freeRaw = BigInt(
         (accountCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
-          '0'
+        '0'
       );
 
       let escrowFlop = options.escrowFlop ?? 3;
@@ -1687,6 +1857,7 @@ export async function spendTestnetCompute(
           minerAddress: targetMiner,
           minerUrl: targetEndpoint,
           avoidMiners: recentMiners,
+          excludeMiners: options.excludeMiners,
         });
         if (!selected) {
           return {
@@ -1974,6 +2145,7 @@ export async function runAutonomousTestnetCycle(
   const refunds: Array<Record<string, unknown>> = [];
   let activeOpenChannelId: string | null = null;
   const avoidMiners = new Set<string>();
+  const failedMiners = new Set<string>();
 
   const maxSessions = Math.min(
     Math.max(
@@ -1995,7 +2167,7 @@ export async function runAutonomousTestnetCycle(
     5
   );
 
-  // Phase 1: On-chain channel audit & expired channel recovery (paced to avoid FLOPScan 503 bursts)
+  // Phase 1: On-chain channel audit & expired/settling channel recovery (paced to avoid FLOPScan 503 bursts)
   const scanStats = await fetchFlopscanStats(config.explorerUrl);
   const finalizedBlock =
     scanStats.data?.finality?.finalizedBlock ?? scanStats.data?.latestBlockNumber ?? 0;
@@ -2007,16 +2179,33 @@ export async function runAutonomousTestnetCycle(
 
   if (channelAudit.ok) {
     for (const ch of channelAudit.channels) {
-      if (ch.status === 'settled' && avoidMiners.size < 3) {
+      const st = (ch.status || '').toLowerCase();
+      if (st === 'settled' && avoidMiners.size < 3) {
         avoidMiners.add(ch.miner);
       }
-      if (ch.status === 'open') {
-        if (finalizedBlock > 0 && finalizedBlock > ch.openedBlock + 1200) {
+      if (st === 'open' || st === 'settling' || st === 'pending_ack' || st === 'pendingack') {
+        const maybeExpiredOpen = st === 'open' && finalizedBlock > 0 && finalizedBlock > ch.openedBlock + 200;
+        if (st !== 'open' || maybeExpiredOpen) {
           console.log(
-            `[cycle] Found expired open channel ${ch.channelId} (opened=#${ch.openedBlock}, finalized=#${finalizedBlock}); reclaiming escrow...`
+            `[cycle] Checking non-closed channel ${ch.channelId} (status=${ch.status}, opened=#${ch.openedBlock}, finalized=#${finalizedBlock}) on-chain...`
           );
-          const ref = await refundExpiredChannel(seedHex, config, ch.channelId);
-          refunds.push(ref as unknown as Record<string, unknown>);
+          try {
+            const ref = await refundExpiredChannel(seedHex, config, ch.channelId);
+            refunds.push(ref as unknown as Record<string, unknown>);
+            if (!ref.refunded && ref.action !== 'already_closed' && ref.action !== 'missing') {
+              activeOpenChannelId = ch.channelId;
+            }
+          } catch (err: unknown) {
+            refunds.push({
+              refunded: false,
+              action: 'error',
+              details: {
+                channelId: ch.channelId,
+                reason: err instanceof Error ? err.message : String(err),
+              },
+            });
+            activeOpenChannelId = ch.channelId;
+          }
         } else {
           activeOpenChannelId = ch.channelId;
         }
@@ -2074,20 +2263,32 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
-  const readFreeBalanceRaw = async (): Promise<bigint> => {
-    const api = await connectFlopApi(config.rpcUrl, undefined, {
-      expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-      timeoutMs: 30_000,
-    });
-    try {
-      const acctCodec = await api.query.system.account(identity.ss58Address);
-      return BigInt(
-        (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
-          '0'
-      );
-    } finally {
-      await api.disconnect();
+  const readFreeBalanceRaw = async (): Promise<{ ok: true; freeRaw: bigint } | { ok: false; error: string }> => {
+    let lastError = 'RPC query failed';
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const api = await connectFlopApi(config.rpcUrl, undefined, {
+          expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+          timeoutMs: 30_000,
+        });
+        try {
+          const acctCodec = await api.query.system.account(identity.ss58Address);
+          const freeRaw = BigInt(
+            (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
+            '0'
+          );
+          return { ok: true, freeRaw };
+        } finally {
+          await api.disconnect();
+        }
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err.message : String(err);
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 2_000));
+        }
+      }
     }
+    return { ok: false, error: lastError };
   };
 
   // Phase 3: Balance-gated direct ComputeChannel spend (1:1 Agent Vouchers, multi-miner failover)
@@ -2105,7 +2306,17 @@ export async function runAutonomousTestnetCycle(
     const maxEscrowPerSession = options.maxAutoEscrowFlop ?? 50;
 
     for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
-      const freeRaw = await readFreeBalanceRaw();
+      const balRes = await readFreeBalanceRaw();
+      if (!balRes.ok) {
+        if (sessions.length === 0) {
+          spendResult = {
+            skipped: true,
+            reason: `RPC balance check temporarily unavailable: ${balRes.error}`,
+          };
+        }
+        break;
+      }
+      const freeRaw = balRes.freeRaw;
       const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
       const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
 
@@ -2135,9 +2346,10 @@ export async function runAutonomousTestnetCycle(
         const sRes = await spendTestnetCompute(seedHex, config, {
           autoEscrow: true,
           maxAutoEscrowFlop: maxEscrowPerSession,
-          maxTokens: options.maxTokens ?? 128,
+          maxTokens: options.maxTokens ?? 256,
           via: 'offer',
           extraAvoidMiners: Array.from(avoidMiners),
+          excludeMiners: Array.from(failedMiners),
         });
         lastAttemptResult = sRes as unknown as Record<string, unknown>;
 
@@ -2154,6 +2366,10 @@ export async function runAutonomousTestnetCycle(
           sessions.push(lastAttemptResult);
           spendResult = lastAttemptResult;
           break;
+        }
+
+        if (usedMiner) {
+          failedMiners.add(usedMiner);
         }
 
         const openedChannelId =

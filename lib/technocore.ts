@@ -77,6 +77,7 @@ export async function getRoomHealth(
   try {
     const res = await fetch(roomUrl, {
       headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+      signal: AbortSignal.timeout(10_000),
       cache: "no-store",
     });
 
@@ -105,6 +106,7 @@ export async function getRoomHealth(
     try {
       const textRes = await fetch(`${serverUrl}/r/${cleanRoom}`, {
         headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+        signal: AbortSignal.timeout(10_000),
         cache: "no-store",
       });
       if (textRes.status === 200) {
@@ -137,6 +139,7 @@ export async function getRoomHealth(
   try {
     const ownerRes = await fetch(`${serverUrl}/kv/room-owners/${cleanRoom}`, {
       headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+      signal: AbortSignal.timeout(10_000),
       cache: "no-store",
     });
     if (ownerRes.status === 200) {
@@ -157,6 +160,7 @@ export async function getRoomHealth(
     try {
       const noteRes = await fetch(`${serverUrl}${fp.kvPath}`, {
         headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+        signal: AbortSignal.timeout(10_000),
         cache: "no-store",
       });
       if (noteRes.status === 200) {
@@ -217,6 +221,7 @@ export async function syncRoomOwnershipAndDidNote(
   try {
     const ownerRes = await fetch(`${serverUrl}/kv/room-owners/${cleanRoom}`, {
       headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+      signal: AbortSignal.timeout(10_000),
       cache: "no-store",
     });
     ownerLookupStatus = ownerRes.status;
@@ -231,6 +236,7 @@ export async function syncRoomOwnershipAndDidNote(
   try {
     const nonceRes = await fetch(`${serverUrl}/kv/room-nonce/${cleanRoom}`, {
       headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+      signal: AbortSignal.timeout(10_000),
       cache: "no-store",
     });
     if (nonceRes.status === 200) {
@@ -260,6 +266,7 @@ export async function syncRoomOwnershipAndDidNote(
     const writeRes = await fetch(claimUrl, {
       method: "GET",
       headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+      signal: AbortSignal.timeout(10_000),
       cache: "no-store",
     });
     ownerStatus = writeRes.status;
@@ -276,6 +283,7 @@ export async function syncRoomOwnershipAndDidNote(
   const noteRes = await fetch(noteUrl, {
     method: "GET",
     headers: { "User-Agent": "TechnocoreAgentBot/1.0" },
+    signal: AbortSignal.timeout(10_000),
     cache: "no-store",
   });
   const didNoteStatus = noteRes.status;
@@ -319,6 +327,7 @@ export async function postSignedTechnocoreMessage(
     headers: {
       "User-Agent": "FlopNetwork-AutonomousAgent/1.0",
     },
+    signal: AbortSignal.timeout(15_000),
     cache: "no-store",
   });
 

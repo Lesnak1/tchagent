@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { safeSecretEquals } from "@/lib/crypto";
 import { runAutonomousKeepaliveCycle } from "@/lib/technocore";
 
 export const dynamic = "force-dynamic";
@@ -6,11 +7,20 @@ export const dynamic = "force-dynamic";
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json().catch(() => ({}));
-    const clientKey = body.adminKey || request.headers.get("x-admin-key");
+    const clientKey =
+      typeof body?.adminKey === "string"
+        ? body.adminKey
+        : request.headers.get("x-admin-key");
     const configuredKey = process.env.ADMIN_API_KEY;
 
-    // Security: check admin key if configured
-    if (configuredKey && clientKey !== configuredKey) {
+    // Security: fail closed in production if ADMIN_API_KEY is missing, and compare constant-time
+    if (!configuredKey && process.env.NODE_ENV === "production") {
+      return NextResponse.json(
+        { error: "Server Configuration Error: ADMIN_API_KEY must be configured in production" },
+        { status: 503 }
+      );
+    }
+    if (configuredKey && !safeSecretEquals(clientKey, configuredKey)) {
       return NextResponse.json(
         { error: "Unauthorized: Invalid or missing admin key" },
         { status: 401 }

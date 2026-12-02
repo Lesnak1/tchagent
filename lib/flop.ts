@@ -47,6 +47,7 @@ export async function getLiveFlopModels(baseUrl: string = FLOP_DEVNET_CONFIG.gat
         Accept: 'application/json',
         'User-Agent': 'TechnocoreAgentBot/1.0',
       },
+      signal: AbortSignal.timeout(10_000),
       cache: 'no-store',
     });
 

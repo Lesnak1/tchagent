@@ -66,6 +66,19 @@ export interface ServerlessFaucetClaimResult {
   timestamp: string;
 }
 
+export function sanitizeFaucetBody(raw: string, fallbackStatus: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return `HTTP ${fallbackStatus}`;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('<!doctype html') || lower.includes('<html')) {
+    if (lower.includes('1015') || lower.includes('rate limited')) {
+      return 'Cloudflare rate limited (Error 1015)';
+    }
+    return 'Non-JSON HTML error response';
+  }
+  return trimmed.length > 240 ? `${trimmed.slice(0, 240)}...` : trimmed;
+}
+
 export function formatRawFlop(rawStr: string, decimals = 18): string {
   try {
     const raw = BigInt(rawStr || '0');
@@ -420,13 +433,31 @@ export async function runServerlessFaucetClaim(
           : typeof parsed?.tx_hash === 'string'
             ? parsed.tx_hash
             : undefined;
+      const validTxHash =
+        typeof txHash === 'string' && /^0x[0-9a-f]{64}$/i.test(txHash) ? txHash : undefined;
+      const validAmount =
+        typeof parsed?.amount === 'number' &&
+        Number.isSafeInteger(parsed.amount) &&
+        parsed.amount > 0;
+      if (parsed?.success !== true || !validTxHash || !validAmount) {
+        return {
+          claimed: false,
+          outcome: 'unknown',
+          ss58Address,
+          did,
+          nonce,
+          txHash: validTxHash,
+          reason: `Faucet returned an incomplete HTTP ${res.status} response; reconcile on-chain before retrying.`,
+          timestamp,
+        };
+      }
       return {
         claimed: true,
         outcome: 'accepted',
         ss58Address,
         did,
         nonce,
-        txHash,
+        txHash: validTxHash,
         reason:
           typeof parsed?.status === 'string'
             ? `Accepted (${parsed.status})`
@@ -438,16 +469,8 @@ export async function runServerlessFaucetClaim(
     const refusalCode =
       typeof parsed?.reason === 'string' ? parsed.reason : undefined;
     const rawMessage =
-      typeof parsed?.error === 'string'
-        ? parsed.error
-        : text.slice(0, 240) || `HTTP ${res.status}`;
-    const lowerMessage = rawMessage.toLowerCase();
-    const message =
-      lowerMessage.includes('<!doctype html') || lowerMessage.includes('<html')
-        ? lowerMessage.includes('1015') || lowerMessage.includes('rate limited')
-          ? 'Cloudflare rate limited (Error 1015)'
-          : 'Non-JSON HTML error response'
-        : rawMessage;
+      typeof parsed?.error === 'string' ? parsed.error : text;
+    const message = sanitizeFaucetBody(rawMessage, res.status);
     const retryHeader = res.headers.get('retry-after');
     const retryAfterSeconds =
       retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : undefined;
