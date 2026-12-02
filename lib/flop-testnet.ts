@@ -2213,14 +2213,14 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
-  // Cloudflare WAF in front of faucet.flop.network triggers Error 1015 (1h IP ban) on >= 3 POSTs
-  // from one IP within a short window; hard-cap at 2 attempts per ephemeral runner IP.
+  // Cloudflare WAF on faucet.flop.network can trigger Error 1015 (1h IP ban) even on the 2nd POST
+  // within a minute on shared cloud runner IPs; default to 1 polite shot per fresh ephemeral runner IP.
   const maxFaucetAttempts = Math.min(
     Math.max(
       typeof options.maxFaucetBusyAttempts === 'number' &&
         Number.isFinite(options.maxFaucetBusyAttempts)
         ? Math.floor(options.maxFaucetBusyAttempts)
-        : 2,
+        : 1,
       1
     ),
     2
