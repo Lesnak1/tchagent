@@ -1107,6 +1107,9 @@ export async function claimDailyFaucet(
   outcome: string;
   txHash?: string;
   reason?: string;
+  refusalCode?: string;
+  retryAfterSeconds?: number;
+  httpStatus?: number;
   nonce?: string;
   transferStatus?: string;
 }> {
@@ -1357,6 +1360,9 @@ export async function claimDailyFaucet(
       outcome: state.lastFaucetOutcome,
       txHash: res.txHash,
       reason: res.error ?? res.reason,
+      refusalCode: res.reason,
+      retryAfterSeconds: res.retryAfterSeconds,
+      httpStatus: res.status,
       nonce: res.nonce,
       transferStatus: res.transferStatus,
     };
@@ -1937,6 +1943,7 @@ export async function runAutonomousTestnetCycle(
     maxAutoEscrowFlop?: number;
     maxSessions?: number;
     maxMinerAttemptsPerSession?: number;
+    maxFaucetBusyAttempts?: number;
     maxTokens?: number;
     skipFaucet?: boolean;
     skipSpend?: boolean;
@@ -2005,16 +2012,51 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
-  // Phase 2: Polite single-shot faucet refill (respects on-chain 24h cooldown)
+  const maxFaucetAttempts = Math.min(
+    Math.max(
+      typeof options.maxFaucetBusyAttempts === 'number' &&
+        Number.isFinite(options.maxFaucetBusyAttempts)
+        ? Math.floor(options.maxFaucetBusyAttempts)
+        : 8,
+      1
+    ),
+    12
+  );
+
+  // Phase 2: Polite faucet refill honoring on-chain 24h cooldown and server Retry-After.
+  // Only retries on explicit definitive queue-full refusals (`faucet_busy` / "claim queue is full")
+  // where the request did not reach the faucet; never retries `unknown`, `cooldown`, or 429 limits.
   let faucetResult: Record<string, unknown> = { skipped: true };
   if (!options.skipFaucet) {
     console.log('[cycle 1/2] Checking Testnet agent faucet refill...');
-    const fRes = await claimDailyFaucet(seedHex, config);
-    faucetResult = fRes as unknown as Record<string, unknown>;
-    console.log('[cycle 1/2] Faucet:', JSON.stringify(fRes));
-    if (fRes.claimed) {
-      console.log('[cycle 1/2] Waiting 12s for freshly claimed faucet transfer to finalize...');
-      await new Promise((r) => setTimeout(r, 12_000));
+    for (let attempt = 1; attempt <= maxFaucetAttempts; attempt++) {
+      const fRes = await claimDailyFaucet(seedHex, config);
+      faucetResult = { ...fRes, attempts: attempt };
+      console.log(`[cycle 1/2] Faucet (attempt ${attempt}/${maxFaucetAttempts}):`, JSON.stringify(fRes));
+
+      if (fRes.claimed) {
+        console.log('[cycle 1/2] Waiting 12s for freshly claimed faucet transfer to finalize...');
+        await new Promise((r) => setTimeout(r, 12_000));
+        break;
+      }
+
+      const isQueueFull =
+        fRes.outcome === 'refused' &&
+        (fRes.refusalCode === 'faucet_busy' ||
+          (typeof fRes.reason === 'string' &&
+            fRes.reason.toLowerCase().includes('claim queue is full')));
+
+      if (!isQueueFull || attempt >= maxFaucetAttempts) {
+        break;
+      }
+
+      const baseDelaySec = Math.min(Math.max(fRes.retryAfterSeconds ?? 30, 20), 105);
+      const jitterSec = Math.floor(Math.random() * 12);
+      const waitSec = baseDelaySec + jitterSec;
+      console.log(
+        `[cycle 1/2] Faucet queue full (faucet_busy); waiting ${waitSec}s (Retry-After=${fRes.retryAfterSeconds ?? 'default'}s + jitter) before next polite attempt...`
+      );
+      await new Promise((r) => setTimeout(r, waitSec * 1000));
     }
   }
 
