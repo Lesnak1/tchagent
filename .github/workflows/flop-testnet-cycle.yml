@@ -2,10 +2,10 @@ name: FLOP Testnet Autonomous Agent Cycle
 
 on:
   schedule:
-    # Run hourly at minute :23 on fresh ephemeral runner IPs (<= 2 polite faucet attempts/IP
-    # to stay strictly below Cloudflare Error 1015). Stateless on-chain 24h cooldown sends 0
-    # faucet requests once funded, while also auto-draining any manual web-faucet grants.
-    - cron: '23 * * * *'
+    # Run every 15 minutes at off-beat minutes (:07, :22, :37, :52) on fresh ephemeral runner IPs
+    # (<= 2 polite faucet attempts/IP to stay strictly below Cloudflare Error 1015).
+    # Stateless on-chain 24h cooldown sends 0 faucet requests once funded.
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       mode:
