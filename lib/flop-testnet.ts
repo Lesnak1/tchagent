@@ -34,6 +34,7 @@ import {
   fetchOnchainAccountChannels,
   fetchOnchainAccountVouchers,
   fetchOnchainFaucetCooldown,
+  fetchRecentSettledMiners,
 } from './flop-serverless';
 import { type FlopModelInfo, getLiveFlopModels } from './flop';
 import { DEFAULT_TECHNOCORE_URL, getRoomHealth, postSignedTechnocoreMessage } from './technocore';
@@ -552,10 +553,12 @@ export function selectDirectSessionOffer(
     minerUrl?: string;
     avoidMiners?: string[];
     excludeMiners?: string[];
+    preferredProvenMiners?: string[];
   }
 ): { miner: string; endpoint: string; model: string; minEscrowRaw: bigint; expiryBlock: bigint } | null {
   const avoidSet = new Set(options.avoidMiners ?? []);
   const excludeSet = new Set(options.excludeMiners ?? []);
+  const provenSet = new Set(options.preferredProvenMiners ?? []);
   const candidates: Array<{
     miner: string;
     endpoint: string;
@@ -563,6 +566,7 @@ export function selectDirectSessionOffer(
     minEscrowRaw: bigint;
     expiryBlock: bigint;
     capacityHint: number;
+    provenRank: number;
     modelPriority: number;
     avoidPenalty: number;
   }> = [];
@@ -620,6 +624,7 @@ export function selectDirectSessionOffer(
         minEscrowRaw,
         expiryBlock,
         capacityHint,
+        provenRank: provenSet.size > 0 ? (provenSet.has(offer.miner) ? 0 : 1) : 0,
         modelPriority: prefIdx >= 0 ? prefIdx : 99,
         avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
       });
@@ -630,6 +635,7 @@ export function selectDirectSessionOffer(
 
   candidates.sort((a, b) => {
     if (a.avoidPenalty !== b.avoidPenalty) return a.avoidPenalty - b.avoidPenalty;
+    if (a.provenRank !== b.provenRank) return a.provenRank - b.provenRank;
     if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
     if (a.capacityHint !== b.capacityHint) return b.capacityHint - a.capacityHint;
     if (a.expiryBlock !== b.expiryBlock) return a.expiryBlock > b.expiryBlock ? -1 : 1;
@@ -1754,7 +1760,7 @@ export async function spendTestnetCompute(
 
   // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.14.1)
   if (useDirectChannel) {
-    const maxTokens = options.maxTokens ?? 256;
+    const maxTokens = options.maxTokens ?? 320;
     if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {
       return {
         spent: false,
@@ -1839,7 +1845,10 @@ export async function spendTestnetCompute(
             },
           };
         }
-        const offerRes = await fetchIndexerSessionOffers(indexerUrl);
+        const [offerRes, provenRes] = await Promise.all([
+          fetchIndexerSessionOffers(indexerUrl),
+          fetchRecentSettledMiners(config.explorerUrl, 100),
+        ]);
         if (!offerRes.ok) {
           return {
             spent: false,
@@ -1858,6 +1867,7 @@ export async function spendTestnetCompute(
           minerUrl: targetEndpoint,
           avoidMiners: recentMiners,
           excludeMiners: options.excludeMiners,
+          preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
         });
         if (!selected) {
           return {
@@ -2346,7 +2356,7 @@ export async function runAutonomousTestnetCycle(
         const sRes = await spendTestnetCompute(seedHex, config, {
           autoEscrow: true,
           maxAutoEscrowFlop: maxEscrowPerSession,
-          maxTokens: options.maxTokens ?? 256,
+          maxTokens: options.maxTokens ?? 320,
           via: 'offer',
           extraAvoidMiners: Array.from(avoidMiners),
           excludeMiners: Array.from(failedMiners),

@@ -268,6 +268,45 @@ export async function fetchOnchainAccountChannels(
 }
 
 /**
+ * Fetches deduplicated miner addresses that recently completed on-chain
+ * `settled` compute channels on FLOPScan, helping clients avoid silent/unproven
+ * miner endpoints while preserving multi-miner rotation.
+ */
+export async function fetchRecentSettledMiners(
+  explorerUrl: string,
+  limit = 100
+): Promise<{ ok: boolean; miners: string[]; error?: string }> {
+  const base = explorerUrl.replace(/\/+$/, '');
+  const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
+  const res = await fetchJsonWithRetry<{
+    data?: Array<{ miner?: string; status?: string }>;
+  }>(`${base}/api/compute-channels?status=settled&limit=${safeLimit}`);
+  if (!res.ok || !res.data) {
+    return {
+      ok: false,
+      miners: [],
+      error: res.error ?? `HTTP ${res.status}`,
+    };
+  }
+  const rows = Array.isArray(res.data.data) ? res.data.data : [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (
+      typeof row?.miner === 'string' &&
+      row.miner.trim().length > 0 &&
+      typeof row?.status === 'string' &&
+      row.status.toLowerCase() === 'settled'
+    ) {
+      seen.add(row.miner.trim());
+    }
+  }
+  return {
+    ok: true,
+    miners: Array.from(seen),
+  };
+}
+
+/**
  * Pure-JS, zero-WASM, zero-filesystem Testnet Agent Faucet claim suitable for
  * Vercel Serverless Hobby Cron (`/api/faucet-cron`). Enforces genesis pin,
  * agent-faucet readiness, stateless on-chain 24h cooldown, and single-shot

@@ -26,6 +26,7 @@ import {
   FLOP_TESTNET_FAUCET_SIGNER,
   FLOP_TESTNET_GENESIS_HASH,
   fetchOnchainFaucetCooldown,
+  fetchRecentSettledMiners,
   formatRawFlop,
   runServerlessFaucetClaim,
   sanitizeFaucetBody,
@@ -197,7 +198,26 @@ test('offer selection: enforces anti-self-deal, expiry, budget, fast-model prefe
   });
   assert.equal(lowBudget?.miner, minerLargeCheap);
 
-  // 5. Hard-excluding EVERY valid miner returns null (never retries a failed miner!)
+  // 5. Proven settled miners are preferred over unproven miners while preserving avoidMiners rotation
+  const provenPref = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    preferredProvenMiners: [minerFastLowCap],
+  });
+  assert.equal(provenPref?.miner, minerFastLowCap);
+
+  // If the proven miner was just settled by us (avoidMiners), rotation picks another fresh miner first
+  const rotatedAway = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    preferredProvenMiners: [minerFastLowCap],
+    avoidMiners: [minerFastLowCap],
+  });
+  assert.equal(rotatedAway?.miner, minerFastHighCap);
+
+  // 6. Hard-excluding EVERY valid miner returns null (never retries a failed miner!)
   const none = selectDirectSessionOffer(offers, {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
@@ -205,6 +225,37 @@ test('offer selection: enforces anti-self-deal, expiry, budget, fast-model prefe
     excludeMiners: [minerFastHighCap, minerFastLowCap, minerLargeCheap],
   });
   assert.equal(none, null);
+});
+
+test('proven miners: fetchRecentSettledMiners retries 503, deduplicates, and filters non-settled rows', async () => {
+  let calls = 0;
+  await withMockServer(
+    (req, res) => {
+      calls++;
+      if (calls === 1) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Era-T reader unavailable' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { miner: '5MinerA', status: 'settled' },
+            { miner: '5MinerA', status: 'settled' },
+            { miner: '5MinerTimedOut', status: 'timedout' },
+            { miner: '5MinerB', status: 'settled' },
+          ],
+        })
+      );
+    },
+    async (baseUrl) => {
+      const res = await fetchRecentSettledMiners(baseUrl, 50);
+      assert.equal(res.ok, true);
+      assert.equal(calls, 2);
+      assert.deepEqual(res.miners, ['5MinerA', '5MinerB']);
+    }
+  );
 });
 
 test('faucet helpers: readiness, Cloudflare Error 1015 HTML sanitization, and raw FLOP formatting', () => {
