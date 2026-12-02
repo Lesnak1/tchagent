@@ -437,10 +437,17 @@ export async function runServerlessFaucetClaim(
 
     const refusalCode =
       typeof parsed?.reason === 'string' ? parsed.reason : undefined;
-    const message =
+    const rawMessage =
       typeof parsed?.error === 'string'
         ? parsed.error
         : text.slice(0, 240) || `HTTP ${res.status}`;
+    const lowerMessage = rawMessage.toLowerCase();
+    const message =
+      lowerMessage.includes('<!doctype html') || lowerMessage.includes('<html')
+        ? lowerMessage.includes('1015') || lowerMessage.includes('rate limited')
+          ? 'Cloudflare rate limited (Error 1015)'
+          : 'Non-JSON HTML error response'
+        : rawMessage;
     const retryHeader = res.headers.get('retry-after');
     const retryAfterSeconds =
       retryHeader && /^\d+$/.test(retryHeader) ? Number(retryHeader) : undefined;

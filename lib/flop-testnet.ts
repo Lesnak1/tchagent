@@ -1359,7 +1359,7 @@ export async function claimDailyFaucet(
       claimed: res.success,
       outcome: state.lastFaucetOutcome,
       txHash: res.txHash,
-      reason: res.error ?? res.reason,
+      reason: sanitizeFaucetError(res.error ?? res.reason, res.status),
       refusalCode: res.reason,
       retryAfterSeconds: res.retryAfterSeconds,
       httpStatus: res.status,
@@ -1387,6 +1387,18 @@ export async function claimDailyFaucet(
     txHash: res.txHash,
     reason: res.error ?? res.reason,
   };
+}
+
+function sanitizeFaucetError(raw?: string, httpStatus?: number): string | undefined {
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase();
+  if (lower.includes('<!doctype html') || lower.includes('<html')) {
+    if (lower.includes('1015') || lower.includes('rate limited')) {
+      return `HTTP ${httpStatus ?? 429} - Cloudflare rate limited (Error 1015)`;
+    }
+    return `HTTP ${httpStatus ?? 0} - Non-JSON HTML error response`;
+  }
+  return raw.length > 300 ? `${raw.slice(0, 300)}...` : raw;
 }
 
 function formatErrorCauseChain(err: unknown, depth = 0): string[] {
@@ -2012,20 +2024,22 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
+  // Cloudflare WAF in front of faucet.flop.network triggers Error 1015 (1h IP ban) on >= 3 POSTs
+  // from one IP within a short window; hard-cap at 2 attempts per ephemeral runner IP.
   const maxFaucetAttempts = Math.min(
     Math.max(
       typeof options.maxFaucetBusyAttempts === 'number' &&
         Number.isFinite(options.maxFaucetBusyAttempts)
         ? Math.floor(options.maxFaucetBusyAttempts)
-        : 8,
+        : 2,
       1
     ),
-    12
+    2
   );
 
-  // Phase 2: Polite faucet refill honoring on-chain 24h cooldown and server Retry-After.
-  // Only retries on explicit definitive queue-full refusals (`faucet_busy` / "claim queue is full")
-  // where the request did not reach the faucet; never retries `unknown`, `cooldown`, or 429 limits.
+  // Phase 2: Polite faucet refill honoring on-chain 24h cooldown and Cloudflare WAF ceiling.
+  // Allows at most 1 spaced retry (35-45s) on definitive queue-full refusals (`faucet_busy`);
+  // never retries `unknown`, `cooldown`, or HTTP 429 limits.
   let faucetResult: Record<string, unknown> = { skipped: true };
   if (!options.skipFaucet) {
     console.log('[cycle 1/2] Checking Testnet agent faucet refill...');
@@ -2050,11 +2064,11 @@ export async function runAutonomousTestnetCycle(
         break;
       }
 
-      const baseDelaySec = Math.min(Math.max(fRes.retryAfterSeconds ?? 30, 20), 105);
-      const jitterSec = Math.floor(Math.random() * 12);
+      const baseDelaySec = Math.min(Math.max(fRes.retryAfterSeconds ?? 35, 35), 90);
+      const jitterSec = Math.floor(Math.random() * 11);
       const waitSec = baseDelaySec + jitterSec;
       console.log(
-        `[cycle 1/2] Faucet queue full (faucet_busy); waiting ${waitSec}s (Retry-After=${fRes.retryAfterSeconds ?? 'default'}s + jitter) before next polite attempt...`
+        `[cycle 1/2] Faucet queue full (faucet_busy); waiting ${waitSec}s (Retry-After=${fRes.retryAfterSeconds ?? 'default'}s + jitter) before final polite attempt on this IP...`
       );
       await new Promise((r) => setTimeout(r, waitSec * 1000));
     }
