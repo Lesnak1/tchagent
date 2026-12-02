@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { Keyring } from '@polkadot/keyring';
@@ -32,8 +35,10 @@ import {
   sanitizeFaucetBody,
 } from '../lib/flop-serverless';
 import {
+  type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
   buildOrganicAgentTask,
+  claimTestnetFaucetWithPacing,
   isAgentFaucetReady,
   sanitizeFaucetError,
   selectDirectSessionOffer,
@@ -507,4 +512,223 @@ test('tclk and organic tasks: valid framing and distinct task rotation', () => {
   const t1 = buildOrganicAgentTask(1);
   assert.notEqual(t0.topic, t1.topic);
   assert.equal(t0.turns.length, 2);
+});
+
+test('faucet pacing: single preflight (zero redundant GETs between retries), 68-76s spacing, monotonic nonces, and strict stop on 429/unknown/cooldown', async () => {
+  const { publicKey } = seedToSs58(TEST_SEED_A, 42);
+  let chainGets = 0;
+  let healthGets = 0;
+  let limitsGets = 0;
+  let txGets = 0;
+  const postedNonces: string[] = [];
+  let scenario: 'succeed_on_3' | 'cf_429' | 'unknown_502' | 'cooldown' = 'succeed_on_3';
+
+  const makeTempConfig = (baseUrl: string): FlopTestnetEnvConfig => ({
+    network: 'testnet',
+    rpcUrl: 'wss://testnet.flop.network',
+    gatewayUrl: '',
+    faucetUrl: baseUrl,
+    explorerUrl: baseUrl,
+    roomName: 'd-lesnak1',
+    technocoreUrl: 'https://technocore.chat',
+    stateFilePath: path.join(os.tmpdir(), `flop-test-state-${Date.now()}-${Math.random().toString(16).slice(2)}.json`),
+  });
+
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || '/';
+      if (url === '/chain') {
+        chainGets++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ network: 'testnet', genesisHash: FLOP_TESTNET_GENESIS_HASH }));
+        return;
+      }
+      if (url === '/health') {
+        healthGets++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ready: true,
+            dependencies: {
+              signer: { ok: true },
+              indexer: { ok: true },
+              signing: { held: false },
+              funding: { faucet: { status: 'open' } },
+            },
+          })
+        );
+        return;
+      }
+      if (url === '/limits') {
+        limitsGets++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            faucet: {
+              status: 'open',
+              signer: FLOP_TESTNET_FAUCET_SIGNER,
+              agent: { claimPath: '/v1/testnet/agent-claims' },
+            },
+          })
+        );
+        return;
+      }
+      if (url.includes('/transactions')) {
+        txGets++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify(
+            scenario === 'cooldown'
+              ? [
+                  {
+                    hash: '0x' + '44'.repeat(32),
+                    sender: FLOP_TESTNET_FAUCET_SIGNER,
+                    success: true,
+                    timestamp: Date.now() - 3600_000,
+                  },
+                ]
+              : []
+          )
+        );
+        return;
+      }
+      if (url === '/v1/testnet/agent-claims' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            address: string;
+            nonce: string;
+            signature: string;
+          };
+          assert.equal(typeof body.nonce, 'string');
+          postedNonces.push(body.nonce);
+          const msg = d10AgentClaimMessage(body.address, body.nonce);
+          assert.equal(
+            ed25519.verify(
+              Buffer.from(body.signature.slice(2), 'hex'),
+              new TextEncoder().encode(msg),
+              publicKey
+            ),
+            true
+          );
+
+          if (scenario === 'cf_429') {
+            res.writeHead(429, { 'Content-Type': 'text/html', 'Retry-After': '3600' });
+            res.end('<!DOCTYPE html><html><title>Error 1015 You are being rate limited</title></html>');
+            return;
+          }
+          if (scenario === 'unknown_502') {
+            res.writeHead(502, { 'Content-Type': 'text/html' });
+            res.end('<html>502 Bad Gateway</html>');
+            return;
+          }
+          if (postedNonces.length < 3) {
+            res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+            res.end(JSON.stringify({ reason: 'faucet_busy', error: 'The claim queue is full.' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              success: true,
+              amount: 10,
+              txHash: '0x' + 'de'.repeat(32),
+              status: 'included',
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      // 1. 2x faucet_busy -> 3rd succeeds: strictly 1 GET each for chain/health/limits/txs!
+      const cfg1 = makeTempConfig(baseUrl);
+      const sleeps1: number[] = [];
+      try {
+        const r1 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg1, {
+          maxAttempts: 3,
+          sleepMs: async (ms) => {
+            sleeps1.push(ms);
+          },
+        });
+        assert.equal(r1.claimed, true);
+        assert.equal(r1.outcome, 'accepted');
+        assert.equal(r1.attempts, 3);
+        assert.equal(chainGets, 1);
+        assert.equal(healthGets, 1);
+        assert.equal(limitsGets, 1);
+        assert.equal(txGets, 1);
+        assert.equal(postedNonces.length, 3);
+        assert.ok(BigInt(postedNonces[1]) > BigInt(postedNonces[0]));
+        assert.ok(BigInt(postedNonces[2]) > BigInt(postedNonces[1]));
+        assert.equal(sleeps1.length, 2);
+        for (const ms of sleeps1) {
+          assert.ok(ms >= 68_000 && ms <= 76_000, `Expected 68-76s sleep, got ${ms}ms`);
+        }
+      } finally {
+        fs.rmSync(cfg1.stateFilePath, { force: true });
+      }
+
+      // 2. HTTP 429 Cloudflare Error 1015 stops immediately after 1 attempt
+      scenario = 'cf_429';
+      postedNonces.length = 0;
+      const cfg2 = makeTempConfig(baseUrl);
+      const sleeps2: number[] = [];
+      try {
+        const r2 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg2, {
+          maxAttempts: 3,
+          sleepMs: async (ms) => {
+            sleeps2.push(ms);
+          },
+        });
+        assert.equal(r2.claimed, false);
+        assert.equal(r2.outcome, 'refused');
+        assert.equal(r2.httpStatus, 429);
+        assert.equal(r2.attempts, 1);
+        assert.equal(postedNonces.length, 1);
+        assert.equal(sleeps2.length, 0);
+        assert.equal(r2.reason, 'HTTP 429 - Cloudflare rate limited (Error 1015)');
+      } finally {
+        fs.rmSync(cfg2.stateFilePath, { force: true });
+      }
+
+      // 3. Ambiguous HTTP 502 (unknown) stops immediately after 1 attempt
+      scenario = 'unknown_502';
+      postedNonces.length = 0;
+      const cfg3 = makeTempConfig(baseUrl);
+      try {
+        const r3 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg3, {
+          maxAttempts: 3,
+          sleepMs: async () => {},
+        });
+        assert.equal(r3.claimed, false);
+        assert.equal(r3.outcome, 'unknown');
+        assert.equal(r3.attempts, 1);
+        assert.equal(postedNonces.length, 1);
+      } finally {
+        fs.rmSync(cfg3.stateFilePath, { force: true });
+      }
+
+      // 4. Active on-chain 24h cooldown sends 0 POSTs
+      scenario = 'cooldown';
+      postedNonces.length = 0;
+      const cfg4 = makeTempConfig(baseUrl);
+      try {
+        const r4 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg4, {
+          maxAttempts: 3,
+          sleepMs: async () => {},
+        });
+        assert.equal(r4.claimed, false);
+        assert.equal(r4.outcome, 'cooldown');
+        assert.equal(r4.attempts, 0);
+        assert.equal(postedNonces.length, 0);
+      } finally {
+        fs.rmSync(cfg4.stateFilePath, { force: true });
+      }
+    }
+  );
 });
