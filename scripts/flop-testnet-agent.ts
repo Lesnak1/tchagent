@@ -155,7 +155,13 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('Flop Testnet agent error:', err);
-  process.exit(1);
-});
+main()
+  .then(() => {
+    // Explicit exit prevents lingering Polkadot.js WsProvider reconnect handles from
+    // keeping the Node.js event loop alive after all work and logging have completed.
+    process.exit(0);
+  })
+  .catch((err) => {
+    console.error('Flop Testnet agent error:', err);
+    process.exit(1);
+  });

@@ -2590,23 +2590,45 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
+  const withBoundedTimeout = async <T>(
+    promise: Promise<T>,
+    ms: number,
+    label: string
+  ): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
   const readFreeBalanceRaw = async (): Promise<{ ok: true; freeRaw: bigint } | { ok: false; error: string }> => {
     let lastError = 'RPC query failed';
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         const api = await connectFlopApi(config.rpcUrl, undefined, {
           expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-          timeoutMs: 30_000,
+          timeoutMs: 25_000,
         });
         try {
-          const acctCodec = await api.query.system.account(identity.ss58Address);
+          const acctCodec = await withBoundedTimeout(
+            api.query.system.account(identity.ss58Address),
+            20_000,
+            'system.account'
+          );
           const freeRaw = BigInt(
             (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
             '0'
           );
           return { ok: true, freeRaw };
         } finally {
-          await api.disconnect();
+          await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
         }
       } catch (err: unknown) {
         lastError = err instanceof Error ? err.message : String(err);
