@@ -37,8 +37,13 @@ import {
 import {
   type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
+  DEFAULT_MAX_OPEN_FEE_FLOP,
+  PreflightFeeAbortError,
   buildOrganicAgentTask,
   claimTestnetFaucetWithPacing,
+  computeOpeningRequiredRaw,
+  computeSafeAutoEscrowRaw,
+  estimateOpenFeeFromMultiplierRaw,
   isAgentFaucetReady,
   sanitizeFaucetError,
   selectDirectSessionOffer,
@@ -731,4 +736,117 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
       }
     }
   );
+});
+
+test('fee-guard: estimateOpenFeeFromMultiplierRaw matches runtime 1014047 multiplier scaling', () => {
+  assert.equal(estimateOpenFeeFromMultiplierRaw(0n), 0n);
+  assert.equal(estimateOpenFeeFromMultiplierRaw(-5n), 0n);
+  assert.equal(estimateOpenFeeFromMultiplierRaw(10n ** 18n), 11_200_000_000_000_000n);
+  // 193.72x observed multiplier -> 2.169664 FLOP conservative estimate (> 2.1445 FLOP live quote)
+  const est193 = estimateOpenFeeFromMultiplierRaw(193_720_000_000_000_000_000n);
+  assert.equal(est193, 2_169_664_000_000_000_000n);
+});
+
+test('fee-guard: computeSafeAutoEscrowRaw sizes 0.1 FLOP steps, prevents overdraft, and aborts spikes', () => {
+  const ed = flopToRaw(0.01);
+  const balance = flopToRaw(11.5599);
+  const maxCap = flopToRaw(25);
+
+  // 1. 71.3x multiplier -> ~0.799 FLOP open fee -> reserve ~1.16 FLOP -> 10.4 FLOP escrow (no integer truncation)
+  const res71 = computeSafeAutoEscrowRaw({
+    freeRaw: balance,
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: 71_300_000_000_000_000_000n,
+    maxCapRaw: maxCap,
+  });
+  assert.equal(res71.ok, true);
+  if (res71.ok) {
+    assert.equal(res71.escrowFlop, 10.4);
+    assert.equal(res71.escrowRaw, flopToRaw(10.4));
+    assert.ok(res71.escrowRaw + res71.estimatedFeeRaw + ed <= balance);
+  }
+
+  // 2. 193.72x multiplier -> ~2.17 FLOP open fee -> sizes 8.6 FLOP escrow so total < 11.5599 FLOP (no FundsUnavailable)
+  const res193 = computeSafeAutoEscrowRaw({
+    freeRaw: balance,
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: 193_720_000_000_000_000_000n,
+    maxCapRaw: maxCap,
+  });
+  assert.equal(res193.ok, true);
+  if (res193.ok) {
+    assert.equal(res193.escrowFlop, 8.6);
+    assert.equal(res193.escrowRaw, flopToRaw(8.6));
+    assert.ok(res193.escrowRaw + res193.safetyReserveRaw <= balance);
+  }
+
+  // 3. 350x extreme fee spike (~3.92 FLOP > 3.5 FLOP default max) -> FEE_SPIKE abort before submit
+  const res350 = computeSafeAutoEscrowRaw({
+    freeRaw: balance,
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: 350_000_000_000_000_000_000n,
+    maxCapRaw: maxCap,
+  });
+  assert.equal(res350.ok, false);
+  if (!res350.ok) {
+    assert.equal(res350.code, 'FEE_SPIKE');
+    assert.ok(res350.estimatedFeeRaw > flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP));
+  }
+
+  // 4. Low balance (2.5 FLOP) at 193.72x multiplier -> INSUFFICIENT_BALANCE abort before submit
+  const resLow = computeSafeAutoEscrowRaw({
+    freeRaw: flopToRaw(2.5),
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: 193_720_000_000_000_000_000n,
+    maxCapRaw: maxCap,
+  });
+  assert.equal(resLow.ok, false);
+  if (!resLow.ok) {
+    assert.equal(resLow.code, 'INSUFFICIENT_BALANCE');
+  }
+
+  // 5. Large balance caps cleanly at maxCapRaw
+  const resCapped = computeSafeAutoEscrowRaw({
+    freeRaw: flopToRaw(50),
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: 71_300_000_000_000_000_000n,
+    maxCapRaw: maxCap,
+  });
+  assert.equal(resCapped.ok, true);
+  if (resCapped.ok) {
+    assert.equal(resCapped.escrowFlop, 25);
+    assert.equal(resCapped.escrowRaw, flopToRaw(25));
+  }
+});
+
+test('fee-guard: computeOpeningRequiredRaw respects pallet reducible floors, frozen free, and +20% headroom', () => {
+  const ed = flopToRaw(0.01);
+  const fee = flopToRaw(2.1445);
+  const maxFlop = flopToRaw(8.6);
+  const required = computeOpeningRequiredRaw({
+    maxFlopRaw: maxFlop,
+    feeRaw: fee,
+    existentialDepositRaw: ed,
+    reservedRaw: 0n,
+    frozenRaw: 0n,
+    consumers: 0n,
+  });
+  // 2.1445 * 1.2 = 2.5734 + 8.6 + 0.01 = 11.1834 <= 11.5599 FLOP
+  assert.equal(required, flopToRaw(2.1445) + (flopToRaw(2.1445) * 2_000n) / 10_000n + maxFlop + ed);
+  assert.ok(required <= flopToRaw(11.5599));
+
+  // Unreserved frozen balance increases escrow floor
+  const withFrozen = computeOpeningRequiredRaw({
+    maxFlopRaw: maxFlop,
+    feeRaw: fee,
+    existentialDepositRaw: ed,
+    reservedRaw: flopToRaw(1),
+    frozenRaw: flopToRaw(2.5), // 1.5 FLOP frozenFree > 0.01 FLOP ED
+    consumers: 1n,
+  });
+  assert.equal(withFrozen - required, flopToRaw(1.5) - ed);
+
+  const err = new PreflightFeeAbortError('FEE_SPIKE', 'test spike');
+  assert.equal(err.abortedBeforeSubmit, true);
+  assert.equal(err.code, 'FEE_SPIKE');
 });

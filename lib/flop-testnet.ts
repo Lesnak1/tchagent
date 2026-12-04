@@ -1070,10 +1070,16 @@ export async function probeTestnetHealth(
       const info = await chainClient.getAccountInfo(identity.ss58Address);
       const health = await chainClient.health();
       const specVer = api.runtimeVersion.specVersion.toString();
+      const multRaw = await readLiveFeeMultiplierRaw(api);
+      const multX = Number(multRaw / 10_000_000_000_000_000n) / 100;
+      const estOpenFee = estimateOpenFeeFromMultiplierRaw(multRaw);
       console.log(
         `RPC Node Status   : CONNECTED (runtime=${specVer}, peers=${health.peers}, syncing=${health.isSyncing})`
       );
       console.log(`On-Chain Balance  : ${formatFlop(info.free)} FLOP free (decimals=${FLOP_DECIMALS})`);
+      console.log(
+        `Fee Multiplier    : ${multX.toFixed(2)}x (~${formatFlop(estOpenFee)} FLOP est. open fee)`
+      );
     } finally {
       await chainClient.disconnect();
     }
@@ -1968,6 +1974,7 @@ export async function refundExpiredChannel(
         };
       }
       const tx = api.tx.computeChannel.timeout(normalized);
+      await assertRecoveryTxAffordable(api, tx, identity.ss58Address, 'computeChannel.timeout');
       const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.timeout');
       return {
         refunded: true,
@@ -1997,6 +2004,7 @@ export async function refundExpiredChannel(
         };
       }
       const tx = api.tx.computeChannel.expireForceOpen(normalized);
+      await assertRecoveryTxAffordable(api, tx, identity.ss58Address, 'computeChannel.expireForceOpen');
       const txHash = await submitFinalizedExtrinsic(
         tx,
         identity.pair,
@@ -2030,6 +2038,7 @@ export async function refundExpiredChannel(
         };
       }
       const tx = api.tx.computeChannel.finalize(normalized);
+      await assertRecoveryTxAffordable(api, tx, identity.ss58Address, 'computeChannel.finalize');
       const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.finalize');
       return {
         refunded: true,
@@ -2054,6 +2063,317 @@ export async function refundExpiredChannel(
     };
   } finally {
     await api.disconnect();
+  }
+}
+
+export const DEFAULT_MAX_OPEN_FEE_FLOP = 3.5;
+const ONE_FLOP_MULTIPLIER_RAW = 10n ** 18n;
+// Empirical openChannelWithProfiledOffer cost on Testnet runtime 1014047 (~0.01107 FLOP/x + ~1.2% cushion).
+const OPEN_FEE_AT_1X_RAW = 11_200_000_000_000_000n;
+const ESCROW_STEP_RAW = 10n ** BigInt(FLOP_DECIMALS - 1); // 0.1 FLOP increments
+
+export type PreflightFeeAbortCode = 'FEE_SPIKE' | 'INSUFFICIENT_BALANCE';
+
+export class PreflightFeeAbortError extends Error {
+  readonly code: PreflightFeeAbortCode;
+  readonly abortedBeforeSubmit = true;
+
+  constructor(code: PreflightFeeAbortCode, message: string) {
+    super(message);
+    this.name = 'PreflightFeeAbortError';
+    this.code = code;
+  }
+}
+
+export interface SafeAutoEscrowInput {
+  freeRaw: bigint;
+  frozenFreeRaw?: bigint;
+  existentialDepositRaw: bigint;
+  nextFeeMultiplierRaw: bigint;
+  maxCapRaw: bigint;
+  minEscrowRaw?: bigint;
+  maxOpenFeeRaw?: bigint;
+  baseReserveRaw?: bigint;
+}
+
+export type SafeAutoEscrowResult =
+  | {
+      ok: true;
+      escrowRaw: bigint;
+      escrowFlop: number;
+      estimatedFeeRaw: bigint;
+      safetyReserveRaw: bigint;
+    }
+  | {
+      ok: false;
+      code: PreflightFeeAbortCode;
+      reason: string;
+      estimatedFeeRaw: bigint;
+      safetyReserveRaw: bigint;
+    };
+
+export interface OpeningRequiredInput {
+  maxFlopRaw: bigint;
+  feeRaw: bigint;
+  existentialDepositRaw: bigint;
+  reservedRaw: bigint;
+  frozenRaw: bigint;
+  consumers: bigint;
+  sufficients?: bigint;
+  headroomBps?: bigint;
+}
+
+interface AccountBalanceSnapshot {
+  freeRaw: bigint;
+  reservedRaw: bigint;
+  frozenRaw: bigint;
+  frozenFreeRaw: bigint;
+  consumers: bigint;
+  sufficients: bigint;
+  nonce: unknown;
+}
+
+/**
+ * Estimates the `openChannelWithProfiledOffer` transaction fee in raw atoms
+ * from Substrate `transactionPayment.nextFeeMultiplier` (`FixedU128`, 1x = 10^18).
+ */
+export function estimateOpenFeeFromMultiplierRaw(nextFeeMultiplierRaw: bigint): bigint {
+  if (nextFeeMultiplierRaw <= 0n) {
+    return 0n;
+  }
+  return (nextFeeMultiplierRaw * OPEN_FEE_AT_1X_RAW) / ONE_FLOP_MULTIPLIER_RAW;
+}
+
+/**
+ * Mirrors `pallet_balances` + `@flop-labs/sdk` opening balance floors (`fee + max(feeFloor, maxFlop + escrowFloor)`)
+ * while adding next-block fee headroom so extrinsics never dispatch and burn fees on `Token.FundsUnavailable`.
+ */
+export function computeOpeningRequiredRaw(input: OpeningRequiredInput): bigint {
+  const headroomBps = input.headroomBps ?? 2_000n;
+  const bufferedFeeRaw = input.feeRaw + (input.feeRaw * headroomBps) / 10_000n;
+  const frozenFreeRaw = input.frozenRaw > input.reservedRaw ? input.frozenRaw - input.reservedRaw : 0n;
+  const canDropProvider = input.consumers === 0n && (input.sufficients ?? 0n) === 0n;
+  const ed = input.existentialDepositRaw;
+  const feeFloor = canDropProvider ? frozenFreeRaw : (frozenFreeRaw > ed ? frozenFreeRaw : ed);
+  const escrowFloor = frozenFreeRaw > ed ? frozenFreeRaw : ed;
+  const postFeeFloor =
+    feeFloor > input.maxFlopRaw + escrowFloor ? feeFloor : input.maxFlopRaw + escrowFloor;
+  return bufferedFeeRaw + postFeeFloor;
+}
+
+/**
+ * Computes the largest safe escrow (in 0.1 FLOP increments) that leaves enough headroom
+ * for dynamic multiplier fees and existential deposit, or aborts cleanly on fee spikes.
+ */
+export function computeSafeAutoEscrowRaw(input: SafeAutoEscrowInput): SafeAutoEscrowResult {
+  const estimatedFeeRaw = estimateOpenFeeFromMultiplierRaw(input.nextFeeMultiplierRaw);
+  const maxOpenFeeRaw = input.maxOpenFeeRaw ?? flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP);
+  const frozenFreeRaw = input.frozenFreeRaw ?? 0n;
+  const ed = input.existentialDepositRaw;
+  const floorKeepRaw = frozenFreeRaw > ed ? frozenFreeRaw : ed;
+  const dynamicReserveRaw =
+    (estimatedFeeRaw * 125n) / 100n + floorKeepRaw + flopToRaw(0.15);
+  const minReserveRaw = input.baseReserveRaw ?? flopToRaw(0.35);
+  const safetyReserveRaw = dynamicReserveRaw > minReserveRaw ? dynamicReserveRaw : minReserveRaw;
+
+  if (estimatedFeeRaw > maxOpenFeeRaw) {
+    return {
+      ok: false,
+      code: 'FEE_SPIKE',
+      reason: `Estimated open fee (~${formatFlop(estimatedFeeRaw)} FLOP) exceeds max open fee guard (${formatFlop(maxOpenFeeRaw)} FLOP); skipping without burning fees.`,
+      estimatedFeeRaw,
+      safetyReserveRaw,
+    };
+  }
+
+  const spendableRaw = input.freeRaw > safetyReserveRaw ? input.freeRaw - safetyReserveRaw : 0n;
+  const cappedRaw = spendableRaw < input.maxCapRaw ? spendableRaw : input.maxCapRaw;
+  const steps = cappedRaw / ESCROW_STEP_RAW;
+  const escrowRaw = steps * ESCROW_STEP_RAW;
+  const minEscrowRaw = input.minEscrowRaw ?? flopToRaw(1);
+
+  if (escrowRaw < minEscrowRaw || escrowRaw <= 0n) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_BALANCE',
+      reason: `Insufficient spendable balance (${formatFlop(input.freeRaw)} FLOP free; reserving ${formatFlop(safetyReserveRaw)} FLOP for ~${formatFlop(estimatedFeeRaw)} FLOP open fee + safety buffer)`,
+      estimatedFeeRaw,
+      safetyReserveRaw,
+    };
+  }
+
+  return {
+    ok: true,
+    escrowRaw,
+    escrowFlop: Number(steps) / 10,
+    estimatedFeeRaw,
+    safetyReserveRaw,
+  };
+}
+
+type FlopApi = Awaited<ReturnType<typeof connectFlopApi>>;
+type QueryApi = {
+  query: {
+    system: { account(addr: string): Promise<unknown> };
+    transactionPayment?: { nextFeeMultiplier(): Promise<{ toString(): string }> };
+  };
+  consts?: { balances?: { existentialDeposit?: { toString(): string } } };
+};
+
+async function readAccountBalanceSnapshot(
+  source: QueryApi,
+  address: string
+): Promise<AccountBalanceSnapshot> {
+  const codec = (await source.query.system.account(address)) as {
+    nonce?: unknown;
+    consumers?: { toString(): string };
+    sufficients?: { toString(): string };
+    data?: {
+      free?: { toString(): string };
+      reserved?: { toString(): string };
+      frozen?: { toString(): string };
+    };
+  };
+  const freeRaw = BigInt(codec?.data?.free?.toString() ?? '0');
+  const reservedRaw = BigInt(codec?.data?.reserved?.toString() ?? '0');
+  const frozenRaw = BigInt(codec?.data?.frozen?.toString() ?? '0');
+  const frozenFreeRaw = frozenRaw > reservedRaw ? frozenRaw - reservedRaw : 0n;
+  return {
+    freeRaw,
+    reservedRaw,
+    frozenRaw,
+    frozenFreeRaw,
+    consumers: BigInt(codec?.consumers?.toString() ?? '0'),
+    sufficients: BigInt(codec?.sufficients?.toString() ?? '0'),
+    nonce: codec?.nonce,
+  };
+}
+
+async function readFeeMultiplierSingleRaw(source: QueryApi): Promise<bigint> {
+  try {
+    const codec = await source.query.transactionPayment?.nextFeeMultiplier();
+    const raw = BigInt(codec?.toString() ?? '0');
+    return raw > 0n ? raw : ONE_FLOP_MULTIPLIER_RAW;
+  } catch {
+    return ONE_FLOP_MULTIPLIER_RAW;
+  }
+}
+
+async function readLiveFeeMultiplierRaw(api: FlopApi): Promise<bigint> {
+  let maxMult = await readFeeMultiplierSingleRaw(api as unknown as QueryApi);
+  try {
+    const finHead = await api.rpc.chain.getFinalizedHead();
+    const atFin = (await api.at(finHead)) as unknown as QueryApi;
+    const finMult = await readFeeMultiplierSingleRaw(atFin);
+    if (finMult > maxMult) {
+      maxMult = finMult;
+    }
+  } catch {
+    // Keep best-block multiplier if finalized header query fails
+  }
+  return maxMult;
+}
+
+function readExistentialDepositRaw(source: QueryApi): bigint {
+  try {
+    const ed = BigInt(source.consts?.balances?.existentialDeposit?.toString() ?? '0');
+    return ed > 0n ? ed : flopToRaw(0.01);
+  } catch {
+    return flopToRaw(0.01);
+  }
+}
+
+async function quoteExtrinsicFeeRaw(
+  api: FlopApi,
+  atFin: unknown,
+  finHash: unknown,
+  address: string,
+  nonce: unknown,
+  tx: {
+    toU8a(): Uint8Array;
+    paymentInfo(sender: string): Promise<{ partialFee?: { toString(): string } }>;
+  }
+): Promise<bigint> {
+  let bestFeeRaw = 0n;
+  try {
+    const bestInfo = await tx.paymentInfo(address);
+    bestFeeRaw = BigInt(bestInfo?.partialFee?.toString() ?? '0');
+  } catch {
+    // Fall through to finalized runtime API quote
+  }
+
+  let finFeeRaw = 0n;
+  try {
+    const finApi = atFin as {
+      runtimeVersion: unknown;
+      tx(bytes: Uint8Array): {
+        signFake(
+          signer: string,
+          opts: { blockHash: unknown; genesisHash: unknown; nonce: unknown; runtimeVersion: unknown }
+        ): { toU8a(): Uint8Array };
+      };
+      call?: {
+        transactionPaymentApi?: {
+          queryInfo(encoded: Uint8Array, len: number): Promise<{ partialFee?: { toString(): string } }>;
+        };
+      };
+    };
+    const fakeSigned = finApi.tx(tx.toU8a()).signFake(address, {
+      blockHash: finHash,
+      genesisHash: api.genesisHash,
+      nonce,
+      runtimeVersion: finApi.runtimeVersion,
+    });
+    const encoded = fakeSigned.toU8a();
+    const info = await finApi.call?.transactionPaymentApi?.queryInfo(encoded, encoded.length);
+    finFeeRaw = BigInt(info?.partialFee?.toString() ?? '0');
+  } catch {
+    // Best-block paymentInfo suffices if runtime API quote unavailable
+  }
+
+  return finFeeRaw > bestFeeRaw ? finFeeRaw : bestFeeRaw;
+}
+
+async function assertRecoveryTxAffordable(
+  api: FlopApi,
+  tx: Parameters<typeof quoteExtrinsicFeeRaw>[5],
+  address: string,
+  label: string
+): Promise<void> {
+  const [finHead, bestHead] = await Promise.all([
+    api.rpc.chain.getFinalizedHead(),
+    api.rpc.chain.getBlockHash(),
+  ]);
+  const [atFin, atBest] = await Promise.all([api.at(finHead), api.at(bestHead)]);
+  const [finAcct, bestAcct] = await Promise.all([
+    readAccountBalanceSnapshot(atFin as unknown as QueryApi, address),
+    readAccountBalanceSnapshot(atBest as unknown as QueryApi, address),
+  ]);
+  const effectiveFreeRaw =
+    finAcct.freeRaw < bestAcct.freeRaw ? finAcct.freeRaw : bestAcct.freeRaw;
+  const edRaw = readExistentialDepositRaw(atFin as unknown as QueryApi);
+  const exactFeeRaw = await quoteExtrinsicFeeRaw(api, atFin, finHead, address, finAcct.nonce, tx);
+  if (exactFeeRaw <= 0n) {
+    return;
+  }
+  const requiredRaw = computeOpeningRequiredRaw({
+    maxFlopRaw: 0n,
+    feeRaw: exactFeeRaw,
+    existentialDepositRaw: edRaw,
+    reservedRaw: finAcct.reservedRaw,
+    frozenRaw: finAcct.frozenRaw,
+    consumers: finAcct.consumers,
+    sufficients: finAcct.sufficients,
+    headroomBps: 1_000n,
+  });
+  console.log(
+    `[recovery] Preflight fee quote (${label}): exact=${formatFlop(exactFeeRaw)} FLOP, required=${formatFlop(requiredRaw)} FLOP, free=${formatFlop(effectiveFreeRaw)} FLOP.`
+  );
+  if (effectiveFreeRaw < requiredRaw) {
+    throw new PreflightFeeAbortError(
+      'INSUFFICIENT_BALANCE',
+      `Recovery ${label} skipped before submit: fee quote ${formatFlop(exactFeeRaw)} FLOP requires ${formatFlop(requiredRaw)} FLOP free (wallet has ${formatFlop(effectiveFreeRaw)} FLOP).`
+    );
   }
 }
 
@@ -2093,7 +2413,7 @@ export async function spendTestnetCompute(
     explicitMinerAddress || explicitMinerUrl || (indexerUrl && !config.apiKey)
   );
 
-  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.14.1)
+  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.15.0)
   if (useDirectChannel) {
     const maxTokens = options.maxTokens ?? 320;
     if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {
@@ -2104,7 +2424,7 @@ export async function spendTestnetCompute(
       };
     }
 
-    const feeBufferRaw = flopToRaw(1.5); // Preserve >= 1.5 FLOP for fees & existential deposit
+    const maxOpenFeeRaw = flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP);
 
     const api = await connectFlopApi(config.rpcUrl, undefined, {
       expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
@@ -2112,48 +2432,103 @@ export async function spendTestnetCompute(
     });
 
     try {
-      const accountCodec = await api.query.system.account(identity.ss58Address);
-      const freeRaw = BigInt(
-        (accountCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
-        '0'
-      );
+      const [finHead, bestHead] = await Promise.all([
+        api.rpc.chain.getFinalizedHead(),
+        api.rpc.chain.getBlockHash(),
+      ]);
+      const [finHeader, atFin, atBest] = await Promise.all([
+        api.rpc.chain.getHeader(finHead),
+        api.at(finHead),
+        api.at(bestHead),
+      ]);
+      const finalizedBlock = BigInt(finHeader.number.toString());
+
+      const [finAcct, bestAcct, finMultRaw, bestMultRaw] = await Promise.all([
+        readAccountBalanceSnapshot(atFin as unknown as QueryApi, identity.ss58Address),
+        readAccountBalanceSnapshot(atBest as unknown as QueryApi, identity.ss58Address),
+        readFeeMultiplierSingleRaw(atFin as unknown as QueryApi),
+        readFeeMultiplierSingleRaw(atBest as unknown as QueryApi),
+      ]);
+
+      const freeRaw = finAcct.freeRaw < bestAcct.freeRaw ? finAcct.freeRaw : bestAcct.freeRaw;
+      const multRaw = finMultRaw > bestMultRaw ? finMultRaw : bestMultRaw;
+      const edRaw = readExistentialDepositRaw(atFin as unknown as QueryApi);
+      const multX = Number(multRaw / 10_000_000_000_000_000n) / 100;
 
       let escrowFlop = options.escrowFlop ?? 3;
+      let maxFlopRaw = flopToRaw(escrowFlop);
+      let feeBufferRaw = flopToRaw(0.35);
+
       if (options.autoEscrow) {
-        const cap =
+        const capFlop =
           options.maxAutoEscrowFlop && Number.isFinite(options.maxAutoEscrowFlop) && options.maxAutoEscrowFlop > 0
             ? options.maxAutoEscrowFlop
             : 25;
-        const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
-        const freeFlopWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
-        escrowFlop = Math.min(Math.max(freeFlopWhole, 0), cap);
+        const capRaw = BigInt(Math.floor(capFlop * 10)) * ESCROW_STEP_RAW;
+        const sizing = computeSafeAutoEscrowRaw({
+          freeRaw,
+          frozenFreeRaw: finAcct.frozenFreeRaw,
+          existentialDepositRaw: edRaw,
+          nextFeeMultiplierRaw: multRaw,
+          maxCapRaw: capRaw,
+          maxOpenFeeRaw,
+        });
+        feeBufferRaw = sizing.safetyReserveRaw;
+        console.log(
+          `[direct-channel] Dynamic fee sizing: multiplier=${multX.toFixed(2)}x, estOpenFee=~${formatFlop(sizing.estimatedFeeRaw)} FLOP, reserve=${formatFlop(sizing.safetyReserveRaw)} FLOP, free=${formatFlop(freeRaw)} FLOP.`
+        );
+        if (!sizing.ok) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              abortedBeforeSubmit: true,
+              abortCode: sizing.code,
+              reason: sizing.reason,
+            },
+          };
+        }
+        escrowFlop = sizing.escrowFlop;
+        maxFlopRaw = sizing.escrowRaw;
+      } else {
+        if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              abortedBeforeSubmit: true,
+              abortCode: 'INSUFFICIENT_BALANCE',
+              reason: `Invalid escrow amount (${String(escrowFlop)} FLOP)`,
+            },
+          };
+        }
+        const estFeeRaw = estimateOpenFeeFromMultiplierRaw(multRaw);
+        const dynamicReserve = (estFeeRaw * 125n) / 100n + (finAcct.frozenFreeRaw > edRaw ? finAcct.frozenFreeRaw : edRaw) + flopToRaw(0.15);
+        feeBufferRaw = dynamicReserve > flopToRaw(0.35) ? dynamicReserve : flopToRaw(0.35);
+        if (estFeeRaw > maxOpenFeeRaw) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              abortedBeforeSubmit: true,
+              abortCode: 'FEE_SPIKE',
+              reason: `Estimated open fee (~${formatFlop(estFeeRaw)} FLOP at ${multX.toFixed(2)}x) exceeds max open fee guard (${formatFlop(maxOpenFeeRaw)} FLOP); skipping without burning fees.`,
+            },
+          };
+        }
+        const requiredRaw = maxFlopRaw + feeBufferRaw;
+        if (freeRaw < requiredRaw) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              abortedBeforeSubmit: true,
+              abortCode: 'INSUFFICIENT_BALANCE',
+              reason: `Insufficient balance (${formatFlop(freeRaw)} FLOP free; need >= ${formatFlop(requiredRaw)} FLOP including ${formatFlop(feeBufferRaw)} FLOP fee reserve)`,
+            },
+          };
+        }
       }
-
-      if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) {
-        return {
-          spent: false,
-          rail: 'direct-compute-channel',
-          details: {
-            reason: `Insufficient spendable balance (${formatFlop(freeRaw)} FLOP free; keeping >= 1.5 FLOP fee buffer)`,
-          },
-        };
-      }
-
-      const maxFlopRaw = flopToRaw(escrowFlop);
-      const requiredRaw = maxFlopRaw + feeBufferRaw;
-      if (freeRaw < requiredRaw) {
-        return {
-          spent: false,
-          rail: 'direct-compute-channel',
-          details: {
-            reason: `Insufficient balance (${formatFlop(freeRaw)} FLOP free; need >= ${formatFlop(requiredRaw)} FLOP including 1.5 FLOP fee buffer)`,
-          },
-        };
-      }
-
-      const finHead = await api.rpc.chain.getFinalizedHead();
-      const finHeader = await api.rpc.chain.getHeader(finHead);
-      const finalizedBlock = BigInt(finHeader.number.toString());
 
       let targetMiner = explicitMinerAddress;
       let targetEndpoint = explicitMinerUrl;
@@ -2250,7 +2625,76 @@ export async function spendTestnetCompute(
             { role: 'system', content: taskSpec.systemPrompt },
             { role: 'user', content: taskSpec.turns[0] },
           ],
-          beforeOpen: async (method) => {
+          beforeOpen: async (method, args) => {
+            const [curFinHead, curBestHead] = await Promise.all([
+              api.rpc.chain.getFinalizedHead(),
+              api.rpc.chain.getBlockHash(),
+            ]);
+            const [curAtFin, curAtBest] = await Promise.all([
+              api.at(curFinHead),
+              api.at(curBestHead),
+            ]);
+            const curFinSpec = (curAtFin as unknown as { runtimeVersion?: { specVersion?: { toString(): string } } })
+              .runtimeVersion?.specVersion?.toString();
+            const liveSpec = api.runtimeVersion.specVersion.toString();
+            if (curFinSpec && curFinSpec !== liveSpec) {
+              throw new PreflightFeeAbortError(
+                'INSUFFICIENT_BALANCE',
+                `Finalized runtime (${curFinSpec}) differs from connected runtime (${liveSpec}); aborting before submit.`
+              );
+            }
+
+            type ComputeChannelTxMap = Record<
+              string,
+              (...txArgs: unknown[]) => Parameters<typeof quoteExtrinsicFeeRaw>[5]
+            >;
+            const computeTx = (api.tx.computeChannel as unknown as ComputeChannelTxMap | undefined)?.[method];
+            if (typeof computeTx !== 'function') {
+              throw new PreflightFeeAbortError(
+                'INSUFFICIENT_BALANCE',
+                `Unknown computeChannel extrinsic method: ${method}`
+              );
+            }
+            const extrinsic = computeTx(...(Array.isArray(args) ? args : []));
+            const [curFinAcct, curBestAcct] = await Promise.all([
+              readAccountBalanceSnapshot(curAtFin as unknown as QueryApi, identity.ss58Address),
+              readAccountBalanceSnapshot(curAtBest as unknown as QueryApi, identity.ss58Address),
+            ]);
+            const effectiveFree =
+              curFinAcct.freeRaw < curBestAcct.freeRaw ? curFinAcct.freeRaw : curBestAcct.freeRaw;
+            const curEd = readExistentialDepositRaw(curAtFin as unknown as QueryApi);
+            const exactFeeRaw = await quoteExtrinsicFeeRaw(
+              api,
+              curAtFin,
+              curFinHead,
+              identity.ss58Address,
+              curFinAcct.nonce,
+              extrinsic
+            );
+            if (exactFeeRaw > maxOpenFeeRaw) {
+              throw new PreflightFeeAbortError(
+                'FEE_SPIKE',
+                `Exact ${method} fee quote (${formatFlop(exactFeeRaw)} FLOP) exceeds max open fee guard (${formatFlop(maxOpenFeeRaw)} FLOP); aborted cleanly before submit.`
+              );
+            }
+            const requiredOpeningRaw = computeOpeningRequiredRaw({
+              maxFlopRaw,
+              feeRaw: exactFeeRaw,
+              existentialDepositRaw: curEd,
+              reservedRaw: curFinAcct.reservedRaw,
+              frozenRaw: curFinAcct.frozenRaw,
+              consumers: curFinAcct.consumers,
+              sufficients: curFinAcct.sufficients,
+            });
+            console.log(
+              `[direct-channel] Preflight ${method} fee quote: exact=${formatFlop(exactFeeRaw)} FLOP, required=${formatFlop(requiredOpeningRaw)} FLOP, free=${formatFlop(effectiveFree)} FLOP.`
+            );
+            if (effectiveFree < requiredOpeningRaw) {
+              throw new PreflightFeeAbortError(
+                'INSUFFICIENT_BALANCE',
+                `Preflight ${method} aborted before submit (0 FLOP burned): need >= ${formatFlop(requiredOpeningRaw)} FLOP (${formatFlop(maxFlopRaw)} escrow + ${formatFlop(exactFeeRaw)} fee + 20% headroom + ED), free=${formatFlop(effectiveFree)} FLOP.`
+              );
+            }
             console.log(`[direct-channel] Submitting on-chain ${method}...`);
           },
           onVerified: async (turn) => {
@@ -2272,6 +2716,9 @@ export async function spendTestnetCompute(
           rail: 'direct-compute-channel',
           details: {
             reason: errMsg,
+            ...(err instanceof PreflightFeeAbortError
+              ? { abortedBeforeSubmit: true, abortCode: err.code }
+              : {}),
             ...(causes.length > 0 ? { causes } : {}),
             miner: targetMiner,
             endpoint: targetEndpoint,
@@ -2651,7 +3098,7 @@ export async function runAutonomousTestnetCycle(
       reason: `Active open channel ${activeOpenChannelId} already in flight; refusing overlap.`,
     };
   } else {
-    const feeBufferRaw = flopToRaw(1.5);
+    const feeBufferRaw = flopToRaw(0.35);
     const maxEscrowPerSession = options.maxAutoEscrowFlop ?? 50;
 
     for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
@@ -2673,7 +3120,7 @@ export async function runAutonomousTestnetCycle(
         if (sessions.length === 0) {
           spendResult = {
             skipped: true,
-            reason: `Free balance (${formatFlop(freeRaw)} FLOP) is at/near the 1.5 FLOP fee buffer; waiting for next refill.`,
+            reason: `Free balance (${formatFlop(freeRaw)} FLOP) is below minimum fee + session threshold; waiting for next refill.`,
             freeFlop: formatFlop(freeRaw),
           };
         } else {
@@ -2714,6 +3161,16 @@ export async function runAutonomousTestnetCycle(
           sessionSettled = true;
           sessions.push(lastAttemptResult);
           spendResult = lastAttemptResult;
+          break;
+        }
+
+        if (sRes.details?.abortedBeforeSubmit === true) {
+          console.log(
+            `[cycle 2/2] Pre-submit fee/balance guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'abortedBeforeSubmit')}`
+          );
+          if (sessions.length === 0) {
+            spendResult = lastAttemptResult;
+          }
           break;
         }
 
