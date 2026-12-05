@@ -97,10 +97,11 @@ export function formatRawFlop(rawStr: string, decimals = 18): string {
 
 async function fetchJsonWithRetry<T>(
   url: string,
-  timeoutMs = 8000
+  timeoutMs = 8000,
+  maxAttempts = 4
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
-  const maxAttempts = 3;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  const attempts = Math.max(1, Math.floor(maxAttempts));
+  for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const res = await fetch(url, {
         headers: {
@@ -110,7 +111,10 @@ async function fetchJsonWithRetry<T>(
         signal: AbortSignal.timeout(timeoutMs),
         cache: 'no-store',
       });
-      if ((res.status === 503 || res.status === 429) && attempt < maxAttempts - 1) {
+      if (
+        (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429) &&
+        attempt < attempts - 1
+      ) {
         await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
         continue;
       }
@@ -120,7 +124,7 @@ async function fetchJsonWithRetry<T>(
       const data = (await res.json()) as T;
       return { ok: true, status: res.status, data };
     } catch (err: unknown) {
-      if (attempt < maxAttempts - 1) {
+      if (attempt < attempts - 1) {
         await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
         continue;
       }
@@ -142,7 +146,8 @@ async function fetchJsonWithRetry<T>(
 export async function fetchOnchainFaucetCooldown(
   explorerUrl: string,
   address: string,
-  faucetSigner = FLOP_TESTNET_FAUCET_SIGNER
+  faucetSigner = FLOP_TESTNET_FAUCET_SIGNER,
+  options: { maxAttempts?: number } = {}
 ): Promise<OnchainFaucetCooldown> {
   const base = explorerUrl.replace(/\/+$/, '');
   const res = await fetchJsonWithRetry<
@@ -152,7 +157,11 @@ export async function fetchOnchainFaucetCooldown(
       success?: boolean;
       timestamp?: number;
     }>
-  >(`${base}/api/accounts/${encodeURIComponent(address)}/transactions?limit=50`);
+  >(
+    `${base}/api/accounts/${encodeURIComponent(address)}/transactions?limit=50`,
+    8000,
+    options.maxAttempts ?? 4
+  );
 
   if (!res.ok || !Array.isArray(res.data)) {
     return {

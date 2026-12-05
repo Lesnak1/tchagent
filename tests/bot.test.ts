@@ -41,9 +41,12 @@ import {
   PreflightFeeAbortError,
   buildOrganicAgentTask,
   claimTestnetFaucetWithPacing,
+  computeDynamicFeeReserveRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
   estimateOpenFeeFromMultiplierRaw,
+  estimateRecoveryFeeFromMultiplierRaw,
+  floorFlopToStepRaw,
   isAgentFaucetReady,
   sanitizeFaucetError,
   selectDirectSessionOffer,
@@ -526,7 +529,13 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
   let limitsGets = 0;
   let txGets = 0;
   const postedNonces: string[] = [];
-  let scenario: 'succeed_on_3' | 'cf_429' | 'unknown_502' | 'cooldown' = 'succeed_on_3';
+  let scenario:
+    | 'succeed_on_3'
+    | 'cf_429'
+    | 'unknown_502'
+    | 'cooldown'
+    | 'tx_503_recovers_to_cooldown'
+    | 'tx_503_degraded' = 'succeed_on_3';
 
   const makeTempConfig = (baseUrl: string): FlopTestnetEnvConfig => ({
     network: 'testnet',
@@ -581,10 +590,15 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
       }
       if (url.includes('/transactions')) {
         txGets++;
+        if (scenario === 'tx_503_degraded' || (scenario === 'tx_503_recovers_to_cooldown' && txGets <= 2)) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'temporary overload' }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify(
-            scenario === 'cooldown'
+            scenario === 'cooldown' || scenario === 'tx_503_recovers_to_cooldown'
               ? [
                   {
                     hash: '0x' + '44'.repeat(32),
@@ -734,17 +748,71 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
       } finally {
         fs.rmSync(cfg4.stateFilePath, { force: true });
       }
+
+      // 5. Transient FLOPScan 503 x2 recovers on 3rd retry and still blocks active cooldown (0 POSTs)
+      scenario = 'tx_503_recovers_to_cooldown';
+      txGets = 0;
+      postedNonces.length = 0;
+      const cfg5 = makeTempConfig(baseUrl);
+      try {
+        const r5 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg5, {
+          maxAttempts: 3,
+          sleepMs: async () => {},
+        });
+        assert.equal(r5.claimed, false);
+        assert.equal(r5.outcome, 'cooldown');
+        assert.equal(txGets, 3);
+        assert.equal(postedNonces.length, 0);
+      } finally {
+        fs.rmSync(cfg5.stateFilePath, { force: true });
+      }
+
+      // 6. Persistent FLOPScan 503 retries cooldown check once and caps faucet POSTs to 1 instead of 3
+      scenario = 'tx_503_degraded';
+      txGets = 0;
+      postedNonces.length = 0;
+      const sleeps6: number[] = [];
+      const cfg6 = makeTempConfig(baseUrl);
+      try {
+        const r6 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg6, {
+          maxAttempts: 3,
+          sleepMs: async (ms) => {
+            sleeps6.push(ms);
+          },
+        });
+        assert.equal(r6.claimed, false);
+        assert.equal(r6.attempts, 1);
+        assert.equal(txGets, 6);
+        assert.equal(postedNonces.length, 1);
+        assert.deepEqual(sleeps6, [2_500]);
+      } finally {
+        fs.rmSync(cfg6.stateFilePath, { force: true });
+      }
     }
   );
 });
 
-test('fee-guard: estimateOpenFeeFromMultiplierRaw matches runtime 1014047 multiplier scaling', () => {
+test('fee-guard: estimateOpenFeeFromMultiplierRaw, recovery estimate, and floorFlopToStepRaw', () => {
   assert.equal(estimateOpenFeeFromMultiplierRaw(0n), 0n);
   assert.equal(estimateOpenFeeFromMultiplierRaw(-5n), 0n);
   assert.equal(estimateOpenFeeFromMultiplierRaw(10n ** 18n), 11_200_000_000_000_000n);
   // 193.72x observed multiplier -> 2.169664 FLOP conservative estimate (> 2.1445 FLOP live quote)
   const est193 = estimateOpenFeeFromMultiplierRaw(193_720_000_000_000_000_000n);
   assert.equal(est193, 2_169_664_000_000_000_000n);
+
+  // Recovery fallback estimate stays safely above live ~0.01502 FLOP/x timeout fee
+  assert.equal(estimateRecoveryFeeFromMultiplierRaw(0n), 0n);
+  assert.equal(estimateRecoveryFeeFromMultiplierRaw(10n ** 18n), 16_000_000_000_000_000n);
+  assert.ok(estimateRecoveryFeeFromMultiplierRaw(193_720_000_000_000_000_000n) > flopToRaw(2.91));
+
+  // floorFlopToStepRaw never rounds upward past caller cap and preserves 0.1 FLOP steps cleanly
+  assert.equal(floorFlopToStepRaw(10.06), flopToRaw(10));
+  assert.equal(floorFlopToStepRaw(10.09), flopToRaw(10));
+  assert.equal(floorFlopToStepRaw(2.3), flopToRaw(2.3));
+  assert.equal(floorFlopToStepRaw(0.3), flopToRaw(0.3));
+  assert.equal(floorFlopToStepRaw(0), 0n);
+  assert.equal(floorFlopToStepRaw(-1), 0n);
+  assert.equal(floorFlopToStepRaw(Number.NaN), 0n);
 });
 
 test('fee-guard: computeSafeAutoEscrowRaw sizes 0.1 FLOP steps, prevents overdraft, and aborts spikes', () => {
@@ -752,7 +820,7 @@ test('fee-guard: computeSafeAutoEscrowRaw sizes 0.1 FLOP steps, prevents overdra
   const balance = flopToRaw(11.5599);
   const maxCap = flopToRaw(25);
 
-  // 1. 71.3x multiplier -> ~0.799 FLOP open fee -> reserve ~1.16 FLOP -> 10.4 FLOP escrow (no integer truncation)
+  // 1. 71.3x multiplier -> ~0.799 FLOP open fee -> 1.30x reserve (~1.20 FLOP) -> 10.3 FLOP escrow
   const res71 = computeSafeAutoEscrowRaw({
     freeRaw: balance,
     existentialDepositRaw: ed,
@@ -761,12 +829,12 @@ test('fee-guard: computeSafeAutoEscrowRaw sizes 0.1 FLOP steps, prevents overdra
   });
   assert.equal(res71.ok, true);
   if (res71.ok) {
-    assert.equal(res71.escrowFlop, 10.4);
-    assert.equal(res71.escrowRaw, flopToRaw(10.4));
+    assert.equal(res71.escrowFlop, 10.3);
+    assert.equal(res71.escrowRaw, flopToRaw(10.3));
     assert.ok(res71.escrowRaw + res71.estimatedFeeRaw + ed <= balance);
   }
 
-  // 2. 193.72x multiplier -> ~2.17 FLOP open fee -> sizes 8.6 FLOP escrow so total < 11.5599 FLOP (no FundsUnavailable)
+  // 2. 193.72x multiplier -> ~2.17 FLOP open fee -> 1.30x reserve (~2.98 FLOP) -> sizes 8.5 FLOP escrow
   const res193 = computeSafeAutoEscrowRaw({
     freeRaw: balance,
     existentialDepositRaw: ed,
@@ -775,9 +843,16 @@ test('fee-guard: computeSafeAutoEscrowRaw sizes 0.1 FLOP steps, prevents overdra
   });
   assert.equal(res193.ok, true);
   if (res193.ok) {
-    assert.equal(res193.escrowFlop, 8.6);
-    assert.equal(res193.escrowRaw, flopToRaw(8.6));
+    assert.equal(res193.escrowFlop, 8.5);
+    assert.equal(res193.escrowRaw, flopToRaw(8.5));
     assert.ok(res193.escrowRaw + res193.safetyReserveRaw <= balance);
+    assert.equal(
+      res193.safetyReserveRaw,
+      computeDynamicFeeReserveRaw({
+        estimatedFeeRaw: res193.estimatedFeeRaw,
+        existentialDepositRaw: ed,
+      })
+    );
   }
 
   // 3. 350x extreme fee spike (~3.92 FLOP > 3.5 FLOP default max) -> FEE_SPIKE abort before submit
@@ -819,23 +894,63 @@ test('fee-guard: computeSafeAutoEscrowRaw sizes 0.1 FLOP steps, prevents overdra
   }
 });
 
-test('fee-guard: computeOpeningRequiredRaw respects pallet reducible floors, frozen free, and +20% headroom', () => {
+test('fee-guard: computeOpeningRequiredRaw mirrors SDK pallet floors, preserveAccount, frozen free, and +20% headroom', () => {
   const ed = flopToRaw(0.01);
   const fee = flopToRaw(2.1445);
+  const bufferedFee = fee + (fee * 2_000n) / 10_000n;
   const maxFlop = flopToRaw(8.6);
-  const required = computeOpeningRequiredRaw({
+
+  // 1. Exact SDK Expendable semantics when consumers=0 (canDropProvider=true) and preserveAccount not set
+  const expendable = computeOpeningRequiredRaw({
     maxFlopRaw: maxFlop,
     feeRaw: fee,
     existentialDepositRaw: ed,
     reservedRaw: 0n,
     frozenRaw: 0n,
     consumers: 0n,
+    providers: 1n,
   });
-  // 2.1445 * 1.2 = 2.5734 + 8.6 + 0.01 = 11.1834 <= 11.5599 FLOP
-  assert.equal(required, flopToRaw(2.1445) + (flopToRaw(2.1445) * 2_000n) / 10_000n + maxFlop + ed);
-  assert.ok(required <= flopToRaw(11.5599));
+  assert.equal(expendable, bufferedFee + maxFlop);
 
-  // Unreserved frozen balance increases escrow floor
+  // 2. With preserveAccount=true (used by live bot), ED is always preserved even when consumers=0
+  const preserved = computeOpeningRequiredRaw({
+    maxFlopRaw: maxFlop,
+    feeRaw: fee,
+    existentialDepositRaw: ed,
+    reservedRaw: 0n,
+    frozenRaw: 0n,
+    consumers: 0n,
+    providers: 1n,
+    preserveAccount: true,
+  });
+  assert.equal(preserved, bufferedFee + maxFlop + ed);
+  assert.ok(preserved <= flopToRaw(11.5599));
+
+  // 3. When consumers > 0 and providers <= 1, pallet requires ED even without preserveAccount
+  const withConsumer = computeOpeningRequiredRaw({
+    maxFlopRaw: maxFlop,
+    feeRaw: fee,
+    existentialDepositRaw: ed,
+    reservedRaw: 0n,
+    frozenRaw: 0n,
+    consumers: 1n,
+    providers: 1n,
+  });
+  assert.equal(withConsumer, bufferedFee + maxFlop + ed);
+
+  // 4. When providers > 1, canDropProvider is true even with consumers > 0
+  const multiProvider = computeOpeningRequiredRaw({
+    maxFlopRaw: maxFlop,
+    feeRaw: fee,
+    existentialDepositRaw: ed,
+    reservedRaw: 0n,
+    frozenRaw: 0n,
+    consumers: 1n,
+    providers: 2n,
+  });
+  assert.equal(multiProvider, bufferedFee + maxFlop);
+
+  // 5. Unreserved frozen balance increases escrow floor
   const withFrozen = computeOpeningRequiredRaw({
     maxFlopRaw: maxFlop,
     feeRaw: fee,
@@ -843,8 +958,23 @@ test('fee-guard: computeOpeningRequiredRaw respects pallet reducible floors, fro
     reservedRaw: flopToRaw(1),
     frozenRaw: flopToRaw(2.5), // 1.5 FLOP frozenFree > 0.01 FLOP ED
     consumers: 1n,
+    providers: 1n,
   });
-  assert.equal(withFrozen - required, flopToRaw(1.5) - ed);
+  assert.equal(withFrozen - preserved, flopToRaw(1.5) - ed);
+
+  // 6. Zero fee + zero escrow + canDropProvider requires 0n
+  assert.equal(
+    computeOpeningRequiredRaw({
+      maxFlopRaw: 0n,
+      feeRaw: 0n,
+      existentialDepositRaw: ed,
+      reservedRaw: 0n,
+      frozenRaw: 0n,
+      consumers: 0n,
+      providers: 1n,
+    }),
+    0n
+  );
 
   const err = new PreflightFeeAbortError('FEE_SPIKE', 'test spike');
   assert.equal(err.abortedBeforeSubmit, true);
