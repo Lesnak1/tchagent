@@ -38,14 +38,19 @@ import {
   type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
   DEFAULT_MAX_OPEN_FEE_FLOP,
+  DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
+  FLOP_TESTNET_BACKUP_INDEXER_URLS,
   PreflightFeeAbortError,
   buildOrganicAgentTask,
+  buildTestnetIndexerCandidates,
   claimTestnetFaucetWithPacing,
   computeDynamicFeeReserveRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
+  extractOfferExpiryFromOpenArgs,
+  fetchIndexerSessionOffers,
   floorFlopToStepRaw,
   isAgentFaucetReady,
   sanitizeFaucetError,
@@ -164,8 +169,8 @@ test('offer selection: enforces anti-self-deal, expiry, budget, fast-model prefe
     makeOffer({ miner: agent, model: 'qwen/qwen3-4b', minEscrowFlop: 1, capacityHint: 99 }),
     // Must be rejected: forward offer
     makeOffer({ miner: '5ForwardMiner', forward: true, minEscrowFlop: 1 }),
-    // Must be rejected: near expiry (<= finalized + 15)
-    makeOffer({ miner: '5ExpiringMiner', expiry: '586015', minEscrowFlop: 1 }),
+    // Must be rejected: near expiry (<= refBlock + 35)
+    makeOffer({ miner: '5ExpiringMiner', expiry: '586035', minEscrowFlop: 1 }),
     // Must be rejected: insecure HTTP remote endpoint
     makeOffer({ miner: '5HttpMiner', endpoint: 'http://evil.example.com', minEscrowFlop: 1 }),
     // Valid fast offers
@@ -238,6 +243,76 @@ test('offer selection: enforces anti-self-deal, expiry, budget, fast-model prefe
     excludeMiners: [minerFastHighCap, minerFastLowCap, minerLargeCheap],
   });
   assert.equal(none, null);
+
+  // 7. Supports backup indexer schema using `model` instead of `model_slug` (e.g. hayesfloptribe.com)
+  const hayesRow: IndexerSessionOfferRow = {
+    offer: {
+      miner: '5HayesMiner1111111111111111111111111111111111111',
+      modelHash: '0x' + 'aa'.repeat(32),
+      precision: 1,
+      enclaveKey: '0x' + 'bb'.repeat(32),
+      minEscrow: flopToRaw(4.5).toString(),
+      maxTurns: 1,
+      maxDuration: '1200',
+      capacityHint: 1,
+      expiry: String(586000n + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS + 1n),
+      nonce: '99',
+      forward: false,
+    },
+    minerSignature: '0x' + 'cc'.repeat(64),
+    endpoint: 'https://m22.euinfer.stream',
+    model: 'qwen/qwen3-14b',
+  };
+  const hayesPick = selectDirectSessionOffer([hayesRow], {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+  });
+  assert.equal(hayesPick?.miner, '5HayesMiner1111111111111111111111111111111111111');
+  assert.equal(hayesPick?.model, 'qwen/qwen3-14b');
+});
+
+test('offer-guard: backup indexer list, server minExpiry query, and beforeOpen offer expiry extraction', async () => {
+  assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com/', 'testnet'), [
+    'https://flopmesh.com',
+    ...FLOP_TESTNET_BACKUP_INDEXER_URLS,
+  ]);
+  assert.deepEqual(buildTestnetIndexerCandidates('https://hayesfloptribe.com/', 'testnet'), [
+    'https://hayesfloptribe.com',
+  ]);
+  assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com', 'devnet'), [
+    'https://flopmesh.com',
+  ]);
+
+  assert.equal(
+    extractOfferExpiryFromOpenArgs('openChannelWithProfiledOffer', [{ expiry: 884050n }]),
+    884050n
+  );
+  assert.equal(
+    extractOfferExpiryFromOpenArgs('openChannelWithOffer', [{ expiry: '884051' }]),
+    884051n
+  );
+  assert.equal(
+    extractOfferExpiryFromOpenArgs('openChannelWithProfiledOffer', [{ expiry: { toString: () => '884052' } }]),
+    884052n
+  );
+  assert.equal(extractOfferExpiryFromOpenArgs('forceOpen', [{ expiry: 884050n }]), null);
+  assert.equal(extractOfferExpiryFromOpenArgs('openChannelWithProfiledOffer', [{ expiry: 0n }]), null);
+
+  let requestedUrl = '';
+  await withMockServer(
+    (req, res) => {
+      requestedUrl = req.url ?? '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [makeOffer({ expiry: '884100' })] }));
+    },
+    async (baseUrl) => {
+      const res = await fetchIndexerSessionOffers(baseUrl, { minExpiryBlock: 884035n });
+      assert.equal(res.ok, true);
+      assert.equal(res.offers.length, 1);
+      assert.equal(requestedUrl, '/api/session-offers?limit=100&minExpiry=884035');
+    }
+  );
 });
 
 test('proven miners: fetchRecentSettledMiners retries 503, deduplicates, and filters non-settled rows', async () => {

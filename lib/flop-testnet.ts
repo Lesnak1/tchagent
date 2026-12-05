@@ -168,7 +168,11 @@ export interface OrganicTaskSpec {
 export const FLOP_TESTNET_GENESIS_HASH = D10_FAUCET_GENESIS_HASH;
 export const FLOP_TESTNET_EXPLORER_URL = 'https://testnet.flopscan.io';
 export const FLOP_TESTNET_INDEXER_URL = 'https://flopmesh.com';
+export const FLOP_TESTNET_BACKUP_INDEXER_URLS = ['https://hayesfloptribe.com'] as const;
 export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
+// Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
+export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
+export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
 
 /**
  * Fast, reliable Testnet models preferred for single-turn direct channels
@@ -228,6 +232,7 @@ export interface IndexerSessionOfferRow {
   minerSignature: string;
   endpoint?: string | null;
   model_slug?: string | null;
+  model?: string | null;
 }
 
 export interface FlopscanStats {
@@ -493,19 +498,80 @@ export async function fetchFlopscanAccountVouchers(
   );
 }
 
+export function buildTestnetIndexerCandidates(
+  primaryUrl: string | undefined,
+  network: FlopNetwork
+): string[] {
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw?: string) => {
+    const cleaned = raw?.trim().replace(/\/+$/, '');
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(cleaned);
+    }
+  };
+  add(primaryUrl);
+  if (network === 'testnet') {
+    for (const backup of FLOP_TESTNET_BACKUP_INDEXER_URLS) {
+      add(backup);
+    }
+  }
+  return candidates;
+}
+
+export function extractOfferExpiryFromOpenArgs(method: string, args: unknown): bigint | null {
+  if (method !== 'openChannelWithOffer' && method !== 'openChannelWithProfiledOffer') {
+    return null;
+  }
+  if (!Array.isArray(args) || args.length === 0) {
+    return null;
+  }
+  const offerArg = args[0] as { expiry?: unknown } | null | undefined;
+  const rawExpiry = offerArg?.expiry;
+  if (typeof rawExpiry === 'bigint') {
+    return rawExpiry > 0n ? rawExpiry : null;
+  }
+  if (typeof rawExpiry === 'number' && Number.isSafeInteger(rawExpiry) && rawExpiry > 0) {
+    return BigInt(rawExpiry);
+  }
+  if (typeof rawExpiry === 'string' && /^\d+$/.test(rawExpiry.trim())) {
+    const val = BigInt(rawExpiry.trim());
+    return val > 0n ? val : null;
+  }
+  if (rawExpiry && typeof rawExpiry === 'object' && 'toString' in rawExpiry) {
+    const text = String((rawExpiry as { toString(): string }).toString()).trim();
+    if (/^\d+$/.test(text)) {
+      const val = BigInt(text);
+      return val > 0n ? val : null;
+    }
+  }
+  return null;
+}
+
 export async function fetchIndexerSessionOffers(
-  indexerUrl: string
+  indexerUrl: string,
+  options: { minExpiryBlock?: bigint } = {}
 ): Promise<{ ok: boolean; status: number; offers: IndexerSessionOfferRow[]; error?: string }> {
   const base = indexerUrl.replace(/\/+$/, '');
+  const params = new URLSearchParams({ limit: '100' });
+  if (options.minExpiryBlock !== undefined && options.minExpiryBlock > 0n) {
+    params.set('minExpiry', options.minExpiryBlock.toString());
+  }
   const maxAttempts = 3;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const res = await fetch(`${base}/api/session-offers?limit=100`, {
+      const res = await fetch(`${base}/api/session-offers?${params.toString()}`, {
         headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
         signal: AbortSignal.timeout(10_000),
         cache: 'no-store',
       });
-      if ((res.status === 502 || res.status === 503 || res.status === 429) && attempt < maxAttempts - 1) {
+      if (
+        (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429) &&
+        attempt < maxAttempts - 1
+      ) {
         await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
         continue;
       }
@@ -551,6 +617,7 @@ export function selectDirectSessionOffer(
     agentAddress: string;
     maxFlopRaw: bigint;
     minExpiryBlock?: bigint;
+    minExpiryMarginBlocks?: bigint;
     modelId?: string;
     minerAddress?: string;
     minerUrl?: string;
@@ -562,6 +629,10 @@ export function selectDirectSessionOffer(
   const avoidSet = new Set(options.avoidMiners ?? []);
   const excludeSet = new Set(options.excludeMiners ?? []);
   const provenSet = new Set(options.preferredProvenMiners ?? []);
+  const expiryMarginBlocks =
+    options.minExpiryMarginBlocks !== undefined && options.minExpiryMarginBlocks >= 0n
+      ? options.minExpiryMarginBlocks
+      : DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS;
   const candidates: Array<{
     miner: string;
     endpoint: string;
@@ -583,10 +654,13 @@ export function selectDirectSessionOffer(
       if (excludeSet.has(offer.miner)) continue; // Hard-skip miners that already failed this cycle
       if (!isValidDirectEndpoint(row.endpoint)) continue;
 
-      const modelSlug =
+      const rawModel =
         typeof row.model_slug === 'string' && row.model_slug.trim().length > 0
           ? row.model_slug.trim()
-          : '';
+          : typeof row.model === 'string' && row.model.trim().length > 0
+            ? row.model.trim()
+            : '';
+      const modelSlug = rawModel;
       if (!modelSlug) continue;
 
       const minEscrowRaw = BigInt(offer.minEscrow);
@@ -595,7 +669,10 @@ export function selectDirectSessionOffer(
 
       if (minEscrowRaw > options.maxFlopRaw) continue;
       if (maxDurationBlocks < 200n) continue;
-      if (options.minExpiryBlock !== undefined && expiryBlock <= options.minExpiryBlock + 15n) {
+      if (
+        options.minExpiryBlock !== undefined &&
+        expiryBlock <= options.minExpiryBlock + expiryMarginBlocks
+      ) {
         continue;
       }
 
@@ -2093,7 +2170,7 @@ const ONE_FLOP_MULTIPLIER_RAW = 10n ** 18n;
 const OPEN_FEE_AT_1X_RAW = 11_200_000_000_000_000n;
 const ESCROW_STEP_RAW = 10n ** BigInt(FLOP_DECIMALS - 1); // 0.1 FLOP increments
 
-export type PreflightFeeAbortCode = 'FEE_SPIKE' | 'INSUFFICIENT_BALANCE';
+export type PreflightFeeAbortCode = 'FEE_SPIKE' | 'INSUFFICIENT_BALANCE' | 'OFFER_EXPIRING';
 
 export class PreflightFeeAbortError extends Error {
   readonly code: PreflightFeeAbortCode;
@@ -2557,12 +2634,15 @@ export async function spendTestnetCompute(
         api.rpc.chain.getFinalizedHead(),
         api.rpc.chain.getBlockHash(),
       ]);
-      const [finHeader, atFin, atBest] = await Promise.all([
+      const [finHeader, bestHeader, atFin, atBest] = await Promise.all([
         api.rpc.chain.getHeader(finHead),
+        api.rpc.chain.getHeader(bestHead),
         api.at(finHead),
         api.at(bestHead),
       ]);
       const finalizedBlock = BigInt(finHeader.number.toString());
+      const bestBlock = BigInt(bestHeader.number.toString());
+      const liveRefBlock = bestBlock > finalizedBlock ? bestBlock : finalizedBlock;
 
       const [finAcct, bestAcct, finMultRaw, bestMultRaw] = await Promise.all([
         readAccountBalanceSnapshot(atFin as unknown as QueryApi, identity.ss58Address),
@@ -2658,6 +2738,7 @@ export async function spendTestnetCompute(
       let targetMiner = explicitMinerAddress;
       let targetEndpoint = explicitMinerUrl;
       let targetModel = options.modelId;
+      let activeIndexerUrl = indexerUrl;
 
       const recentMiners = Array.from(
         new Set([
@@ -2670,7 +2751,8 @@ export async function spendTestnetCompute(
       );
 
       if (!targetMiner || !targetEndpoint || !targetModel) {
-        if (!indexerUrl) {
+        const indexerCandidates = buildTestnetIndexerCandidates(indexerUrl, config.network);
+        if (indexerCandidates.length === 0) {
           return {
             spent: false,
             rail: 'direct-compute-channel',
@@ -2680,38 +2762,58 @@ export async function spendTestnetCompute(
             },
           };
         }
-        const [offerRes, provenRes] = await Promise.all([
-          fetchIndexerSessionOffers(indexerUrl),
-          fetchRecentSettledMiners(config.explorerUrl, 100),
-        ]);
-        if (!offerRes.ok) {
-          return {
-            spent: false,
-            rail: 'direct-compute-channel',
-            details: {
-              reason: `Failed to fetch live session offers from ${indexerUrl}: ${offerRes.error ?? `HTTP ${offerRes.status}`}`,
-            },
-          };
+
+        const provenRes = await fetchRecentSettledMiners(config.explorerUrl, 100);
+        const indexerErrors: string[] = [];
+        let totalOffersInspected = 0;
+        let selected: ReturnType<typeof selectDirectSessionOffer> = null;
+        const minOfferQueryBlock = liveRefBlock + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS;
+
+        for (const candidateIndexer of indexerCandidates) {
+          const offerRes = await fetchIndexerSessionOffers(candidateIndexer, {
+            minExpiryBlock: minOfferQueryBlock,
+          });
+          if (!offerRes.ok) {
+            indexerErrors.push(`${candidateIndexer}: ${offerRes.error ?? `HTTP ${offerRes.status}`}`);
+            continue;
+          }
+          totalOffersInspected += offerRes.offers.length;
+          const pick = selectDirectSessionOffer(offerRes.offers, {
+            agentAddress: identity.ss58Address,
+            maxFlopRaw,
+            minExpiryBlock: liveRefBlock,
+            modelId: targetModel,
+            minerAddress: targetMiner,
+            minerUrl: targetEndpoint,
+            avoidMiners: recentMiners,
+            excludeMiners: options.excludeMiners,
+            preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
+          });
+          if (pick) {
+            selected = pick;
+            activeIndexerUrl = candidateIndexer;
+            if (indexerUrl && candidateIndexer !== indexerUrl.replace(/\/+$/, '')) {
+              console.log(
+                `[direct-channel] Primary indexer had no eligible fresh offer; failed over to backup indexer ${candidateIndexer}.`
+              );
+            }
+            break;
+          }
         }
-        const selected = selectDirectSessionOffer(offerRes.offers, {
-          agentAddress: identity.ss58Address,
-          maxFlopRaw,
-          minExpiryBlock: finalizedBlock,
-          modelId: targetModel,
-          minerAddress: targetMiner,
-          minerUrl: targetEndpoint,
-          avoidMiners: recentMiners,
-          excludeMiners: options.excludeMiners,
-          preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
-        });
+
         if (!selected) {
           return {
             spent: false,
             rail: 'direct-compute-channel',
             details: {
-              reason: `No eligible independent signed offer found on ${indexerUrl} for escrow=${escrowFlop} FLOP${targetModel ? ` model=${targetModel}` : ' (preferred fast models: qwen/qwen3-4b, qwen/qwen3-8b, qwen/qwen2.5-7b-instruct, qwen/qwen3-1.7b)'}.`,
-              offersInspected: offerRes.offers.length,
+              reason:
+                indexerErrors.length === indexerCandidates.length
+                  ? `Failed to fetch live session offers from indexers (${indexerErrors.join('; ')})`
+                  : `No eligible independent signed offer found across [${indexerCandidates.join(', ')}] for escrow=${escrowFlop} FLOP with >${DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS.toString()} blocks expiry headroom${targetModel ? ` model=${targetModel}` : ' (preferred fast models: qwen/qwen3-4b, qwen/qwen3-8b, qwen/qwen2.5-7b-instruct, qwen/qwen3-1.7b)'}.`,
+              offersInspected: totalOffersInspected,
               finalizedBlock: finalizedBlock.toString(),
+              bestBlock: bestBlock.toString(),
+              ...(indexerErrors.length > 0 ? { indexerErrors } : {}),
             },
           };
         }
@@ -2730,7 +2832,7 @@ export async function spendTestnetCompute(
 
       const via = options.via ?? 'offer';
       console.log(
-        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens} via=${via}`
+        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
       );
 
       let result: DirectSessionResult;
@@ -2741,7 +2843,7 @@ export async function spendTestnetCompute(
           miner: targetMiner,
           model: targetModel,
           endpoint: targetEndpoint,
-          indexerUrl,
+          indexerUrl: activeIndexerUrl,
           via,
           maxFlop: maxFlopRaw,
           maxTokens,
@@ -2755,11 +2857,13 @@ export async function spendTestnetCompute(
               api.rpc.chain.getFinalizedHead(),
               api.rpc.chain.getBlockHash(),
             ]);
-            const [curFinHeader, curAtFin, curAtBest] = await Promise.all([
+            const [curFinHeader, curBestHeader, curAtFin, curAtBest] = await Promise.all([
               api.rpc.chain.getHeader(curFinHead),
+              api.rpc.chain.getHeader(curBestHead),
               api.at(curFinHead),
               api.at(curBestHead),
             ]);
+            const curBestBlock = BigInt(curBestHeader.number.toString());
             const curFinSpec = (curAtFin as unknown as { runtimeVersion?: { specVersion?: { toString(): string } } })
               .runtimeVersion?.specVersion?.toString();
             const liveSpec = api.runtimeVersion.specVersion.toString();
@@ -2767,6 +2871,18 @@ export async function spendTestnetCompute(
               throw new PreflightFeeAbortError(
                 'INSUFFICIENT_BALANCE',
                 `Finalized runtime (${curFinSpec}) differs from connected runtime (${liveSpec}); aborting before submit.`
+              );
+            }
+
+            const offerExpiry = extractOfferExpiryFromOpenArgs(method, args);
+            if (
+              offerExpiry !== null &&
+              offerExpiry <= curBestBlock + MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS
+            ) {
+              const blocksLeft = offerExpiry - curBestBlock;
+              throw new PreflightFeeAbortError(
+                'OFFER_EXPIRING',
+                `Offer expiry #${offerExpiry.toString()} has only ${blocksLeft.toString()} block(s) left above best #${curBestBlock.toString()} (need > ${MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS.toString()}); aborted cleanly before submit to prevent OfferExpired fee burn.`
               );
             }
 
@@ -2821,8 +2937,12 @@ export async function spendTestnetCompute(
               sufficients: curFinAcct.sufficients,
               preserveAccount: true,
             });
+            const expiryNote =
+              offerExpiry !== null
+                ? `, offerExpiry=#${offerExpiry.toString()} (+${(offerExpiry - curBestBlock).toString()}b)`
+                : '';
             console.log(
-              `[direct-channel] Preflight ${method} fee quote: exact=${formatFlop(exactFeeRaw)} FLOP, required=${formatFlop(requiredOpeningRaw)} FLOP, free=${formatFlop(effectiveFree)} FLOP.`
+              `[direct-channel] Preflight ${method} fee quote: exact=${formatFlop(exactFeeRaw)} FLOP, required=${formatFlop(requiredOpeningRaw)} FLOP, free=${formatFlop(effectiveFree)} FLOP${expiryNote}.`
             );
             if (effectiveFree < requiredOpeningRaw) {
               throw new PreflightFeeAbortError(
@@ -3313,6 +3433,18 @@ export async function runAutonomousTestnetCycle(
         }
 
         if (sRes.details?.abortedBeforeSubmit === true) {
+          if (sRes.details?.abortCode === 'OFFER_EXPIRING') {
+            if (usedMiner) {
+              failedMiners.add(usedMiner);
+            }
+            console.log(
+              `[cycle 2/2] Pre-submit OfferExpired guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'OFFER_EXPIRING')}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this cycle.'}`
+            );
+            if (attempt < maxMinerAttempts) {
+              await new Promise((r) => setTimeout(r, 2_000));
+            }
+            continue;
+          }
           console.log(
             `[cycle 2/2] Pre-submit fee/balance guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'abortedBeforeSubmit')}`
           );
