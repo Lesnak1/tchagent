@@ -2164,7 +2164,9 @@ export async function refundExpiredChannel(
   }
 }
 
-export const DEFAULT_MAX_OPEN_FEE_FLOP = 3.5;
+// Raised to 5.0 FLOP (~446x multiplier) after 12h telemetry showed runtime 1014047 valleys at 367x-410x (~4.11-4.58 FLOP),
+// while still strictly blocking destructive 500x-842x (~5.6-9.4 FLOP) spikes with zero fee burns.
+export const DEFAULT_MAX_OPEN_FEE_FLOP = 5.0;
 const ONE_FLOP_MULTIPLIER_RAW = 10n ** 18n;
 // Empirical openChannelWithProfiledOffer cost on Testnet runtime 1014047 (~0.01107 FLOP/x + ~1.2% cushion).
 const OPEN_FEE_AT_1X_RAW = 11_200_000_000_000_000n;
@@ -2611,7 +2613,7 @@ export async function spendTestnetCompute(
     explicitMinerAddress || explicitMinerUrl || (indexerUrl && !config.apiKey)
   );
 
-  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.15.0)
+  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.15.1)
   if (useDirectChannel) {
     const maxTokens = options.maxTokens ?? 320;
     if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {

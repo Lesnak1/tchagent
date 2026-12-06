@@ -930,20 +930,34 @@ test('fee-guard: computeSafeAutoEscrowRaw sizes 0.1 FLOP steps, prevents overdra
     );
   }
 
-  // 3. 350x extreme fee spike (~3.92 FLOP > 3.5 FLOP default max) -> FEE_SPIKE abort before submit
-  const res350 = computeSafeAutoEscrowRaw({
-    freeRaw: balance,
+  // 3. 380x runtime 1014047 valley (~4.26 FLOP <= 5.0 FLOP default max) with 12.53 FLOP balance -> sizes 6.8 FLOP safely
+  const res380 = computeSafeAutoEscrowRaw({
+    freeRaw: flopToRaw(12.53),
     existentialDepositRaw: ed,
-    nextFeeMultiplierRaw: 350_000_000_000_000_000_000n,
+    nextFeeMultiplierRaw: 380_000_000_000_000_000_000n,
     maxCapRaw: maxCap,
   });
-  assert.equal(res350.ok, false);
-  if (!res350.ok) {
-    assert.equal(res350.code, 'FEE_SPIKE');
-    assert.ok(res350.estimatedFeeRaw > flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP));
+  assert.equal(res380.ok, true);
+  if (res380.ok) {
+    assert.equal(res380.escrowFlop, 6.8);
+    assert.equal(res380.escrowRaw, flopToRaw(6.8));
+    assert.ok(res380.escrowRaw + res380.safetyReserveRaw <= flopToRaw(12.53));
   }
 
-  // 4. Low balance (2.5 FLOP) at 193.72x multiplier -> INSUFFICIENT_BALANCE abort before submit
+  // 4. 500x extreme fee spike (~5.60 FLOP > 5.0 FLOP default max) -> FEE_SPIKE abort before submit
+  const res500 = computeSafeAutoEscrowRaw({
+    freeRaw: flopToRaw(12.53),
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: 500_000_000_000_000_000_000n,
+    maxCapRaw: maxCap,
+  });
+  assert.equal(res500.ok, false);
+  if (!res500.ok) {
+    assert.equal(res500.code, 'FEE_SPIKE');
+    assert.ok(res500.estimatedFeeRaw > flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP));
+  }
+
+  // 5. Low balance (2.5 FLOP) at 193.72x multiplier -> INSUFFICIENT_BALANCE abort before submit
   const resLow = computeSafeAutoEscrowRaw({
     freeRaw: flopToRaw(2.5),
     existentialDepositRaw: ed,
