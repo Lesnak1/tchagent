@@ -283,6 +283,11 @@ test('offer-guard: backup indexer list, server minExpiry query, and beforeOpen o
   ]);
   assert.deepEqual(buildTestnetIndexerCandidates('https://hayesfloptribe.com/', 'testnet'), [
     'https://hayesfloptribe.com',
+    'https://gpupark.xyz',
+  ]);
+  assert.deepEqual(buildTestnetIndexerCandidates('https://gpupark.xyz/', 'testnet'), [
+    'https://gpupark.xyz',
+    'https://hayesfloptribe.com',
   ]);
   assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com', 'devnet'), [
     'https://flopmesh.com',

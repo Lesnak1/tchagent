@@ -168,7 +168,10 @@ export interface OrganicTaskSpec {
 export const FLOP_TESTNET_GENESIS_HASH = D10_FAUCET_GENESIS_HASH;
 export const FLOP_TESTNET_EXPLORER_URL = 'https://testnet.flopscan.io';
 export const FLOP_TESTNET_INDEXER_URL = 'https://flopmesh.com';
-export const FLOP_TESTNET_BACKUP_INDEXER_URLS = ['https://hayesfloptribe.com'] as const;
+export const FLOP_TESTNET_BACKUP_INDEXER_URLS = [
+  'https://hayesfloptribe.com',
+  'https://gpupark.xyz',
+] as const;
 export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
