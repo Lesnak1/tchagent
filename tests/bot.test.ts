@@ -37,7 +37,9 @@ import {
 import {
   type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
+  DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
+  DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   PreflightFeeAbortError,
@@ -49,6 +51,7 @@ import {
   computeSafeAutoEscrowRaw,
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
+  evaluateRecoveryProfitability,
   extractOfferExpiryFromOpenArgs,
   fetchIndexerSessionOffers,
   floorFlopToStepRaw,
@@ -1068,4 +1071,83 @@ test('fee-guard: computeOpeningRequiredRaw mirrors SDK pallet floors, preserveAc
   const err = new PreflightFeeAbortError('FEE_SPIKE', 'test spike');
   assert.equal(err.abortedBeforeSubmit, true);
   assert.equal(err.code, 'FEE_SPIKE');
+});
+
+test('fee-guard: evaluateRecoveryProfitability blocks net-negative and >50%/75% recovery gas burns', () => {
+  const escrow = flopToRaw(6.3);
+
+  // 1. Live runtime 1014047 congestion: 14.17 FLOP timeout fee vs 6.3 FLOP escrow -> MUST abort (net-negative!)
+  const congested = evaluateRecoveryProfitability({
+    escrowRaw: escrow,
+    feeRaw: flopToRaw(14.1679),
+    maxFeeShareBps: DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
+  });
+  assert.equal(congested.economical, false);
+  assert.ok(congested.estimatedNetRecoveryRaw < 0n);
+  assert.match(congested.reason ?? '', /net-negative recovery aborted/);
+
+  // 2. High fee still below escrow but > 50% cap (e.g. 3.5 FLOP -> 3.85 buffered > 3.15 cap) -> abort refund
+  const aboveHalfCap = evaluateRecoveryProfitability({
+    escrowRaw: escrow,
+    feeRaw: flopToRaw(3.5),
+    maxFeeShareBps: DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
+  });
+  assert.equal(aboveHalfCap.economical, false);
+  assert.equal(aboveHalfCap.maxAllowedFeeRaw, flopToRaw(3.15));
+  assert.match(aboveHalfCap.reason ?? '', /exceeds 50% cap/);
+
+  // 3. Same 3.5 FLOP fee for voucher-minting finalize (75% cap = 4.725 FLOP) -> allowed (3.85 <= 4.725)
+  const finalizeAllowed = evaluateRecoveryProfitability({
+    escrowRaw: escrow,
+    feeRaw: flopToRaw(3.5),
+    maxFeeShareBps: DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
+  });
+  assert.equal(finalizeAllowed.economical, true);
+  assert.ok(finalizeAllowed.estimatedNetRecoveryRaw > 0n);
+
+  // 4. Normal post-fix fee (0.02 FLOP -> 0.022 buffered vs 6.3 escrow) -> clearly economical (+6.278 FLOP net)
+  const normal = evaluateRecoveryProfitability({
+    escrowRaw: escrow,
+    feeRaw: flopToRaw(0.02),
+    maxFeeShareBps: DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
+  });
+  assert.equal(normal.economical, true);
+  assert.equal(normal.bufferedFeeRaw, flopToRaw(0.022));
+  assert.equal(normal.estimatedNetRecoveryRaw, flopToRaw(6.278));
+
+  // 5. Boundary: exact 50% buffered fee (3.15 FLOP when headroom=0) is allowed, +1 atom is rejected
+  const exactHalf = evaluateRecoveryProfitability({
+    escrowRaw: escrow,
+    feeRaw: flopToRaw(3.15),
+    headroomBps: 0n,
+    maxFeeShareBps: DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
+  });
+  assert.equal(exactHalf.economical, true);
+  const oneAtomOver = evaluateRecoveryProfitability({
+    escrowRaw: escrow,
+    feeRaw: flopToRaw(3.15) + 1n,
+    headroomBps: 0n,
+    maxFeeShareBps: DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
+  });
+  assert.equal(oneAtomOver.economical, false);
+
+  // 6. Clamping: even if caller passes maxFeeShareBps >= 10000, bufferedFee >= escrowRaw is ALWAYS rejected
+  const clamped = evaluateRecoveryProfitability({
+    escrowRaw: escrow,
+    feeRaw: escrow,
+    headroomBps: 0n,
+    maxFeeShareBps: 20_000n,
+  });
+  assert.equal(clamped.economical, false);
+
+  // 7. Zero escrow is always rejected
+  const zeroEscrow = evaluateRecoveryProfitability({
+    escrowRaw: 0n,
+    feeRaw: flopToRaw(0.01),
+  });
+  assert.equal(zeroEscrow.economical, false);
+
+  const recErr = new PreflightFeeAbortError('RECOVERY_UNECONOMICAL', 'test recovery guard');
+  assert.equal(recErr.abortedBeforeSubmit, true);
+  assert.equal(recErr.code, 'RECOVERY_UNECONOMICAL');
 });

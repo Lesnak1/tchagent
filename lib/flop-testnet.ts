@@ -2072,7 +2072,14 @@ export async function refundExpiredChannel(
         };
       }
       const tx = api.tx.computeChannel.timeout(normalized);
-      await assertRecoveryTxAffordable(api, tx, identity.ss58Address, 'computeChannel.timeout');
+      await assertRecoveryTxAffordable(
+        api,
+        tx,
+        identity.ss58Address,
+        'computeChannel.timeout',
+        escrowRaw,
+        DEFAULT_MAX_REFUND_FEE_SHARE_BPS
+      );
       const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.timeout');
       return {
         refunded: true,
@@ -2102,7 +2109,14 @@ export async function refundExpiredChannel(
         };
       }
       const tx = api.tx.computeChannel.expireForceOpen(normalized);
-      await assertRecoveryTxAffordable(api, tx, identity.ss58Address, 'computeChannel.expireForceOpen');
+      await assertRecoveryTxAffordable(
+        api,
+        tx,
+        identity.ss58Address,
+        'computeChannel.expireForceOpen',
+        escrowRaw,
+        DEFAULT_MAX_REFUND_FEE_SHARE_BPS
+      );
       const txHash = await submitFinalizedExtrinsic(
         tx,
         identity.pair,
@@ -2136,7 +2150,14 @@ export async function refundExpiredChannel(
         };
       }
       const tx = api.tx.computeChannel.finalize(normalized);
-      await assertRecoveryTxAffordable(api, tx, identity.ss58Address, 'computeChannel.finalize');
+      await assertRecoveryTxAffordable(
+        api,
+        tx,
+        identity.ss58Address,
+        'computeChannel.finalize',
+        escrowRaw,
+        DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS
+      );
       const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.finalize');
       return {
         refunded: true,
@@ -2167,12 +2188,19 @@ export async function refundExpiredChannel(
 // Raised to 5.0 FLOP (~446x multiplier) after 12h telemetry showed runtime 1014047 valleys at 367x-410x (~4.11-4.58 FLOP),
 // while still strictly blocking destructive 500x-842x (~5.6-9.4 FLOP) spikes with zero fee burns.
 export const DEFAULT_MAX_OPEN_FEE_FLOP = 5.0;
+export const DEFAULT_RECOVERY_FEE_HEADROOM_BPS = 1_000n; // +10% next-block multiplier headroom
+export const DEFAULT_MAX_REFUND_FEE_SHARE_BPS = 5_000n; // max 50% of escrow for pure timeout/expire refunds
+export const DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS = 7_500n; // max 75% of escrow for voucher-minting finalize
 const ONE_FLOP_MULTIPLIER_RAW = 10n ** 18n;
 // Empirical openChannelWithProfiledOffer cost on Testnet runtime 1014047 (~0.01107 FLOP/x + ~1.2% cushion).
 const OPEN_FEE_AT_1X_RAW = 11_200_000_000_000_000n;
 const ESCROW_STEP_RAW = 10n ** BigInt(FLOP_DECIMALS - 1); // 0.1 FLOP increments
 
-export type PreflightFeeAbortCode = 'FEE_SPIKE' | 'INSUFFICIENT_BALANCE' | 'OFFER_EXPIRING';
+export type PreflightFeeAbortCode =
+  | 'FEE_SPIKE'
+  | 'INSUFFICIENT_BALANCE'
+  | 'OFFER_EXPIRING'
+  | 'RECOVERY_UNECONOMICAL';
 
 export class PreflightFeeAbortError extends Error {
   readonly code: PreflightFeeAbortCode;
@@ -2260,6 +2288,82 @@ export function estimateOpenFeeFromMultiplierRaw(nextFeeMultiplierRaw: bigint): 
     return 0n;
   }
   return (nextFeeMultiplierRaw * OPEN_FEE_AT_1X_RAW) / ONE_FLOP_MULTIPLIER_RAW;
+}
+
+export interface RecoveryProfitabilityInput {
+  escrowRaw: bigint;
+  feeRaw: bigint;
+  headroomBps?: bigint;
+  /** Maximum allowable buffered fee as basis points of `escrowRaw` (default 5000 = 50%, clamped to [1, 9999]). */
+  maxFeeShareBps?: bigint;
+}
+
+export interface RecoveryProfitabilityResult {
+  economical: boolean;
+  bufferedFeeRaw: bigint;
+  maxAllowedFeeRaw: bigint;
+  estimatedNetRecoveryRaw: bigint;
+  reason?: string;
+}
+
+/**
+ * Ensures a channel recovery extrinsic (`timeout`, `expireForceOpen`, `finalize`) is strictly
+ * net-positive after fee headroom and stays within its configured share of the channel's escrow.
+ * Prevents burning e.g. 14 FLOP gas to recover a 6.3 FLOP channel during fee-multiplier spikes.
+ */
+export function evaluateRecoveryProfitability(
+  input: RecoveryProfitabilityInput
+): RecoveryProfitabilityResult {
+  const headroomBps =
+    input.headroomBps !== undefined && input.headroomBps >= 0n
+      ? input.headroomBps
+      : DEFAULT_RECOVERY_FEE_HEADROOM_BPS;
+  const rawShareBps = input.maxFeeShareBps ?? DEFAULT_MAX_REFUND_FEE_SHARE_BPS;
+  const clampedShareBps =
+    rawShareBps < 1n ? 1n : rawShareBps > 9_999n ? 9_999n : rawShareBps;
+  const safeFeeRaw = input.feeRaw > 0n ? input.feeRaw : 0n;
+  const bufferedFeeRaw = safeFeeRaw + (safeFeeRaw * headroomBps) / 10_000n;
+  const maxAllowedFeeRaw =
+    input.escrowRaw > 0n ? (input.escrowRaw * clampedShareBps) / 10_000n : 0n;
+  const estimatedNetRecoveryRaw = input.escrowRaw - bufferedFeeRaw;
+
+  if (input.escrowRaw <= 0n) {
+    return {
+      economical: false,
+      bufferedFeeRaw,
+      maxAllowedFeeRaw,
+      estimatedNetRecoveryRaw,
+      reason: 'Channel escrow is zero; skipping paid recovery extrinsic.',
+    };
+  }
+
+  if (bufferedFeeRaw >= input.escrowRaw) {
+    return {
+      economical: false,
+      bufferedFeeRaw,
+      maxAllowedFeeRaw,
+      estimatedNetRecoveryRaw,
+      reason: `Buffered recovery fee (${formatFlop(bufferedFeeRaw)} FLOP) is >= channel escrow (${formatFlop(input.escrowRaw)} FLOP); net-negative recovery aborted.`,
+    };
+  }
+
+  if (bufferedFeeRaw > maxAllowedFeeRaw) {
+    const sharePct = (Number(clampedShareBps) / 100).toFixed(0);
+    return {
+      economical: false,
+      bufferedFeeRaw,
+      maxAllowedFeeRaw,
+      estimatedNetRecoveryRaw,
+      reason: `Buffered recovery fee (${formatFlop(bufferedFeeRaw)} FLOP) exceeds ${sharePct}% cap (${formatFlop(maxAllowedFeeRaw)} FLOP) of channel escrow (${formatFlop(input.escrowRaw)} FLOP); waiting for lower fees.`,
+    };
+  }
+
+  return {
+    economical: true,
+    bufferedFeeRaw,
+    maxAllowedFeeRaw,
+    estimatedNetRecoveryRaw,
+  };
 }
 
 /**
@@ -2510,7 +2614,9 @@ async function assertRecoveryTxAffordable(
   api: FlopApi,
   tx: Parameters<typeof quoteExtrinsicFeeRaw>[6],
   address: string,
-  label: string
+  label: string,
+  escrowRaw: bigint,
+  maxFeeShareBps: bigint = DEFAULT_MAX_REFUND_FEE_SHARE_BPS
 ): Promise<void> {
   const [finHead, bestHead] = await Promise.all([
     api.rpc.chain.getFinalizedHead(),
@@ -2554,6 +2660,12 @@ async function assertRecoveryTxAffordable(
       `Recovery ${label} aborted before submit: unable to determine transaction fee safely.`
     );
   }
+  const profitability = evaluateRecoveryProfitability({
+    escrowRaw,
+    feeRaw: effectiveFeeRaw,
+    headroomBps: DEFAULT_RECOVERY_FEE_HEADROOM_BPS,
+    maxFeeShareBps,
+  });
   const requiredRaw = computeOpeningRequiredRaw({
     maxFlopRaw: 0n,
     feeRaw: effectiveFeeRaw,
@@ -2563,12 +2675,18 @@ async function assertRecoveryTxAffordable(
     consumers: finAcct.consumers,
     providers: finAcct.providers,
     sufficients: finAcct.sufficients,
-    headroomBps: 1_000n,
+    headroomBps: DEFAULT_RECOVERY_FEE_HEADROOM_BPS,
     preserveAccount: true,
   });
   console.log(
-    `[recovery] Preflight fee quote (${label}, ${quoteSource}): fee=${formatFlop(effectiveFeeRaw)} FLOP, required=${formatFlop(requiredRaw)} FLOP, free=${formatFlop(effectiveFreeRaw)} FLOP.`
+    `[recovery] Preflight fee quote (${label}, ${quoteSource}): fee=${formatFlop(effectiveFeeRaw)} FLOP, bufferedFee=${formatFlop(profitability.bufferedFeeRaw)} FLOP, escrow=${formatFlop(escrowRaw)} FLOP, maxAllowedFee=${formatFlop(profitability.maxAllowedFeeRaw)} FLOP, required=${formatFlop(requiredRaw)} FLOP, free=${formatFlop(effectiveFreeRaw)} FLOP.`
   );
+  if (!profitability.economical) {
+    throw new PreflightFeeAbortError(
+      'RECOVERY_UNECONOMICAL',
+      `Recovery ${label} skipped before submit: ${profitability.reason ?? 'fee exceeds economical escrow threshold'} (spot fee=${formatFlop(effectiveFeeRaw)} FLOP, free=${formatFlop(effectiveFreeRaw)} FLOP).`
+    );
+  }
   if (effectiveFreeRaw < requiredRaw) {
     throw new PreflightFeeAbortError(
       'INSUFFICIENT_BALANCE',
@@ -3257,14 +3375,27 @@ export async function runAutonomousTestnetCycle(
               activeOpenChannelId = ch.channelId;
             }
           } catch (err: unknown) {
-            refunds.push({
-              refunded: false,
-              action: 'error',
-              details: {
-                channelId: ch.channelId,
-                reason: err instanceof Error ? err.message : String(err),
-              },
-            });
+            if (err instanceof PreflightFeeAbortError) {
+              refunds.push({
+                refunded: false,
+                action: 'skipped_preflight',
+                details: {
+                  channelId: ch.channelId,
+                  abortedBeforeSubmit: true,
+                  abortCode: err.code,
+                  reason: err.message,
+                },
+              });
+            } else {
+              refunds.push({
+                refunded: false,
+                action: 'error',
+                details: {
+                  channelId: ch.channelId,
+                  reason: err instanceof Error ? err.message : String(err),
+                },
+              });
+            }
             activeOpenChannelId = ch.channelId;
           }
         } else {
