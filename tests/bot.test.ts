@@ -56,6 +56,7 @@ import {
   fetchIndexerSessionOffers,
   floorFlopToStepRaw,
   isAgentFaucetReady,
+  isSdkFeeMultiplierExceededError,
   sanitizeFaucetError,
   selectDirectSessionOffer,
 } from '../lib/flop-testnet';
@@ -1150,4 +1151,12 @@ test('fee-guard: evaluateRecoveryProfitability blocks net-negative and >50%/75% 
   const recErr = new PreflightFeeAbortError('RECOVERY_UNECONOMICAL', 'test recovery guard');
   assert.equal(recErr.abortedBeforeSubmit, true);
   assert.equal(recErr.code, 'RECOVERY_UNECONOMICAL');
+
+  const sdkFeeErr = Object.assign(new Error('direct session open refused: chain fee multiplier 60x exceeds ceiling 50x'), {
+    name: 'FeeMultiplierExceededError',
+    code: 'FEE_MULTIPLIER_EXCEEDED',
+  });
+  assert.equal(isSdkFeeMultiplierExceededError(sdkFeeErr), true);
+  assert.equal(isSdkFeeMultiplierExceededError(new Error('unrelated error')), false);
+  assert.equal(isSdkFeeMultiplierExceededError(null), false);
 });

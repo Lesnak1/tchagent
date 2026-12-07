@@ -2202,6 +2202,14 @@ export type PreflightFeeAbortCode =
   | 'OFFER_EXPIRING'
   | 'RECOVERY_UNECONOMICAL';
 
+export function isSdkFeeMultiplierExceededError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    ((err as { code?: unknown }).code === 'FEE_MULTIPLIER_EXCEEDED' ||
+      err.name === 'FeeMultiplierExceededError')
+  );
+}
+
 export class PreflightFeeAbortError extends Error {
   readonly code: PreflightFeeAbortCode;
   readonly abortedBeforeSubmit = true;
@@ -2731,7 +2739,7 @@ export async function spendTestnetCompute(
     explicitMinerAddress || explicitMinerUrl || (indexerUrl && !config.apiKey)
   );
 
-  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.15.1)
+  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.16.0)
   if (useDirectChannel) {
     const maxTokens = options.maxTokens ?? 320;
     if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {
@@ -3086,6 +3094,7 @@ export async function spendTestnetCompute(
           err && typeof err === 'object' && 'channelId' in err && err.channelId instanceof Uint8Array
             ? err.channelId
             : undefined;
+        const sdkFeeAbort = isSdkFeeMultiplierExceededError(err);
         return {
           spent: false,
           rail: 'direct-compute-channel',
@@ -3093,7 +3102,9 @@ export async function spendTestnetCompute(
             reason: errMsg,
             ...(err instanceof PreflightFeeAbortError
               ? { abortedBeforeSubmit: true, abortCode: err.code }
-              : {}),
+              : sdkFeeAbort
+                ? { abortedBeforeSubmit: true, abortCode: 'FEE_SPIKE' as PreflightFeeAbortCode }
+                : {}),
             ...(causes.length > 0 ? { causes } : {}),
             miner: targetMiner,
             endpoint: targetEndpoint,

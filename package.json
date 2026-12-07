@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "@flop-labs/client": "^0.3.0",
-    "@flop-labs/sdk": "^0.15.1",
+    "@flop-labs/sdk": "^0.16.0",
     "@noble/curves": "^2.4.0",
     "next": "16.3.4",
     "react": "19.2.8",
