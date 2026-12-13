@@ -31,6 +31,7 @@ import {
   verifyRoomMessage,
 } from './crypto';
 import {
+  type OnchainChannelSummary,
   fetchOnchainAccountChannels,
   fetchOnchainAccountVouchers,
   fetchOnchainFaucetCooldown,
@@ -1212,10 +1213,28 @@ export async function probeTestnetHealth(
 
   // Check on-chain RPC connectivity & balance when live
   try {
-    const api = await connectFlopApi(config.rpcUrl, undefined, {
-      expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-      timeoutMs: 30_000,
-    });
+    let api: FlopApi;
+    try {
+      const freshConn = await connectFreshFlopApi(config.rpcUrl, {
+        expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+        timeoutMs: 25_000,
+        maxAttempts: 3,
+        minBlockNumber:
+          scanStats.data?.latestBlockNumber && scanStats.data.latestBlockNumber > 0
+            ? BigInt(scanStats.data.latestBlockNumber)
+            : undefined,
+        minFinalizedBlock:
+          scanStats.data?.finality?.finalizedBlock && scanStats.data.finality.finalizedBlock > 0
+            ? BigInt(scanStats.data.finality.finalizedBlock)
+            : undefined,
+      });
+      api = freshConn.api;
+    } catch {
+      api = await connectFlopApi(config.rpcUrl, undefined, {
+        expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+        timeoutMs: 30_000,
+      });
+    }
     const chainClient = FlopChainClient.fromApi(api, identity.pair);
     try {
       const info = await chainClient.getAccountInfo(identity.ss58Address);
@@ -1319,9 +1338,10 @@ export async function claimDailyFaucet(
         };
       }
 
-      const api = await connectFlopApi(config.rpcUrl, undefined, {
+      const { api } = await connectFreshFlopApi(config.rpcUrl, {
         expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-        timeoutMs: 30_000,
+        timeoutMs: 25_000,
+        maxAttempts: 4,
       });
       const chainClient = FlopChainClient.fromApi(api, identity.pair);
       try {
@@ -2097,7 +2117,7 @@ async function submitFinalizedExtrinsic(
   },
   pair: KeyringPair,
   label: string,
-  timeoutMs = 90_000
+  timeoutMs = 120_000
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     let unsub: (() => void) | undefined;
@@ -2186,7 +2206,11 @@ function extractBigIntField(obj: unknown, keys: string[]): bigint | null {
 export async function refundExpiredChannel(
   seedHex: string,
   config: FlopTestnetEnvConfig,
-  channelIdHex: string
+  channelIdHex: string,
+  options: {
+    minBlockNumber?: bigint;
+    minFinalizedBlock?: bigint;
+  } = {}
 ): Promise<{ refunded: boolean; action: string; details: Record<string, unknown> }> {
   const normalized = channelIdHex.trim();
   if (!/^0x[0-9a-fA-F]{64}$/.test(normalized)) {
@@ -2198,9 +2222,12 @@ export async function refundExpiredChannel(
   }
 
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
-  const api = await connectFlopApi(config.rpcUrl, undefined, {
+  const { api } = await connectFreshFlopApi(config.rpcUrl, {
     expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-    timeoutMs: 30_000,
+    timeoutMs: 25_000,
+    maxAttempts: DEFAULT_FRESH_RPC_MAX_ATTEMPTS,
+    minBlockNumber: options.minBlockNumber,
+    minFinalizedBlock: options.minFinalizedBlock,
   });
 
   try {
@@ -2388,7 +2415,237 @@ export type PreflightFeeAbortCode =
   | 'FEE_SPIKE'
   | 'INSUFFICIENT_BALANCE'
   | 'OFFER_EXPIRING'
-  | 'RECOVERY_UNECONOMICAL';
+  | 'RECOVERY_UNECONOMICAL'
+  | 'STALE_RPC_REPLICA';
+
+export const DEFAULT_MAX_RPC_HEAD_AGE_MS = 90_000;
+export const DEFAULT_FRESH_RPC_MAX_ATTEMPTS = 6;
+
+export interface RpcNodeFreshnessInput {
+  isSyncing: boolean;
+  bestBlock: bigint;
+  finalizedBlock: bigint;
+  blockTimestampMs?: number | null;
+  nowMs?: number;
+  minBlockNumber?: bigint;
+  minFinalizedBlock?: bigint;
+  maxHeadAgeMs?: number;
+}
+
+export interface RpcNodeFreshnessResult {
+  fresh: boolean;
+  ageMs?: number;
+  reason?: string;
+}
+
+/**
+ * Evaluates whether a connected public RPC replica is sufficiently synced and fresh.
+ * Rejects replicas reporting `isSyncing=true`, heads lagging behind previously observed
+ * finalized/best blocks, or block timestamps older than `maxHeadAgeMs` (default 90s).
+ */
+export function evaluateRpcNodeFreshness(
+  input: RpcNodeFreshnessInput
+): RpcNodeFreshnessResult {
+  const nowMs = input.nowMs ?? Date.now();
+  const maxHeadAgeMs = input.maxHeadAgeMs ?? DEFAULT_MAX_RPC_HEAD_AGE_MS;
+  const ageMs =
+    typeof input.blockTimestampMs === 'number' &&
+    Number.isFinite(input.blockTimestampMs) &&
+    input.blockTimestampMs > 0
+      ? Math.max(0, nowMs - input.blockTimestampMs)
+      : undefined;
+
+  if (input.isSyncing) {
+    return {
+      fresh: false,
+      ageMs,
+      reason: `RPC replica is still syncing (isSyncing=true, best=#${input.bestBlock.toString()}, fin=#${input.finalizedBlock.toString()}${ageMs !== undefined ? `, age=${Math.round(ageMs / 1000)}s` : ''})`,
+    };
+  }
+  if (input.minBlockNumber !== undefined && input.bestBlock < input.minBlockNumber) {
+    return {
+      fresh: false,
+      ageMs,
+      reason: `RPC replica best #${input.bestBlock.toString()} is behind known block #${input.minBlockNumber.toString()}`,
+    };
+  }
+  if (input.minFinalizedBlock !== undefined && input.finalizedBlock < input.minFinalizedBlock) {
+    return {
+      fresh: false,
+      ageMs,
+      reason: `RPC replica finalized #${input.finalizedBlock.toString()} is behind known finalized #${input.minFinalizedBlock.toString()}`,
+    };
+  }
+  if (ageMs !== undefined && ageMs > maxHeadAgeMs) {
+    return {
+      fresh: false,
+      ageMs,
+      reason: `RPC replica head #${input.bestBlock.toString()} is stale (age=${Math.round(ageMs / 1000)}s > ${Math.round(maxHeadAgeMs / 1000)}s)`,
+    };
+  }
+  return { fresh: true, ageMs };
+}
+
+export function isAmbiguousSettlementError(
+  err: unknown,
+  diagnostics?: ReturnType<typeof getDirectSessionDiagnostics> | null
+): boolean {
+  const failureStage = diagnostics?.failure?.stage;
+  const failureCode = diagnostics?.failure?.code;
+  const recoveryCode = diagnostics?.recovery?.code;
+  if (
+    failureStage === 'settlement' ||
+    failureCode === 'RECONCILIATION_UNKNOWN' ||
+    recoveryCode === 'RECONCILIATION_UNKNOWN'
+  ) {
+    return true;
+  }
+  const combined = [
+    err instanceof Error ? err.message : String(err ?? ''),
+    ...formatErrorCauseChain(err),
+  ].join(' | ');
+  return /RECONCILIATION_UNKNOWN|cooperative settlement outcome unknown|cooperative close and reconciliation failed/i.test(
+    combined
+  );
+}
+
+export interface AmbiguousSettlementReconciliationResult {
+  outcome: 'settled' | 'timedout' | 'settling' | 'open' | 'unknown';
+  via: 'flopscan_channel' | 'flopscan_voucher_and_rpc' | 'rpc_state' | 'none';
+  aggregateGn?: string;
+  minerPaidRaw?: string;
+  statusBlockNumber?: number;
+  detail?: string;
+}
+
+/**
+ * Authoritatively reconciles a channel after `@flop-labs/sdk` throws `RECONCILIATION_UNKNOWN`
+ * (e.g. close HTTP timeout + SDK `reading 'isSome'` bug or miner `forceBatch` settlement #3583).
+ * Never false-positives: marks `settled` ONLY when FLOPScan's exact `channelId` row reports
+ * `status='settled'` OR BOTH finalized RPC closure (`closed`/`absent`) and a post-open
+ * exact-escrow agent voucher mint confirm settlement.
+ */
+export async function reconcileAmbiguousChannelSettlement(input: {
+  explorerUrl: string;
+  address: string;
+  channelIdHex: string;
+  escrowRaw: bigint;
+  openedMinBlock: bigint;
+  verifiedGn?: bigint;
+  maxPolls?: number;
+  pollDelayMs?: number;
+  sleepMs?: (ms: number) => Promise<void>;
+  fetchChannels?: () => Promise<{ ok: boolean; channels: OnchainChannelSummary[]; error?: string }>;
+  fetchVouchers?: () => Promise<{ ok: boolean; status: number; data?: FlopscanAccountVouchers; error?: string }>;
+  readRpcChannelState?: () => Promise<'open' | 'settling' | 'pending_ack' | 'closed' | 'absent' | 'error'>;
+}): Promise<AmbiguousSettlementReconciliationResult> {
+  const targetId = input.channelIdHex.trim().toLowerCase();
+  const maxPolls = Math.max(1, Math.floor(input.maxPolls ?? 3));
+  const pollDelayMs = Math.max(0, Math.floor(input.pollDelayMs ?? 4_000));
+  const sleep = input.sleepMs ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const fetchChannels =
+    input.fetchChannels ?? (() => fetchOnchainAccountChannels(input.explorerUrl, input.address));
+  const fetchVouchers =
+    input.fetchVouchers ?? (() => fetchFlopscanAccountVouchers(input.explorerUrl, input.address));
+  const fallbackGn =
+    input.verifiedGn !== undefined && input.verifiedGn > 0n ? input.verifiedGn.toString() : undefined;
+
+  let sawOpen = false;
+  let lastOpenVia: 'flopscan_channel' | 'rpc_state' = 'flopscan_channel';
+
+  for (let poll = 1; poll <= maxPolls; poll++) {
+    const chRes = await fetchChannels();
+    if (chRes.ok) {
+      const match = chRes.channels.find(
+        (c) => typeof c.channelId === 'string' && c.channelId.trim().toLowerCase() === targetId
+      );
+      if (match) {
+        const st = (match.status || '').toLowerCase();
+        if (st === 'settled') {
+          return {
+            outcome: 'settled',
+            via: 'flopscan_channel',
+            aggregateGn:
+              typeof match.aggregateGn === 'string' && match.aggregateGn.length > 0
+                ? match.aggregateGn
+                : fallbackGn,
+            minerPaidRaw: typeof match.minerPaid === 'string' ? match.minerPaid : undefined,
+            statusBlockNumber: match.statusBlockNumber,
+          };
+        }
+        if (st === 'timedout' || st === 'timed_out' || st === 'expired') {
+          return {
+            outcome: 'timedout',
+            via: 'flopscan_channel',
+            statusBlockNumber: match.statusBlockNumber,
+          };
+        }
+        if (st === 'settling') {
+          return {
+            outcome: 'settling',
+            via: 'flopscan_channel',
+            statusBlockNumber: match.statusBlockNumber,
+          };
+        }
+        if (st === 'open' || st === 'pending_ack' || st === 'pendingack') {
+          sawOpen = true;
+          lastOpenVia = 'flopscan_channel';
+        }
+      }
+    }
+
+    if (input.readRpcChannelState) {
+      const rpcState = await input.readRpcChannelState();
+      if (rpcState === 'settling') {
+        return { outcome: 'settling', via: 'rpc_state' };
+      }
+      if (rpcState === 'open' || rpcState === 'pending_ack') {
+        sawOpen = true;
+        lastOpenVia = 'rpc_state';
+      } else if (rpcState === 'closed' || rpcState === 'absent') {
+        const vRes = await fetchVouchers();
+        if (vRes.ok && vRes.data && Array.isArray(vRes.data.recent)) {
+          const minBlk = Number(input.openedMinBlock);
+          const matchingMint = vRes.data.recent.find((ev) => {
+            if (typeof ev.source !== 'string' || ev.source.toLowerCase() !== 'agent') return false;
+            if (typeof ev.blockNumber !== 'number' || ev.blockNumber < minBlk) return false;
+            try {
+              return BigInt(ev.units || '0') === input.escrowRaw;
+            } catch {
+              return false;
+            }
+          });
+          if (matchingMint) {
+            return {
+              outcome: 'settled',
+              via: 'flopscan_voucher_and_rpc',
+              aggregateGn: fallbackGn,
+              statusBlockNumber: matchingMint.blockNumber,
+              detail: `Finalized RPC channel ${rpcState} + matching post-open agent voucher mint at block #${matchingMint.blockNumber}`,
+            };
+          }
+        }
+      }
+    }
+
+    if (poll < maxPolls && pollDelayMs > 0) {
+      await sleep(pollDelayMs);
+    }
+  }
+
+  if (sawOpen) {
+    return {
+      outcome: 'open',
+      via: lastOpenVia,
+      detail: 'Channel remained open across post-settlement reconciliation polls.',
+    };
+  }
+  return {
+    outcome: 'unknown',
+    via: 'none',
+    detail: 'Unable to confirm terminal channel state via FLOPScan or finalized RPC.',
+  };
+}
 
 export function isSdkFeeMultiplierExceededError(err: unknown): boolean {
   return (
@@ -2718,6 +2975,185 @@ type QueryApi = {
   consts?: { balances?: { existentialDeposit?: { toString(): string } } };
 };
 
+async function withBoundedTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function connectFreshFlopApi(
+  rpcUrl: string,
+  options: {
+    expectedGenesisHash?: string;
+    timeoutMs?: number;
+    maxAttempts?: number;
+    minBlockNumber?: bigint;
+    minFinalizedBlock?: bigint;
+    maxHeadAgeMs?: number;
+  } = {}
+): Promise<{
+  api: FlopApi;
+  bestBlock: bigint;
+  finalizedBlock: bigint;
+  blockTimestampMs?: number;
+}> {
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_FRESH_RPC_MAX_ATTEMPTS));
+  const connectTimeoutMs = options.timeoutMs ?? 25_000;
+  let lastStaleReason: string | undefined;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let api: FlopApi | undefined;
+    try {
+      api = await connectFlopApi(rpcUrl, undefined, {
+        expectedGenesisHash: options.expectedGenesisHash,
+        timeoutMs: connectTimeoutMs,
+      });
+      const [health, bestHash, finHash] = await withBoundedTimeout(
+        Promise.all([
+          api.rpc.system.health().catch(() => null),
+          api.rpc.chain.getBlockHash(),
+          api.rpc.chain.getFinalizedHead(),
+        ]),
+        15_000,
+        'rpc.freshness.heads'
+      );
+      const [bestHeader, finHeader, atBest] = await withBoundedTimeout(
+        Promise.all([
+          api.rpc.chain.getHeader(bestHash),
+          api.rpc.chain.getHeader(finHash),
+          api.at(bestHash),
+        ]),
+        15_000,
+        'rpc.freshness.headers'
+      );
+      const bestBlock = BigInt(bestHeader.number.toString());
+      const finalizedBlock = BigInt(finHeader.number.toString());
+      const isSyncing = Boolean(
+        (health as { isSyncing?: { isTrue?: boolean } } | null)?.isSyncing?.isTrue === true
+      );
+      let blockTimestampMs: number | undefined;
+      try {
+        const tsQuery = (
+          atBest.query as unknown as {
+            timestamp?: { now?: () => Promise<{ toString(): string }> };
+          }
+        ).timestamp?.now;
+        if (typeof tsQuery === 'function') {
+          const tsCodec = await withBoundedTimeout(tsQuery(), 10_000, 'timestamp.now');
+          const parsedTs = Number(tsCodec.toString());
+          if (Number.isFinite(parsedTs) && parsedTs > 0) {
+            blockTimestampMs = parsedTs;
+          }
+        }
+      } catch {
+        // Optional timestamp query; rely on isSyncing + minBlock checks
+      }
+
+      const check = evaluateRpcNodeFreshness({
+        isSyncing,
+        bestBlock,
+        finalizedBlock,
+        blockTimestampMs,
+        minBlockNumber: options.minBlockNumber,
+        minFinalizedBlock: options.minFinalizedBlock,
+        maxHeadAgeMs: options.maxHeadAgeMs,
+      });
+
+      if (check.fresh) {
+        return { api, bestBlock, finalizedBlock, blockTimestampMs };
+      }
+
+      lastStaleReason = check.reason ?? 'RPC replica failed freshness check';
+      console.log(
+        `[rpc-freshness] Rejected stale RPC replica (attempt ${attempt}/${maxAttempts}): ${lastStaleReason}${attempt < maxAttempts ? '; reconnecting...' : '.'}`
+      );
+      await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
+      api = undefined;
+    } catch (err: unknown) {
+      lastError = err;
+      if (api) {
+        await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      console.log(
+        `[rpc-freshness] RPC connect/probe attempt ${attempt}/${maxAttempts} failed (${msg})${attempt < maxAttempts ? '; retrying...' : '.'}`
+      );
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+
+  if (lastStaleReason) {
+    throw new PreflightFeeAbortError(
+      'STALE_RPC_REPLICA',
+      `All ${maxAttempts} RPC connections landed on stale/syncing replicas (last: ${lastStaleReason}); aborted cleanly before submit (0 FLOP burned).`
+    );
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(String(lastError ?? 'Failed to connect fresh RPC replica'));
+}
+
+async function readRpcChannelStateSafe(
+  api: FlopApi,
+  channelIdHex: string
+): Promise<'open' | 'settling' | 'pending_ack' | 'closed' | 'absent' | 'error'> {
+  try {
+    const finHead = await withBoundedTimeout(
+      api.rpc.chain.getFinalizedHead(),
+      12_000,
+      'getFinalizedHead'
+    );
+    const atFin = await withBoundedTimeout(api.at(finHead), 12_000, 'api.at');
+    const channelsQuery = (
+      atFin.query as unknown as {
+        computeChannel?: { channels?: (id: string) => Promise<unknown> };
+      }
+    ).computeChannel?.channels;
+    if (typeof channelsQuery !== 'function') {
+      return 'error';
+    }
+    const raw = (await withBoundedTimeout(
+      channelsQuery(channelIdHex),
+      12_000,
+      'computeChannel.channels'
+    )) as
+      | {
+          isNone?: boolean;
+          isSome?: boolean;
+          unwrap?: () => { state?: { type?: string }; get?: (k: string) => { type?: string } };
+        }
+      | undefined;
+    if (!raw) return 'error';
+    if (raw.isNone) return 'absent';
+    if (!raw.isSome || typeof raw.unwrap !== 'function') return 'error';
+    const ch = raw.unwrap();
+    const stateType = String(ch?.state?.type ?? ch?.get?.('state')?.type ?? '').toLowerCase();
+    if (stateType === 'closed') return 'closed';
+    if (stateType === 'open') return 'open';
+    if (stateType === 'settling') return 'settling';
+    if (stateType === 'pendingack' || stateType === 'pending_ack') return 'pending_ack';
+    return 'error';
+  } catch {
+    return 'error';
+  }
+}
+
 async function readAccountBalanceSnapshot(
   source: QueryApi,
   address: string
@@ -2960,6 +3396,8 @@ export async function spendTestnetCompute(
     via?: 'auto' | 'offer' | 'force';
     extraAvoidMiners?: string[];
     excludeMiners?: string[];
+    minBlockNumber?: bigint;
+    minFinalizedBlock?: bigint;
   } = {}
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
@@ -2988,10 +3426,30 @@ export async function spendTestnetCompute(
 
     const maxOpenFeeRaw = flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP);
 
-    const api = await connectFlopApi(config.rpcUrl, undefined, {
-      expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-      timeoutMs: 30_000,
-    });
+    let api: FlopApi;
+    try {
+      const freshConn = await connectFreshFlopApi(config.rpcUrl, {
+        expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+        timeoutMs: 25_000,
+        maxAttempts: DEFAULT_FRESH_RPC_MAX_ATTEMPTS,
+        minBlockNumber: options.minBlockNumber,
+        minFinalizedBlock: options.minFinalizedBlock,
+      });
+      api = freshConn.api;
+    } catch (err: unknown) {
+      if (err instanceof PreflightFeeAbortError) {
+        return {
+          spent: false,
+          rail: 'direct-compute-channel',
+          details: {
+            abortedBeforeSubmit: true,
+            abortCode: err.code,
+            reason: err.message,
+          },
+        };
+      }
+      throw err;
+    }
 
     try {
       const [finHead, bestHead] = await Promise.all([
@@ -3217,6 +3675,8 @@ export async function spendTestnetCompute(
         `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
       );
 
+      let verifiedTurns = 0;
+      let lastVerifiedGn = 0n;
       let result: DirectSessionResult;
       try {
         result = await runDirectSession({
@@ -3335,6 +3795,8 @@ export async function spendTestnetCompute(
             console.log(`[direct-channel] Submitting on-chain ${method}...`);
           },
           onVerified: async (turn) => {
+            verifiedTurns++;
+            lastVerifiedGn = turn.gN;
             console.log(
               `[direct-channel] Verified inference turn #${turn.turnIndex} (gN=${turn.gN.toString()}); requesting cooperative settlement...`
             );
@@ -3348,7 +3810,76 @@ export async function spendTestnetCompute(
           err && typeof err === 'object' && 'channelId' in err && err.channelId instanceof Uint8Array
             ? err.channelId
             : undefined;
+        const channelIdHex = channelIdBytes
+          ? `0x${Buffer.from(channelIdBytes).toString('hex')}`
+          : undefined;
         const sdkFeeAbort = isSdkFeeMultiplierExceededError(err);
+
+        // Workaround for @flop-labs/sdk@0.17.1 RECONCILIATION_UNKNOWN (close timeout + `isSome` crash / #3583 forceBatch):
+        // verify authoritative finalized state before treating an already-settled channel as failed.
+        if (channelIdHex && isAmbiguousSettlementError(err, diagnostics)) {
+          console.log(
+            `[direct-channel] SDK reported ambiguous settlement (${diagnostics?.failure?.code ?? 'RECONCILIATION_UNKNOWN'}) for ${channelIdHex}; verifying on-chain/FLOPScan settlement...`
+          );
+          const rec = await reconcileAmbiguousChannelSettlement({
+            explorerUrl: config.explorerUrl,
+            address: identity.ss58Address,
+            channelIdHex,
+            escrowRaw: maxFlopRaw,
+            openedMinBlock: liveRefBlock + 1n,
+            verifiedGn: lastVerifiedGn,
+            readRpcChannelState: () => readRpcChannelStateSafe(api, channelIdHex),
+          });
+          if (rec.outcome === 'settled') {
+            const reconciledGn = rec.aggregateGn ?? (lastVerifiedGn > 0n ? lastVerifiedGn.toString() : '0');
+            console.log(
+              `[direct-channel] Reconciled ambiguous SDK close via ${rec.via}: channel ${channelIdHex} is SETTLED on-chain (miner=${targetMiner}, model=${targetModel}, escrow=${escrowFlop} FLOP, gN=${reconciledGn}${rec.statusBlockNumber ? `, block=#${rec.statusBlockNumber}` : ''}).`
+            );
+            state.address = identity.ss58Address;
+            state.network = config.network;
+            state.lastSpendAt = new Date().toISOString();
+            state.completedSessions = state.completedSessions ?? [];
+            state.completedSessions.push({
+              timestamp: state.lastSpendAt,
+              mode: 'direct-channel',
+              model: targetModel,
+              miner: targetMiner,
+              escrowFlop,
+              cooperative: true,
+              channelId: channelIdHex,
+              gnUsed: reconciledGn,
+            });
+            saveLocalAgentState(config.stateFilePath, state);
+            return {
+              spent: true,
+              rail: 'direct-compute-channel',
+              details: {
+                miner: targetMiner,
+                endpoint: targetEndpoint,
+                model: targetModel,
+                escrowFlop,
+                channelId: channelIdHex,
+                turnsVerified: verifiedTurns,
+                reconciledAfterSdkError: true,
+                sdkError: errMsg,
+                settlement: {
+                  status: 'settled',
+                  cooperative: true,
+                  reconciledVia: rec.via,
+                  aggregateGn: reconciledGn,
+                  ...(rec.minerPaidRaw ? { minerPaidFlop: formatFlop(BigInt(rec.minerPaidRaw)) } : {}),
+                  ...(rec.statusBlockNumber ? { statusBlockNumber: rec.statusBlockNumber } : {}),
+                },
+                observedBestBlock: bestBlock.toString(),
+                observedFinalizedBlock: finalizedBlock.toString(),
+              },
+            };
+          }
+          console.log(
+            `[direct-channel] Post-close reconciliation for ${channelIdHex} returned outcome=${rec.outcome} (via=${rec.via}); keeping fail-safe non-overlap stop.`
+          );
+        }
+
         return {
           spent: false,
           rail: 'direct-compute-channel',
@@ -3364,9 +3895,7 @@ export async function spendTestnetCompute(
             endpoint: targetEndpoint,
             model: targetModel,
             escrowFlop,
-            ...(channelIdBytes
-              ? { channelId: `0x${Buffer.from(channelIdBytes).toString('hex')}` }
-              : {}),
+            ...(channelIdHex ? { channelId: channelIdHex } : {}),
             ...(diagnostics ? { diagnostics } : {}),
           },
         };
@@ -3407,6 +3936,8 @@ export async function spendTestnetCompute(
           turnsVerified: result.receipts.length,
           settlement: settlementSummary,
           replyPreview: result.reply.slice(0, 240),
+          observedBestBlock: bestBlock.toString(),
+          observedFinalizedBlock: finalizedBlock.toString(),
         },
       };
     } finally {
@@ -3607,11 +4138,30 @@ export async function runAutonomousTestnetCycle(
     identity.ss58Address
   );
 
+  let minKnownBestBlock = 0n;
+  let minKnownFinalizedBlock = 0n;
+  const noteObservedBlocks = (best?: bigint, finalized?: bigint) => {
+    if (best !== undefined && best > minKnownBestBlock) {
+      minKnownBestBlock = best;
+    }
+    if (finalized !== undefined && finalized > minKnownFinalizedBlock) {
+      minKnownFinalizedBlock = finalized;
+    }
+  };
+
   if (!channelAudit.ok) {
     console.log(
       `[cycle] Warning: FLOPScan channel audit unavailable (${channelAudit.error ?? 'unknown'}); proceeding cautiously without channel list.`
     );
   } else {
+    for (const ch of channelAudit.channels) {
+      if (typeof ch.openedBlock === 'number' && ch.openedBlock > 0) {
+        noteObservedBlocks(BigInt(ch.openedBlock), undefined);
+      }
+      if (typeof ch.statusBlockNumber === 'number' && ch.statusBlockNumber > 0) {
+        noteObservedBlocks(BigInt(ch.statusBlockNumber), BigInt(ch.statusBlockNumber));
+      }
+    }
     const hasOpenChannel = channelAudit.channels.some((ch) => {
       const st = (ch.status || '').toLowerCase();
       return st === 'open' || st === 'settling' || st === 'pending_ack' || st === 'pendingack';
@@ -3622,6 +4172,12 @@ export async function runAutonomousTestnetCycle(
       const scanStats = await fetchFlopscanStats(config.explorerUrl);
       finalizedBlock =
         scanStats.data?.finality?.finalizedBlock ?? scanStats.data?.latestBlockNumber ?? 0;
+      if (scanStats.data?.latestBlockNumber && scanStats.data.latestBlockNumber > 0) {
+        noteObservedBlocks(BigInt(scanStats.data.latestBlockNumber), undefined);
+      }
+      if (finalizedBlock > 0) {
+        noteObservedBlocks(undefined, BigInt(finalizedBlock));
+      }
     }
     const history = classifyHistoricalMiners(channelAudit.channels);
     for (const m of history.avoidMiners) avoidMiners.add(m);
@@ -3640,7 +4196,10 @@ export async function runAutonomousTestnetCycle(
             `[cycle] Checking non-closed channel ${ch.channelId} (status=${ch.status}, opened=#${ch.openedBlock}, finalized=#${finalizedBlock}) on-chain...`
           );
           try {
-            const ref = await refundExpiredChannel(seedHex, config, ch.channelId);
+            const ref = await refundExpiredChannel(seedHex, config, ch.channelId, {
+              minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+              minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
+            });
             refunds.push(ref as unknown as Record<string, unknown>);
             if (ref.refunded && (ref.action === 'timeout' || ref.action === 'expireForceOpen')) {
               failedMiners.add(ch.miner);
@@ -3712,54 +4271,36 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
-  const withBoundedTimeout = async <T>(
-    promise: Promise<T>,
-    ms: number,
-    label: string
-  ): Promise<T> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  const readFreeBalanceRaw = async (): Promise<
+    { ok: true; freeRaw: bigint; bestBlock: bigint; finalizedBlock: bigint } | { ok: false; error: string }
+  > => {
     try {
-      return await Promise.race([
-        promise,
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  };
-
-  const readFreeBalanceRaw = async (): Promise<{ ok: true; freeRaw: bigint } | { ok: false; error: string }> => {
-    let lastError = 'RPC query failed';
-    for (let attempt = 1; attempt <= 2; attempt++) {
+      const freshConn = await connectFreshFlopApi(config.rpcUrl, {
+        expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+        timeoutMs: 25_000,
+        maxAttempts: DEFAULT_FRESH_RPC_MAX_ATTEMPTS,
+        minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+        minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
+      });
+      const { api, bestBlock, finalizedBlock } = freshConn;
       try {
-        const api = await connectFlopApi(config.rpcUrl, undefined, {
-          expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-          timeoutMs: 25_000,
-        });
-        try {
-          const acctCodec = await withBoundedTimeout(
-            api.query.system.account(identity.ss58Address),
-            20_000,
-            'system.account'
-          );
-          const freeRaw = BigInt(
-            (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
-            '0'
-          );
-          return { ok: true, freeRaw };
-        } finally {
-          await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
-        }
-      } catch (err: unknown) {
-        lastError = err instanceof Error ? err.message : String(err);
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 2_000));
-        }
+        const acctCodec = await withBoundedTimeout(
+          api.query.system.account(identity.ss58Address),
+          20_000,
+          'system.account'
+        );
+        const freeRaw = BigInt(
+          (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
+          '0'
+        );
+        noteObservedBlocks(bestBlock, finalizedBlock);
+        return { ok: true, freeRaw, bestBlock, finalizedBlock };
+      } finally {
+        await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
       }
+    } catch (err: unknown) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-    return { ok: false, error: lastError };
   };
 
   // Phase 3: Balance-gated direct ComputeChannel spend (1:1 Agent Vouchers, multi-miner failover)
@@ -3828,8 +4369,19 @@ export async function runAutonomousTestnetCycle(
           via: 'offer',
           extraAvoidMiners: Array.from(avoidMiners),
           excludeMiners: Array.from(failedMiners),
+          minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+          minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
         });
         lastAttemptResult = sRes as unknown as Record<string, unknown>;
+        if (typeof sRes.details?.observedBestBlock === 'string' && /^\d+$/.test(sRes.details.observedBestBlock)) {
+          noteObservedBlocks(BigInt(sRes.details.observedBestBlock), undefined);
+        }
+        if (
+          typeof sRes.details?.observedFinalizedBlock === 'string' &&
+          /^\d+$/.test(sRes.details.observedFinalizedBlock)
+        ) {
+          noteObservedBlocks(undefined, BigInt(sRes.details.observedFinalizedBlock));
+        }
 
         const usedMiner =
           typeof sRes.details?.miner === 'string' && sRes.details.miner.length > 0

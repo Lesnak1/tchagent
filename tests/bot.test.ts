@@ -54,11 +54,14 @@ import {
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
   evaluateRecoveryProfitability,
+  evaluateRpcNodeFreshness,
   extractOfferExpiryFromOpenArgs,
   fetchIndexerSessionOffers,
   floorFlopToStepRaw,
   isAgentFaucetReady,
+  isAmbiguousSettlementError,
   isSdkFeeMultiplierExceededError,
+  reconcileAmbiguousChannelSettlement,
   sanitizeFaucetError,
   selectDirectSessionOffer,
 } from '../lib/flop-testnet';
@@ -1370,4 +1373,250 @@ test('async faucet queue: sends async:true, polls HTTP 202 receipt with Bearer a
       }
     }
   );
+});
+
+test('stale RPC replica guard: evaluateRpcNodeFreshness rejects syncing, lagging, and stale heads', () => {
+  const now = 1_797_126_710_000;
+
+  // 1. Live incident reproduction: syncing replica 444s behind head
+  const syncing = evaluateRpcNodeFreshness({
+    isSyncing: true,
+    bestBlock: 1_335_842n,
+    finalizedBlock: 1_335_691n,
+    blockTimestampMs: now - 444_000,
+    nowMs: now,
+  });
+  assert.equal(syncing.fresh, false);
+  assert.match(syncing.reason ?? '', /isSyncing=true/);
+
+  // 2. Non-syncing replica whose bestBlock lags behind a previously observed block
+  const behindBest = evaluateRpcNodeFreshness({
+    isSyncing: false,
+    bestBlock: 1_335_900n,
+    finalizedBlock: 1_335_895n,
+    blockTimestampMs: now - 5_000,
+    nowMs: now,
+    minBlockNumber: 1_336_000n,
+  });
+  assert.equal(behindBest.fresh, false);
+  assert.match(behindBest.reason ?? '', /behind known block/);
+
+  // 3. Non-syncing replica whose finalizedBlock regressed below a previously observed finalized block
+  const behindFin = evaluateRpcNodeFreshness({
+    isSyncing: false,
+    bestBlock: 1_336_060n,
+    finalizedBlock: 1_335_800n,
+    blockTimestampMs: now - 3_000,
+    nowMs: now,
+    minFinalizedBlock: 1_335_933n,
+  });
+  assert.equal(behindFin.fresh, false);
+  assert.match(behindFin.reason ?? '', /behind known finalized/);
+
+  // 4. Stale timestamp (> 90s old) even if isSyncing=false and no minBlockNumber set
+  const staleAge = evaluateRpcNodeFreshness({
+    isSyncing: false,
+    bestBlock: 1_336_000n,
+    finalizedBlock: 1_335_997n,
+    blockTimestampMs: now - 150_000,
+    nowMs: now,
+  });
+  assert.equal(staleAge.fresh, false);
+  assert.match(staleAge.reason ?? '', /stale/);
+
+  // 5. Healthy synced replica passes cleanly
+  const healthy = evaluateRpcNodeFreshness({
+    isSyncing: false,
+    bestBlock: 1_336_068n,
+    finalizedBlock: 1_336_065n,
+    blockTimestampMs: now - 3_000,
+    nowMs: now,
+    minBlockNumber: 1_336_060n,
+    minFinalizedBlock: 1_335_933n,
+  });
+  assert.equal(healthy.fresh, true);
+  assert.equal(healthy.ageMs, 3_000);
+});
+
+test('ambiguous settlement reconciliation: confirms settled channels after SDK RECONCILIATION_UNKNOWN without false positives', async () => {
+  const channelId = '0x867b18d0f98ff20a8b6fb9c3679e74fca687bb897fd2fc6d8fa22564b0562c65';
+  const escrowRaw = flopToRaw(1.3);
+
+  // 1. Error classifier matches SDK 0.17.1 RECONCILIATION_UNKNOWN diagnostics & cause chains, ignores pre-open errors
+  assert.equal(
+    isAmbiguousSettlementError(
+      new Error('cooperative settlement outcome unknown'),
+      {
+        version: 1,
+        failure: { stage: 'settlement', code: 'RECONCILIATION_UNKNOWN' },
+        recovery: { stage: 'cooperative_settlement', code: 'RECONCILIATION_UNKNOWN', outcome: 'unknown' },
+      } as unknown as Parameters<typeof isAmbiguousSettlementError>[1]
+    ),
+    true
+  );
+  assert.equal(
+    isAmbiguousSettlementError(
+      new Error('wrapper', { cause: new Error('cooperative close and reconciliation failed') }),
+      null
+    ),
+    true
+  );
+  assert.equal(
+    isAmbiguousSettlementError(new Error('OfferExpired: no live signed offer matches'), null),
+    false
+  );
+
+  // 2. Exact #49052483647 reproduction: poll 1 sees 'open', poll 2 sees FLOPScan 'settled'
+  let chPoll = 0;
+  const sleepsA: number[] = [];
+  const resSettled = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: '5AgentTest',
+    channelIdHex: channelId,
+    escrowRaw,
+    openedMinBlock: 1_335_830n,
+    verifiedGn: 34_813n,
+    maxPolls: 3,
+    pollDelayMs: 4_000,
+    sleepMs: async (ms) => {
+      sleepsA.push(ms);
+    },
+    fetchChannels: async () => {
+      chPoll++;
+      return {
+        ok: true,
+        channels: [
+          {
+            channelId,
+            miner: '5MinerGood',
+            status: chPoll === 1 ? 'open' : 'settled',
+            escrow: escrowRaw.toString(),
+            openedBlock: 1_335_835,
+            statusBlockNumber: chPoll === 1 ? undefined : 1_335_930,
+            aggregateGn: chPoll === 1 ? null : '34813',
+            minerPaid: chPoll === 1 ? null : escrowRaw.toString(),
+          },
+        ],
+      };
+    },
+    readRpcChannelState: async () => (chPoll === 1 ? 'open' : 'absent'),
+  });
+  assert.equal(resSettled.outcome, 'settled');
+  assert.equal(resSettled.via, 'flopscan_channel');
+  assert.equal(resSettled.aggregateGn, '34813');
+  assert.equal(resSettled.statusBlockNumber, 1_335_930);
+  assert.deepEqual(sleepsA, [4_000]);
+
+  // 3. FLOPScan compute-channels 503 fallback: finalized RPC 'absent' + matching post-open agent voucher mint
+  const resFallback = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: '5AgentTest',
+    channelIdHex: channelId,
+    escrowRaw,
+    openedMinBlock: 1_335_900n,
+    verifiedGn: 34_813n,
+    maxPolls: 2,
+    pollDelayMs: 1_000,
+    sleepMs: async () => {},
+    fetchChannels: async () => ({ ok: false, channels: [], error: 'HTTP 503' }),
+    readRpcChannelState: async () => 'absent',
+    fetchVouchers: async () => ({
+      ok: true,
+      status: 200,
+      data: {
+        address: '5AgentTest',
+        streams: [],
+        recent: [
+          { blockNumber: 1_335_930, instrument: 'flop', source: 'agent', units: escrowRaw.toString() },
+        ],
+      },
+    }),
+  });
+  assert.equal(resFallback.outcome, 'settled');
+  assert.equal(resFallback.via, 'flopscan_voucher_and_rpc');
+  assert.equal(resFallback.aggregateGn, '34813');
+  assert.equal(resFallback.statusBlockNumber, 1_335_930);
+
+  // 4. Zero false positives: prior session's voucher mint at block < openedMinBlock MUST NOT match new session
+  const resNoFalsePositive = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: '5AgentTest',
+    channelIdHex: channelId,
+    escrowRaw,
+    openedMinBlock: 1_335_931n,
+    verifiedGn: 34_813n,
+    maxPolls: 2,
+    pollDelayMs: 0,
+    sleepMs: async () => {},
+    fetchChannels: async () => ({ ok: false, channels: [], error: 'HTTP 503' }),
+    readRpcChannelState: async () => 'absent',
+    fetchVouchers: async () => ({
+      ok: true,
+      status: 200,
+      data: {
+        address: '5AgentTest',
+        streams: [],
+        recent: [
+          { blockNumber: 1_335_930, instrument: 'flop', source: 'agent', units: escrowRaw.toString() },
+        ],
+      },
+    }),
+  });
+  assert.equal(resNoFalsePositive.outcome, 'unknown');
+
+  // 5. Genuinely open channel stays 'open' (preserving fail-safe non-overlap stop)
+  const resOpen = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: '5AgentTest',
+    channelIdHex: channelId,
+    escrowRaw,
+    openedMinBlock: 1_335_900n,
+    maxPolls: 2,
+    pollDelayMs: 0,
+    sleepMs: async () => {},
+    fetchChannels: async () => ({
+      ok: true,
+      channels: [
+        { channelId, miner: '5MinerHung', status: 'open', escrow: escrowRaw.toString(), openedBlock: 1_335_910 },
+      ],
+    }),
+  });
+  assert.equal(resOpen.outcome, 'open');
+
+  // 6. Unilateral 'settling' and terminal 'timedout' return immediately without misreporting 'settled'
+  const resSettling = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: '5AgentTest',
+    channelIdHex: channelId,
+    escrowRaw,
+    openedMinBlock: 1_335_900n,
+    maxPolls: 3,
+    pollDelayMs: 0,
+    sleepMs: async () => {},
+    fetchChannels: async () => ({
+      ok: true,
+      channels: [
+        { channelId, miner: '5MinerUnilateral', status: 'settling', escrow: escrowRaw.toString(), openedBlock: 1_335_910 },
+      ],
+    }),
+  });
+  assert.equal(resSettling.outcome, 'settling');
+
+  const resTimedout = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: '5AgentTest',
+    channelIdHex: channelId,
+    escrowRaw,
+    openedMinBlock: 1_335_900n,
+    maxPolls: 3,
+    pollDelayMs: 0,
+    sleepMs: async () => {},
+    fetchChannels: async () => ({
+      ok: true,
+      channels: [
+        { channelId, miner: '5MinerBad', status: 'timedout', escrow: escrowRaw.toString(), openedBlock: 1_335_910 },
+      ],
+    }),
+  });
+  assert.equal(resTimedout.outcome, 'timedout');
 });
