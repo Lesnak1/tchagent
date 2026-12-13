@@ -37,7 +37,9 @@ import {
 import {
   type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
+  DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
+  DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
   DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
@@ -1623,8 +1625,10 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 512-token default and on-chain burst-cap fast-miner ranking', () => {
-  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 512);
+test('settlement throughput tuning: 768-token default, adaptive balance escrow, unused-nonce filter, and burst-cap ranking', () => {
+  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 768);
+  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 25.0);
+  assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 12n);
   assert.equal(MIN_FAST_SETTLEMENT_CAP_GFLOPS, 120n);
 
   const agent = '5AgentSelf11111111111111111111111111111111111111';
@@ -1656,7 +1660,23 @@ test('settlement throughput tuning: 512-token default and on-chain burst-cap fas
   assert.equal(pick1?.miner, fastTightMiner);
   assert.equal(pick1?.calibratedCap, 450n);
 
-  // 2. Slow miner (< 120 G/s) is deprioritized behind a fast 1.5 FLOP miner to avoid 17m+ waitForSettlement traps
+  // 2. Used-nonce filter skips consumed on-chain offers and jumps straight to the next unused fast miner
+  const fastNonce = offers[2].offer.nonce;
+  const pickUnused = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    minerBurstCaps: {
+      [slowDustMiner]: 60n,
+      [medTightMiner]: 200n,
+      [fastTightMiner]: 450n,
+      [fastExpensiveMiner]: 900n,
+    },
+    usedOfferKeys: new Set([`${fastTightMiner}:${fastNonce}`]),
+  });
+  assert.equal(pickUnused?.miner, medTightMiner);
+
+  // 3. Slow miner (< 120 G/s) is deprioritized behind a fast 1.5 FLOP miner to avoid 17m+ waitForSettlement traps
   const fastSlightlyHigher = '5Fast15Flop1111111111111111111111111111111111111';
   const pick2 = selectDirectSessionOffer(
     [
@@ -1675,4 +1695,41 @@ test('settlement throughput tuning: 512-token default and on-chain burst-cap fas
   );
   assert.equal(pick2?.miner, fastSlightlyHigher);
   assert.equal(pick2?.calibratedCap, 400n);
+
+  // 4. Adaptive wallet-balance escrow scaling clears 28.8 FLOP -> 1,000 FLOP smoothly inside 24h while keeping 1.0 FLOP floor
+  const smallBal = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.45),
+    maxSpendableRaw: flopToRaw(9.5),
+    estimatedFeeRaw: flopToRaw(0.05),
+    walletFreeRaw: flopToRaw(10),
+  });
+  assert.equal(smallBal.ok, true);
+  if (smallBal.ok) assert.equal(smallBal.escrowFlop, 1.0);
+
+  const curBal = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.45),
+    maxSpendableRaw: flopToRaw(25),
+    estimatedFeeRaw: flopToRaw(0.05),
+    walletFreeRaw: flopToRaw(28.8),
+  });
+  assert.equal(curBal.ok, true);
+  if (curBal.ok) assert.equal(curBal.escrowFlop, 2.4);
+
+  const refill75 = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.45),
+    maxSpendableRaw: flopToRaw(25),
+    estimatedFeeRaw: flopToRaw(0.05),
+    walletFreeRaw: flopToRaw(75),
+  });
+  assert.equal(refill75.ok, true);
+  if (refill75.ok) assert.equal(refill75.escrowFlop, 6.3);
+
+  const cap1000 = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.45),
+    maxSpendableRaw: flopToRaw(25),
+    estimatedFeeRaw: flopToRaw(0.05),
+    walletFreeRaw: flopToRaw(1000),
+  });
+  assert.equal(cap1000.ok, true);
+  if (cap1000.ok) assert.equal(cap1000.escrowFlop, 25.0);
 });

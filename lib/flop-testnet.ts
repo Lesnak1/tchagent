@@ -184,12 +184,15 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
-// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): 512 tokens on 14B/32B delivers
-// ~17.5k-20k G_n/FLOP while cutting pallet `waitForSettlement` (`gN <= cap * elapsed`) latency in half.
-export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 512;
+// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): 768 tokens on fast-cap 14B/32B
+// delivers ~27k-62k G_n in ~25-35s (well inside the 60s HTTP turn timeout) with zero extra settlement wait.
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 768;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
-export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 10.0;
+export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 25.0;
 export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 10n;
+// Clear wallet balance smoothly across ~12 adaptive sessions (ramping down to 1.0 FLOP floor) so
+// both 28 FLOP and 1,000 FLOP/day 2x faucet rollovers finish well inside 24h while maximizing G_n/FLOP.
+export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 12n;
 // Miners calibrated below 120 G_n/block require 150-300+ blocks (~8-17 min) to settle a 14B turn.
 export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 
@@ -650,8 +653,10 @@ export function selectDirectSessionOffer(
     preferredProvenMiners?: string[];
     /** Optional on-chain `hwCalibration.benchmarkBurstCaps` map (`miner -> capGflopsPerSec`) for fast-settlement ranking. */
     minerBurstCaps?: Record<string, bigint>;
-    /** Effective escrow floor (default 1.0 FLOP) so sub-1-FLOP offers tie on cost and rank by highest calibrated speed. */
+    /** Effective escrow floor (default 1.0 FLOP) so sub-floor offers tie on cost and rank by highest calibrated speed. */
     minEffectiveEscrowRaw?: bigint;
+    /** Optional set of `"${miner}:${nonce}"` keys whose on-chain offer nonce is already spent (`usedOfferNonces`). */
+    usedOfferKeys?: Set<string>;
   }
 ): {
   miner: string;
@@ -666,6 +671,7 @@ export function selectDirectSessionOffer(
   const excludeSet = new Set(options.excludeMiners ?? []);
   const provenSet = new Set(options.preferredProvenMiners ?? []);
   const burstCaps = options.minerBurstCaps ?? {};
+  const usedOfferKeys = options.usedOfferKeys;
   const effectiveFloorRaw =
     options.minEffectiveEscrowRaw !== undefined && options.minEffectiveEscrowRaw >= 0n
       ? options.minEffectiveEscrowRaw
@@ -697,6 +703,13 @@ export function selectDirectSessionOffer(
       if (typeof offer.miner !== 'string' || !offer.miner.trim()) continue;
       if (offer.miner === options.agentAddress) continue; // Strict anti-self-deal guard
       if (excludeSet.has(offer.miner)) continue; // Hard-skip miners that already failed or recently timed out
+      if (
+        usedOfferKeys &&
+        typeof offer.nonce === 'string' &&
+        usedOfferKeys.has(`${offer.miner}:${offer.nonce}`)
+      ) {
+        continue; // Hard-skip offers whose nonce is already consumed on-chain
+      }
       if (!isValidDirectEndpoint(row.endpoint)) continue;
 
       const rawModel =
@@ -2958,6 +2971,9 @@ export function computeOfferTightEscrowRaw(input: {
   estimatedFeeRaw: bigint;
   minFloorRaw?: bigint;
   minFeeMultiple?: bigint;
+  /** Optional total free wallet balance used to adaptively scale escrow (~free / 12) for 24h 2x faucet rollover pacing. */
+  walletFreeRaw?: bigint;
+  adaptiveClearDivisor?: bigint;
 }): { ok: true; escrowRaw: bigint; escrowFlop: number } | { ok: false; reason: string } {
   if (input.maxSpendableRaw <= 0n || input.offerMinEscrowRaw > input.maxSpendableRaw) {
     return {
@@ -2969,10 +2985,19 @@ export function computeOfferTightEscrowRaw(input: {
   const feeMultiple = input.minFeeMultiple ?? DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE;
   const feeFloorRaw =
     input.estimatedFeeRaw > 0n && feeMultiple > 0n ? input.estimatedFeeRaw * feeMultiple : 0n;
+  const clearDivisor =
+    input.adaptiveClearDivisor !== undefined && input.adaptiveClearDivisor > 0n
+      ? input.adaptiveClearDivisor
+      : DEFAULT_ADAPTIVE_CLEAR_DIVISOR;
+  const adaptiveBalanceFloorRaw =
+    input.walletFreeRaw !== undefined && input.walletFreeRaw > 0n
+      ? input.walletFreeRaw / clearDivisor
+      : 0n;
 
   let targetRaw = input.offerMinEscrowRaw;
   if (minFloorRaw > targetRaw) targetRaw = minFloorRaw;
   if (feeFloorRaw > targetRaw) targetRaw = feeFloorRaw;
+  if (adaptiveBalanceFloorRaw > targetRaw) targetRaw = adaptiveBalanceFloorRaw;
   if (targetRaw > input.maxSpendableRaw) {
     targetRaw = input.maxSpendableRaw;
   }
@@ -3239,6 +3264,61 @@ async function fetchMinerBurstCaps(
     // Optional fast-settlement optimization; fall back cleanly to default offer ranking
   }
   return result;
+}
+
+async function fetchUsedOfferNonceKeys(
+  atFin: unknown,
+  offers: IndexerSessionOfferRow[]
+): Promise<Set<string>> {
+  const used = new Set<string>();
+  if (offers.length === 0) return used;
+  try {
+    const queryFn = (
+      atFin as {
+        query?: {
+          computeChannel?: {
+            usedOfferNonces?: (miner: string, nonce: string) => Promise<{ isSome?: boolean }>;
+          };
+        };
+      }
+    ).query?.computeChannel?.usedOfferNonces;
+    if (typeof queryFn !== 'function') return used;
+
+    const pairs: Array<{ miner: string; nonce: string; key: string }> = [];
+    const seen = new Set<string>();
+    for (const row of offers) {
+      const miner = row?.offer?.miner;
+      const nonce = row?.offer?.nonce;
+      if (typeof miner !== 'string' || !miner || typeof nonce !== 'string' || !/^\d+$/.test(nonce)) {
+        continue;
+      }
+      const key = `${miner}:${nonce}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pairs.push({ miner, nonce, key });
+      if (pairs.length >= 60) break;
+    }
+
+    await withBoundedTimeout(
+      Promise.all(
+        pairs.map(async (p) => {
+          try {
+            const res = await queryFn(p.miner, p.nonce);
+            if (res?.isSome === true) {
+              used.add(p.key);
+            }
+          } catch {
+            // Skip individual nonce query failure
+          }
+        })
+      ),
+      6_000,
+      'computeChannel.usedOfferNonces'
+    );
+  } catch {
+    // Optional pre-filter; fall back to normal pre-open failover
+  }
+  return used;
 }
 
 async function readAccountBalanceSnapshot(
@@ -3708,20 +3788,35 @@ export async function spendTestnetCompute(
         }
         const totalOffersInspected = mergedOffers.length;
         const excludeSetForCaps = new Set(options.excludeMiners ?? []);
-        const candidateMinersForCaps = mergedOffers
-          .map((row) => row?.offer?.miner)
-          .filter(
-            (m): m is string =>
-              typeof m === 'string' &&
-              m.length > 0 &&
-              m !== identity.ss58Address &&
-              !excludeSetForCaps.has(m)
-          );
-        const minerBurstCaps = await fetchMinerBurstCaps(
-          atFin,
-          candidateMinersForCaps,
-          finalizedBlock
+        const candidateRows = mergedOffers.filter(
+          (row) =>
+            typeof row?.offer?.miner === 'string' &&
+            row.offer.miner.length > 0 &&
+            row.offer.miner !== identity.ss58Address &&
+            !excludeSetForCaps.has(row.offer.miner) &&
+            !row.offer.forward
         );
+        const candidateMinersForCaps = candidateRows.map((row) => row.offer.miner);
+        const [minerBurstCaps, usedOfferKeys] = await Promise.all([
+          fetchMinerBurstCaps(atFin, candidateMinersForCaps, finalizedBlock),
+          fetchUsedOfferNonceKeys(atFin, candidateRows),
+        ]);
+        if (usedOfferKeys.size > 0) {
+          console.log(
+            `[direct-channel] Filtered ${usedOfferKeys.size} already-consumed offer nonce(s) on-chain before selection.`
+          );
+        }
+        const adaptiveEffectiveFloorRaw = options.autoEscrow
+          ? (() => {
+              const baseFloor = flopToRaw(DEFAULT_MIN_TIGHT_ESCROW_FLOP);
+              const feeFloor = estimatedOpenFeeRaw * DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE;
+              const balFloor = freeRaw / DEFAULT_ADAPTIVE_CLEAR_DIVISOR;
+              let floor = baseFloor;
+              if (feeFloor > floor) floor = feeFloor;
+              if (balFloor > floor) floor = balFloor;
+              return floor > maxFlopRaw ? maxFlopRaw : floor;
+            })()
+          : undefined;
         const selected = selectDirectSessionOffer(mergedOffers, {
           agentAddress: identity.ss58Address,
           maxFlopRaw,
@@ -3733,6 +3828,8 @@ export async function spendTestnetCompute(
           excludeMiners: options.excludeMiners,
           preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
           minerBurstCaps,
+          minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
+          usedOfferKeys,
         });
 
         if (!selected) {
@@ -3763,10 +3860,11 @@ export async function spendTestnetCompute(
             offerMinEscrowRaw: selected.minEscrowRaw,
             maxSpendableRaw: maxFlopRaw,
             estimatedFeeRaw: estimatedOpenFeeRaw,
+            walletFreeRaw: freeRaw,
           });
           if (tight.ok) {
             console.log(
-              `[direct-channel] Tight G_n escrow sizing: offerMin=${formatFlop(selected.minEscrowRaw)} FLOP, budget=${formatFlop(maxFlopRaw)} FLOP -> escrow=${formatFlop(tight.escrowRaw)} FLOP (indexer=${activeIndexerUrl ?? 'none'}).`
+              `[direct-channel] Adaptive G_n escrow sizing: offerMin=${formatFlop(selected.minEscrowRaw)} FLOP, free=${formatFlop(freeRaw)} FLOP, cap=${formatFlop(maxFlopRaw)} FLOP -> escrow=${formatFlop(tight.escrowRaw)} FLOP (indexer=${activeIndexerUrl ?? 'none'}).`
             );
             maxFlopRaw = tight.escrowRaw;
             escrowFlop = tight.escrowFlop;
@@ -4243,10 +4341,10 @@ export async function runAutonomousTestnetCycle(
       typeof options.maxMinerAttemptsPerSession === 'number' &&
         Number.isFinite(options.maxMinerAttemptsPerSession)
         ? Math.floor(options.maxMinerAttemptsPerSession)
-        : 3,
+        : 5,
       1
     ),
-    5
+    6
   );
 
   // Phase 1: On-chain channel audit & expired/settling channel recovery.
