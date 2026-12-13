@@ -780,9 +780,13 @@ export function classifyHistoricalMiners(
 
   for (const ch of ordered) {
     const miner = typeof ch.miner === 'string' ? ch.miner.trim() : '';
+    const st = (ch.status || '').toLowerCase();
+    // Ignore non-terminal in-flight statuses so an active open channel never masks a prior timeout.
+    if (st !== 'timedout' && st !== 'timed_out' && st !== 'expired' && st !== 'settled') {
+      continue;
+    }
     if (!miner || seen.has(miner)) continue;
     seen.add(miner);
-    const st = (ch.status || '').toLowerCase();
     if (st === 'timedout' || st === 'timed_out' || st === 'expired') {
       timedoutMiners.push(miner);
     } else if (st === 'settled' && avoidMiners.length < 3) {
@@ -3638,6 +3642,9 @@ export async function runAutonomousTestnetCycle(
           try {
             const ref = await refundExpiredChannel(seedHex, config, ch.channelId);
             refunds.push(ref as unknown as Record<string, unknown>);
+            if (ref.refunded && (ref.action === 'timeout' || ref.action === 'expireForceOpen')) {
+              failedMiners.add(ch.miner);
+            }
             if (!ref.refunded && ref.action !== 'already_closed' && ref.action !== 'missing') {
               activeOpenChannelId = ch.channelId;
             }

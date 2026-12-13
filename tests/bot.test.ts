@@ -1226,9 +1226,11 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
   });
   assert.equal(tooBig.ok, false);
 
-  // 6. classifyHistoricalMiners blacklists miners whose latest channel timed out and forgives newer settlements
+  // 6. classifyHistoricalMiners blacklists miners whose latest terminal channel timed out,
+  //    ignores non-terminal 'open' channels so prior timeouts are never masked, and forgives newer settlements
   const classified = classifyHistoricalMiners([
-    { miner: '5MinerBad', status: 'timedout', openedBlock: 1334345 },
+    { miner: '5MinerBad', status: 'open', openedBlock: 1334345 },
+    { miner: '5MinerBad', status: 'timedout', openedBlock: 1273603 },
     { miner: '5MinerBad2', status: 'timedout', openedBlock: 1311778 },
     { miner: '5MinerRecovered', status: 'settled', openedBlock: 1300000 },
     { miner: '5MinerRecovered', status: 'timedout', openedBlock: 1200000 },
@@ -1238,7 +1240,7 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
     { miner: '5MinerGood2', status: 'settled', openedBlock: 1215869 },
     { miner: '5MinerGood3', status: 'settled', openedBlock: 1148187 },
   ]);
-  assert.deepEqual(classified.timedoutMiners, ['5MinerBad', '5MinerBad2', '5MinerRegressed']);
+  assert.deepEqual(classified.timedoutMiners, ['5MinerBad2', '5MinerRegressed', '5MinerBad']);
   assert.deepEqual(classified.avoidMiners, ['5MinerRecovered', '5MinerGood1', '5MinerGood2']);
 });
 
