@@ -58,6 +58,7 @@ export interface FlopTestnetEnvConfig {
 export interface FaucetChainMetadata {
   network: string;
   chain?: string;
+  asyncClaims?: boolean;
   genesisHash: string;
   caip2?: string;
   ss58Format?: number;
@@ -111,9 +112,15 @@ export interface FaucetLimitsMetadata {
       refillFlop?: number;
       claimPath?: string;
       rolling24HourCapFlop?: number;
+      refillSpendMultiplier?: number;
       cooldownSeconds?: number;
       rolloverRequiresSpend?: boolean;
       rewardGuidance?: string;
+      queue?: {
+        waiting?: number;
+        capacity?: number;
+        accepting?: boolean;
+      };
     };
   };
 }
@@ -176,14 +183,23 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
+// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): maximize delivered G_n per FLOP
+// with higher-token turns on high-G_n models and tight offer-matched escrows.
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 1024;
+export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
+export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 10.0;
+export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 10n;
 
 /**
- * Fast, reliable Testnet models preferred for single-turn direct channels
- * to stay comfortably beneath the 60s worker turn timeout (#2394).
+ * High-G_n, reliable Testnet models prioritized under the Dec 9 delivered-compute voucher rule:
+ * 14B/32B deliver 3.5x-8x more G_n per token than 4B while staying well inside the 60s turn timeout.
  */
-const PREFERRED_FAST_TESTNET_MODELS = [
-  'qwen/qwen3-4b',
+const PREFERRED_HIGH_GN_TESTNET_MODELS = [
+  'qwen/qwen3-14b',
+  'qwen/qwen3-32b-fp8',
   'qwen/qwen3-8b',
+  'qwen/qwen2.5-14b-instruct',
+  'qwen/qwen3-4b',
   'qwen/qwen2.5-7b-instruct',
   'qwen/qwen3-1.7b',
 ];
@@ -236,6 +252,8 @@ export interface IndexerSessionOfferRow {
   endpoint?: string | null;
   model_slug?: string | null;
   model?: string | null;
+  /** Optional source indexer URL populated when merging offers across multiple indexers. */
+  indexerUrl?: string;
 }
 
 export interface FlopscanStats {
@@ -563,12 +581,12 @@ export async function fetchIndexerSessionOffers(
   if (options.minExpiryBlock !== undefined && options.minExpiryBlock > 0n) {
     params.set('minExpiry', options.minExpiryBlock.toString());
   }
-  const maxAttempts = 3;
+  const maxAttempts = 2;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       const res = await fetch(`${base}/api/session-offers?${params.toString()}`, {
         headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(8_000),
         cache: 'no-store',
       });
       if (
@@ -628,7 +646,14 @@ export function selectDirectSessionOffer(
     excludeMiners?: string[];
     preferredProvenMiners?: string[];
   }
-): { miner: string; endpoint: string; model: string; minEscrowRaw: bigint; expiryBlock: bigint } | null {
+): {
+  miner: string;
+  endpoint: string;
+  model: string;
+  minEscrowRaw: bigint;
+  expiryBlock: bigint;
+  indexerUrl?: string;
+} | null {
   const avoidSet = new Set(options.avoidMiners ?? []);
   const excludeSet = new Set(options.excludeMiners ?? []);
   const provenSet = new Set(options.preferredProvenMiners ?? []);
@@ -642,6 +667,7 @@ export function selectDirectSessionOffer(
     model: string;
     minEscrowRaw: bigint;
     expiryBlock: bigint;
+    indexerUrl?: string;
     capacityHint: number;
     provenRank: number;
     modelPriority: number;
@@ -654,7 +680,7 @@ export function selectDirectSessionOffer(
       if (!offer || offer.forward) continue;
       if (typeof offer.miner !== 'string' || !offer.miner.trim()) continue;
       if (offer.miner === options.agentAddress) continue; // Strict anti-self-deal guard
-      if (excludeSet.has(offer.miner)) continue; // Hard-skip miners that already failed this cycle
+      if (excludeSet.has(offer.miner)) continue; // Hard-skip miners that already failed or recently timed out
       if (!isValidDirectEndpoint(row.endpoint)) continue;
 
       const rawModel =
@@ -693,9 +719,9 @@ export function selectDirectSessionOffer(
         continue;
       }
 
-      // Prefer fast models first (#2394), but allow automatic fallback to larger/new models
-      // if no fast model matches current budget or offer inventory.
-      const prefIdx = PREFERRED_FAST_TESTNET_MODELS.indexOf(lowerModel);
+      // Prefer high-G_n reliable models (14B -> 32B -> 8B -> 4B) and lowest minEscrow
+      // to maximize delivered G_n per FLOP under the Dec 9 voucher rule.
+      const prefIdx = PREFERRED_HIGH_GN_TESTNET_MODELS.indexOf(lowerModel);
       const capacityHint =
         typeof offer.capacityHint === 'number' && Number.isFinite(offer.capacityHint) && offer.capacityHint > 0
           ? Math.floor(offer.capacityHint)
@@ -706,6 +732,7 @@ export function selectDirectSessionOffer(
         model: modelSlug,
         minEscrowRaw,
         expiryBlock,
+        indexerUrl: row.indexerUrl,
         capacityHint,
         provenRank: provenSet.size > 0 ? (provenSet.has(offer.miner) ? 0 : 1) : 0,
         modelPriority: prefIdx >= 0 ? prefIdx : 99,
@@ -720,9 +747,9 @@ export function selectDirectSessionOffer(
     if (a.avoidPenalty !== b.avoidPenalty) return a.avoidPenalty - b.avoidPenalty;
     if (a.provenRank !== b.provenRank) return a.provenRank - b.provenRank;
     if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
+    if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
     if (a.capacityHint !== b.capacityHint) return b.capacityHint - a.capacityHint;
     if (a.expiryBlock !== b.expiryBlock) return a.expiryBlock > b.expiryBlock ? -1 : 1;
-    if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
     return 0;
   });
 
@@ -734,7 +761,36 @@ export function selectDirectSessionOffer(
     model: best.model,
     minEscrowRaw: best.minEscrowRaw,
     expiryBlock: best.expiryBlock,
+    ...(best.indexerUrl ? { indexerUrl: best.indexerUrl } : {}),
   };
+}
+
+/**
+ * Classifies recent on-chain channels by most recent outcome per miner:
+ * - Miners whose latest channel with our agent timed out are hard-blacklisted (`timedoutMiners`).
+ * - Up to 3 miners whose latest channel settled cleanly are soft-rotated (`avoidMiners`).
+ */
+export function classifyHistoricalMiners(
+  channels: Array<{ miner: string; status: string; openedBlock?: number }>
+): { avoidMiners: string[]; timedoutMiners: string[] } {
+  const ordered = [...channels].sort((a, b) => (b.openedBlock ?? 0) - (a.openedBlock ?? 0));
+  const seen = new Set<string>();
+  const avoidMiners: string[] = [];
+  const timedoutMiners: string[] = [];
+
+  for (const ch of ordered) {
+    const miner = typeof ch.miner === 'string' ? ch.miner.trim() : '';
+    if (!miner || seen.has(miner)) continue;
+    seen.add(miner);
+    const st = (ch.status || '').toLowerCase();
+    if (st === 'timedout' || st === 'timed_out' || st === 'expired') {
+      timedoutMiners.push(miner);
+    } else if (st === 'settled' && avoidMiners.length < 3) {
+      avoidMiners.push(miner);
+    }
+  }
+
+  return { avoidMiners, timedoutMiners };
 }
 
 function summarizeDirectSettlement(
@@ -843,7 +899,7 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `substrate-invariants-${daySeed}`,
       topic: 'Substrate pallet escrow invariants',
       systemPrompt:
-        'You are a careful systems engineer analyzing state-transition invariants. Return concise, structured markdown with concrete calculations or checklists.',
+        'You are a careful senior systems engineer analyzing state-transition invariants. Return thorough, structured markdown with detailed tables, step-by-step numerical derivations, and concrete failure-mode checklists.',
       turns: [
         `[${daySeed}] Compare four payment-channel settlement paths (cooperative close, force_settle + finalize, open timeout, and expire_force_open) in a compact markdown table with columns: trigger condition, finality deadline, funds recipient, and replay/nonce guard. Then compute the net fee overhead for a 10 FLOP escrow settled in 1 turn vs 3 turns assuming 0.055 FLOP per extrinsic.`,
         'Now write a minimal checklist of invariant assertions an automated integration test should check after force_settle followed by finalize.',
@@ -853,7 +909,7 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `distributed-idempotency-${daySeed}`,
       topic: 'Idempotent API reconciliation after network timeouts',
       systemPrompt:
-        'You are a reliability engineer designing payment clients. Focus on ambiguous timeout handling and structured state tables.',
+        'You are a principal reliability engineer designing idempotent payment clients. Provide thorough failure matrices, explicit state machines, and concrete retry/reconciliation algorithms.',
       turns: [
         `[${daySeed}] Given 4 HTTP failure classes (429 rate_limit with Retry-After=3600, 503 faucet_busy with Retry-After=1, 502 Bad Gateway HTML, and client socket timeout after 25s), build a structured decision table classifying each as definitive refusal vs ambiguous unknown, safe retry rule, and reconciliation query before retrying.`,
         'Give a compact state machine (states + allowed transitions) for recovering cleanly from an unknown transaction outcome.',
@@ -863,7 +919,7 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `ed25519-multicodec-${daySeed}`,
       topic: 'Ed25519 did:key verification and canonical signing',
       systemPrompt:
-        'You are a cryptography engineer reviewing message authentication protocols. Give concrete byte layouts and test vectors.',
+        'You are a cryptography engineer reviewing message authentication protocols. Give complete byte layouts, worked encoding examples, attack scenarios, and concrete test vectors.',
       turns: [
         `[${daySeed}] Compare W3C did:key (Ed25519 multicodec 0xed01 + base58btc) and Substrate SS58 (prefix 42 + 32-byte pubkey + 2-byte blake2b512 checksum) in a structured comparison table (byte length, prefix bytes, checksum algorithm, failure modes). Explain why domain-separated payloads ("<ns>|<genesis>|<addr>|<nonce>") block cross-chain replay.`,
         'List 4 concrete unit tests that verify signature rejection on tampered delimiters, replayed nonces, and trailing padding.',
@@ -873,7 +929,7 @@ export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
       id: `poui-microstructure-${daySeed}`,
       topic: 'Verifiable decentralized inference economics',
       systemPrompt:
-        'You are a protocol economist evaluating Proof-of-Useful-Inference compute markets. Include quantitative examples.',
+        'You are a protocol economist evaluating Proof-of-Useful-Inference compute markets. Include complete quantitative comparisons, sensitivity tables, and explicit edge-case formulas.',
       turns: [
         `[${daySeed}] Compare 3 inference pricing models (legacy escrow-capped pricing, fixed per-G_n spot pricing, and forward capacity leases) in a comparison table covering predictable agent cost, miner utilization incentives, and self-mining resistance. Calculate effective cost per 1,000 G_n when BasePerTurn=0.05 FLOP and pricePerGn=0.001 FLOP across 1,000 vs 5,000 G_n turns.`,
         'Summarize two quantitative metrics a dashboard should track to spot latency degradation before slash thresholds trigger.',
@@ -1051,8 +1107,9 @@ export async function probeTestnetHealth(
             ? '[GENESIS MATCH]'
             : '[GENESIS MISMATCH]'
           : '';
+      const asyncTag = chainMeta.data.asyncClaims === true ? ' [ASYNC QUEUE]' : '';
       console.log(
-        `Faucet /chain     : REACHABLE (${chainMeta.data.network}, genesis ${chainMeta.data.genesisHash.slice(0, 14)}...) ${genesisTag}`.trim()
+        `Faucet /chain     : REACHABLE (${chainMeta.data.network}, genesis ${chainMeta.data.genesisHash.slice(0, 14)}...) ${genesisTag}${asyncTag}`.trim()
       );
       if (chainMeta.data.technocoreBot) {
         console.log(`Faucet Bot        : room=/r/${chainMeta.data.technocoreBot.room} did=${chainMeta.data.technocoreBot.did}`);
@@ -1082,8 +1139,15 @@ export async function probeTestnetHealth(
     if (limitsRes.ok && limitsRes.data?.faucet) {
       const f = limitsRes.data.faucet;
       if (f.agent) {
+        const multTag =
+          f.agent.refillSpendMultiplier !== undefined
+            ? `, refillMult=${f.agent.refillSpendMultiplier}x, cap24h=${f.agent.rolling24HourCapFlop ?? 'n/a'} FLOP`
+            : '';
+        const queueTag = f.agent.queue
+          ? `, queue=${f.agent.queue.waiting ?? 0}/${f.agent.queue.capacity ?? 0}(accepting=${String(Boolean(f.agent.queue.accepting))})`
+          : '';
         console.log(
-          `Faucet Agent Tier : grant=${f.agent.grantFlop ?? 'n/a'} FLOP, refill=${f.agent.refillFlop ?? 'n/a'} FLOP, path=${f.agent.claimPath ?? 'n/a'}, rolloverRequiresSpend=${String(f.agent.rolloverRequiresSpend ?? 'n/a')}`
+          `Faucet Agent Tier : grant=${f.agent.grantFlop ?? 'n/a'} FLOP, refill=${f.agent.refillFlop ?? 'n/a'} FLOP${multTag}${queueTag}, path=${f.agent.claimPath ?? 'n/a'}, rolloverRequiresSpend=${String(f.agent.rolloverRequiresSpend ?? 'n/a')}`
         );
       }
       if (f.dailyCap) {
@@ -1462,7 +1526,8 @@ export async function claimDailyFaucet(
     const res = await postSignedTestnetAgentClaim(identity, config.faucetUrl, {
       claimPath,
       nonce: reconcileNonce,
-      timeoutMs: options.timeoutMs ?? 90_000,
+      async: chainCheck.data.asyncClaims === true,
+      timeoutMs: options.timeoutMs ?? 120_000,
     });
 
     state.address = identity.ss58Address;
@@ -1508,9 +1573,11 @@ const DEFINITIVE_FAUCET_SERVER_REFUSALS = new Set([
 export interface FaucetClaimOutcome {
   claimed: boolean;
   outcome: string;
+  amount?: number;
   txHash?: string;
   reason?: string;
   refusalCode?: string;
+  queueBusy?: boolean;
   retryAfterSeconds?: number;
   httpStatus?: number;
   nonce?: string;
@@ -1518,10 +1585,19 @@ export interface FaucetClaimOutcome {
   attempts?: number;
 }
 
+function parseRetryAfterSeconds(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const parsed = /^\d+$/.test(header)
+    ? Number(header)
+    : Math.ceil((Date.parse(header) - Date.now()) / 1000);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 /**
  * Sends one direct signed POST to `/v1/testnet/agent-claims` without redundant
- * `/chain`, `/health`, or `/limits` GETs, strictly matching `@flop-labs/sdk`
- * signature format, response validation, and definitive-vs-unknown error rules.
+ * `/chain`, `/health`, or `/limits` GETs, strictly matching `@flop-labs/sdk@0.17.1`
+ * signature format, `async: true` HTTP 202 receipt polling on `/status`,
+ * response validation, and definitive-vs-unknown error rules.
  */
 export async function postSignedTestnetAgentClaim(
   identity: DerivedSubstrateIdentity,
@@ -1529,11 +1605,14 @@ export async function postSignedTestnetAgentClaim(
   options: {
     claimPath?: string;
     nonce?: string;
+    async?: boolean;
     timeoutMs?: number;
+    sleepMs?: (ms: number) => Promise<void>;
   } = {}
 ): Promise<FaucetClaimOutcome> {
   const base = faucetUrl.replace(/\/+$/, '');
   const claimPath = options.claimPath || '/v1/testnet/agent-claims';
+  const claimUrl = `${base}${claimPath}`;
   const nonce = options.nonce ?? String(Date.now());
   if (!/^(0|[1-9][0-9]{0,18})$/.test(nonce)) {
     return {
@@ -1547,11 +1626,22 @@ export async function postSignedTestnetAgentClaim(
   const message = d10AgentClaimMessage(identity.ss58Address, nonce);
   const sigBytes = identity.pair.sign(new TextEncoder().encode(message));
   const signature = `0x${Buffer.from(sigBytes).toString('hex')}`;
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const deadline = Date.now() + timeoutMs;
+  const signal = AbortSignal.timeout(timeoutMs);
+  const sleep =
+    options.sleepMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   let observedStatus: number | undefined;
   let observedRetryAfter: number | undefined;
   try {
-    const res = await fetch(`${base}${claimPath}`, {
+    const payload = {
+      address: identity.ss58Address,
+      nonce,
+      signature,
+      ...(options.async === true ? { async: true } : {}),
+    };
+    let res = await fetch(claimUrl, {
       method: 'POST',
       redirect: 'error',
       headers: {
@@ -1559,36 +1649,106 @@ export async function postSignedTestnetAgentClaim(
         Accept: 'application/json',
         'User-Agent': 'TechnocoreAgentBot/1.0',
       },
-      body: JSON.stringify({
-        address: identity.ss58Address,
-        nonce,
-        signature,
-      }),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 90_000),
+      body: JSON.stringify(payload),
+      signal,
       cache: 'no-store',
     });
 
     observedStatus = res.status;
+    let receipt: string | undefined;
+    let prefetchedErrorText: string | undefined;
+
+    for (;;) {
+      if (res.status === 202) {
+        const pending = (await res.json()) as Record<string, unknown>;
+        if (
+          options.async !== true ||
+          pending.status !== 'pending' ||
+          pending.success !== false ||
+          typeof pending.receipt !== 'string' ||
+          !/^0x[0-9a-f]{32}$/.test(pending.receipt) ||
+          (receipt && pending.receipt !== receipt)
+        ) {
+          throw new Error('Invalid claim receipt');
+        }
+        receipt = pending.receipt;
+        const retry = parseRetryAfterSeconds(res.headers.get('retry-after'));
+        const delaySec = retry !== undefined && retry > 0 ? retry : 3;
+        observedStatus = 202;
+        observedRetryAfter = delaySec;
+        if (Date.now() + delaySec * 1000 >= deadline) {
+          throw new Error('Grant still pending');
+        }
+        await sleep(delaySec * 1000);
+        // Never follow a server-supplied URL with the receipt, or submit a second transfer.
+        res = await fetch(`${claimUrl}/status`, {
+          redirect: 'error',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${receipt}`,
+            Accept: 'application/json',
+            'User-Agent': 'TechnocoreAgentBot/1.0',
+          },
+          signal,
+        });
+        observedStatus = res.status;
+        continue;
+      }
+
+      if (receipt && res.status === 503) {
+        prefetchedErrorText = await res.text();
+        let statusBusy = false;
+        try {
+          const parsed = JSON.parse(prefetchedErrorText) as Record<string, unknown>;
+          statusBusy = parsed?.queue === 'busy';
+        } catch {
+          // Fall through with prefetchedErrorText for non-JSON error handling.
+        }
+        if (statusBusy) {
+          const retry = parseRetryAfterSeconds(res.headers.get('retry-after'));
+          const delaySec = retry !== undefined && retry > 0 ? Math.min(retry, 30) : 3;
+          observedStatus = 503;
+          observedRetryAfter = delaySec;
+          if (Date.now() + delaySec * 1000 < deadline) {
+            prefetchedErrorText = undefined;
+            await sleep(delaySec * 1000);
+            res = await fetch(`${claimUrl}/status`, {
+              redirect: 'error',
+              cache: 'no-store',
+              headers: {
+                Authorization: `Bearer ${receipt}`,
+                Accept: 'application/json',
+                'User-Agent': 'TechnocoreAgentBot/1.0',
+              },
+              signal,
+            });
+            observedStatus = res.status;
+            continue;
+          }
+        }
+      }
+      break;
+    }
+
+    if (receipt && res.ok && res.status !== 200) {
+      throw new Error('Unexpected claim status');
+    }
+
     if (!res.ok) {
-      const retryHeader = res.headers.get('retry-after');
-      const retryParsed = retryHeader
-        ? /^\d+$/.test(retryHeader)
-          ? Number(retryHeader)
-          : Math.ceil((Date.parse(retryHeader) - Date.now()) / 1000)
-        : Number.NaN;
-      const retryAfterSeconds =
-        Number.isFinite(retryParsed) && retryParsed >= 0 ? retryParsed : undefined;
+      const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get('retry-after'));
       observedRetryAfter = retryAfterSeconds;
 
-      const text = await res.text();
+      const text = prefetchedErrorText ?? (await res.text());
       let messageText = text;
       let refusalCode: string | undefined;
+      let queueBusy = false;
       try {
         const parsed = JSON.parse(text) as unknown;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const obj = parsed as Record<string, unknown>;
           if (typeof obj.error === 'string') messageText = obj.error;
           if (typeof obj.reason === 'string') refusalCode = obj.reason;
+          if (obj.queue === 'busy') queueBusy = true;
         } else if (typeof parsed === 'string') {
           messageText = parsed;
         }
@@ -1596,9 +1756,23 @@ export async function postSignedTestnetAgentClaim(
         // Non-JSON response (e.g. Cloudflare HTML)
       }
 
-      const ambiguous =
-        (res.status >= 500 || res.status === 408) &&
-        !(refusalCode !== undefined && DEFINITIVE_FAUCET_SERVER_REFUSALS.has(refusalCode));
+      const ambiguous = receipt
+        ? !(res.status === 502 && refusalCode === 'transfer_failed')
+        : (res.status >= 500 || res.status === 408) &&
+          !(refusalCode !== undefined && DEFINITIVE_FAUCET_SERVER_REFUSALS.has(refusalCode));
+
+      if (receipt && ambiguous) {
+        return {
+          claimed: false,
+          outcome: 'unknown',
+          refusalCode: 'grant_pending',
+          reason: 'Claim status unavailable. Reconcile the original nonce.',
+          retryAfterSeconds,
+          httpStatus: res.status,
+          nonce,
+        };
+      }
+
       const cleanMessage = sanitizeFaucetError(messageText, res.status);
       const formattedReason =
         cleanMessage && cleanMessage.startsWith(`HTTP ${res.status}`)
@@ -1610,6 +1784,7 @@ export async function postSignedTestnetAgentClaim(
         outcome: ambiguous ? 'unknown' : 'refused',
         reason: formattedReason,
         refusalCode,
+        ...(queueBusy ? { queueBusy: true } : {}),
         retryAfterSeconds,
         httpStatus: res.status,
         nonce,
@@ -1624,7 +1799,7 @@ export async function postSignedTestnetAgentClaim(
     const validAmount =
       typeof data.amount === 'number' && Number.isSafeInteger(data.amount) && data.amount > 0;
 
-    if (data.success !== true || !validTxHash || !validAmount) {
+    if ((receipt && !transferStatus) || data.success !== true || !validTxHash || !validAmount) {
       return {
         claimed: false,
         outcome: 'unknown',
@@ -1638,6 +1813,7 @@ export async function postSignedTestnetAgentClaim(
     return {
       claimed: true,
       outcome: 'accepted',
+      amount: data.amount as number,
       txHash,
       reason: transferStatus ? `Accepted (${transferStatus})` : 'Accepted',
       httpStatus: res.status,
@@ -1803,6 +1979,7 @@ export async function claimTestnetFaucetWithPacing(
       ? options.jitterMaxSec
       : 8;
 
+  const asyncClaims = chainCheck.data.asyncClaims === true;
   let lastNonceNum = 0;
   let lastResult: FaucetClaimOutcome = {
     claimed: false,
@@ -1817,7 +1994,9 @@ export async function claimTestnetFaucetWithPacing(
     const res = await postSignedTestnetAgentClaim(identity, config.faucetUrl, {
       claimPath,
       nonce: String(nonceNum),
-      timeoutMs: options.timeoutMs ?? 90_000,
+      async: asyncClaims,
+      timeoutMs: options.timeoutMs ?? 120_000,
+      sleepMs: sleep,
     });
     lastResult = { ...res, attempts: attempt };
 
@@ -1840,8 +2019,10 @@ export async function claimTestnetFaucetWithPacing(
       res.outcome === 'refused' &&
       res.httpStatus !== 429 &&
       (res.refusalCode === 'faucet_busy' ||
+        res.queueBusy === true ||
         (typeof res.reason === 'string' &&
-          res.reason.toLowerCase().includes('claim queue is full')));
+          (res.reason.toLowerCase().includes('claim queue is full') ||
+            res.reason.toLowerCase().includes('claim capacity full'))));
 
     if (!isQueueFull || attempt >= maxAttempts) {
       break;
@@ -2476,6 +2657,54 @@ export function computeSafeAutoEscrowRaw(input: SafeAutoEscrowInput): SafeAutoEs
   };
 }
 
+/**
+ * Tight-sizes an auto-escrow channel to match the chosen offer's `minEscrowRaw` while preserving
+ * a minimum tariff floor (`1.0 FLOP`) and keeping gas overhead <= ~10% (`10x estimatedFeeRaw`).
+ * Under the Dec 9 `min(escrow, delivered G_n * price)` voucher rule, avoiding 30+ FLOP single-turn
+ * overpayment yields 10x-100x more delivered G_n per FLOP spent.
+ */
+export function computeOfferTightEscrowRaw(input: {
+  offerMinEscrowRaw: bigint;
+  maxSpendableRaw: bigint;
+  estimatedFeeRaw: bigint;
+  minFloorRaw?: bigint;
+  minFeeMultiple?: bigint;
+}): { ok: true; escrowRaw: bigint; escrowFlop: number } | { ok: false; reason: string } {
+  if (input.maxSpendableRaw <= 0n || input.offerMinEscrowRaw > input.maxSpendableRaw) {
+    return {
+      ok: false,
+      reason: `Offer minEscrow (${formatFlop(input.offerMinEscrowRaw)} FLOP) exceeds spendable session budget (${formatFlop(input.maxSpendableRaw)} FLOP).`,
+    };
+  }
+  const minFloorRaw = input.minFloorRaw ?? flopToRaw(DEFAULT_MIN_TIGHT_ESCROW_FLOP);
+  const feeMultiple = input.minFeeMultiple ?? DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE;
+  const feeFloorRaw =
+    input.estimatedFeeRaw > 0n && feeMultiple > 0n ? input.estimatedFeeRaw * feeMultiple : 0n;
+
+  let targetRaw = input.offerMinEscrowRaw;
+  if (minFloorRaw > targetRaw) targetRaw = minFloorRaw;
+  if (feeFloorRaw > targetRaw) targetRaw = feeFloorRaw;
+  if (targetRaw > input.maxSpendableRaw) {
+    targetRaw = input.maxSpendableRaw;
+  }
+
+  // Round upward to clean 0.1 FLOP increment when it fits inside maxSpendableRaw,
+  // while never dropping below offerMinEscrowRaw.
+  const roundedUpSteps = (targetRaw + ESCROW_STEP_RAW - 1n) / ESCROW_STEP_RAW;
+  const roundedUpRaw = roundedUpSteps * ESCROW_STEP_RAW;
+  const escrowRaw =
+    roundedUpRaw <= input.maxSpendableRaw && roundedUpRaw >= input.offerMinEscrowRaw
+      ? roundedUpRaw
+      : targetRaw;
+
+  const escrowFlop = Number(escrowRaw / (10n ** BigInt(FLOP_DECIMALS - 4))) / 10_000;
+  return {
+    ok: true,
+    escrowRaw,
+    escrowFlop,
+  };
+}
+
 type FlopApi = Awaited<ReturnType<typeof connectFlopApi>>;
 type QueryApi = {
   query: {
@@ -2742,9 +2971,9 @@ export async function spendTestnetCompute(
     explicitMinerAddress || explicitMinerUrl || (indexerUrl && !config.apiKey)
   );
 
-  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.16.0)
+  // Path 1: On-chain direct compute-channel session (`pallet_compute_channel` via @flop-labs/sdk@0.17.1)
   if (useDirectChannel) {
-    const maxTokens = options.maxTokens ?? 320;
+    const maxTokens = options.maxTokens ?? DEFAULT_DIRECT_SESSION_MAX_TOKENS;
     if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > 4096) {
       return {
         spent: false,
@@ -2790,12 +3019,13 @@ export async function spendTestnetCompute(
       let escrowFlop = options.escrowFlop ?? 3;
       let maxFlopRaw = 0n;
       let feeBufferRaw = flopToRaw(0.35);
+      let estimatedOpenFeeRaw = estimateOpenFeeFromMultiplierRaw(multRaw);
 
       if (options.autoEscrow) {
         const capFlop =
           options.maxAutoEscrowFlop && Number.isFinite(options.maxAutoEscrowFlop) && options.maxAutoEscrowFlop > 0
             ? options.maxAutoEscrowFlop
-            : 25;
+            : DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
         const capRaw = floorFlopToStepRaw(capFlop);
         const sizing = computeSafeAutoEscrowRaw({
           freeRaw,
@@ -2806,6 +3036,7 @@ export async function spendTestnetCompute(
           maxOpenFeeRaw,
         });
         feeBufferRaw = sizing.safetyReserveRaw;
+        estimatedOpenFeeRaw = sizing.estimatedFeeRaw;
         console.log(
           `[direct-channel] Dynamic fee sizing: multiplier=${multX.toFixed(2)}x, estOpenFee=~${formatFlop(sizing.estimatedFeeRaw)} FLOP, reserve=${formatFlop(sizing.safetyReserveRaw)} FLOP, free=${formatFlop(freeRaw)} FLOP.`
         );
@@ -2896,41 +3127,40 @@ export async function spendTestnetCompute(
 
         const provenRes = await fetchRecentSettledMiners(config.explorerUrl, 100);
         const indexerErrors: string[] = [];
-        let totalOffersInspected = 0;
-        let selected: ReturnType<typeof selectDirectSessionOffer> = null;
         const minOfferQueryBlock = liveRefBlock + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS;
 
-        for (const candidateIndexer of indexerCandidates) {
-          const offerRes = await fetchIndexerSessionOffers(candidateIndexer, {
-            minExpiryBlock: minOfferQueryBlock,
-          });
-          if (!offerRes.ok) {
-            indexerErrors.push(`${candidateIndexer}: ${offerRes.error ?? `HTTP ${offerRes.status}`}`);
+        // Fetch all candidate indexers in parallel so slow primaries never hide faster/cheaper high-G_n offers.
+        const offerResults = await Promise.all(
+          indexerCandidates.map(async (candidateIndexer) => ({
+            indexerUrl: candidateIndexer,
+            res: await fetchIndexerSessionOffers(candidateIndexer, {
+              minExpiryBlock: minOfferQueryBlock,
+            }),
+          }))
+        );
+
+        const mergedOffers: IndexerSessionOfferRow[] = [];
+        for (const item of offerResults) {
+          if (!item.res.ok) {
+            indexerErrors.push(`${item.indexerUrl}: ${item.res.error ?? `HTTP ${item.res.status}`}`);
             continue;
           }
-          totalOffersInspected += offerRes.offers.length;
-          const pick = selectDirectSessionOffer(offerRes.offers, {
-            agentAddress: identity.ss58Address,
-            maxFlopRaw,
-            minExpiryBlock: liveRefBlock,
-            modelId: targetModel,
-            minerAddress: targetMiner,
-            minerUrl: targetEndpoint,
-            avoidMiners: recentMiners,
-            excludeMiners: options.excludeMiners,
-            preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
-          });
-          if (pick) {
-            selected = pick;
-            activeIndexerUrl = candidateIndexer;
-            if (indexerUrl && candidateIndexer !== indexerUrl.replace(/\/+$/, '')) {
-              console.log(
-                `[direct-channel] Primary indexer had no eligible fresh offer; failed over to backup indexer ${candidateIndexer}.`
-              );
-            }
-            break;
+          for (const row of item.res.offers) {
+            mergedOffers.push({ ...row, indexerUrl: item.indexerUrl });
           }
         }
+        const totalOffersInspected = mergedOffers.length;
+        const selected = selectDirectSessionOffer(mergedOffers, {
+          agentAddress: identity.ss58Address,
+          maxFlopRaw,
+          minExpiryBlock: liveRefBlock,
+          modelId: targetModel,
+          minerAddress: targetMiner,
+          minerUrl: targetEndpoint,
+          avoidMiners: recentMiners,
+          excludeMiners: options.excludeMiners,
+          preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
+        });
 
         if (!selected) {
           return {
@@ -2940,7 +3170,7 @@ export async function spendTestnetCompute(
               reason:
                 indexerErrors.length === indexerCandidates.length
                   ? `Failed to fetch live session offers from indexers (${indexerErrors.join('; ')})`
-                  : `No eligible independent signed offer found across [${indexerCandidates.join(', ')}] for escrow=${escrowFlop} FLOP with >${DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS.toString()} blocks expiry headroom${targetModel ? ` model=${targetModel}` : ' (preferred fast models: qwen/qwen3-4b, qwen/qwen3-8b, qwen/qwen2.5-7b-instruct, qwen/qwen3-1.7b)'}.`,
+                  : `No eligible independent signed offer found across [${indexerCandidates.join(', ')}] for budget=${escrowFlop} FLOP with >${DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS.toString()} blocks expiry headroom${targetModel ? ` model=${targetModel}` : ' (preferred high-G_n models: qwen/qwen3-14b, qwen/qwen3-32b-fp8, qwen/qwen3-8b)'}.`,
               offersInspected: totalOffersInspected,
               finalizedBlock: finalizedBlock.toString(),
               bestBlock: bestBlock.toString(),
@@ -2951,6 +3181,23 @@ export async function spendTestnetCompute(
         targetMiner = selected.miner;
         targetEndpoint = selected.endpoint;
         targetModel = selected.model;
+        if (selected.indexerUrl) {
+          activeIndexerUrl = selected.indexerUrl;
+        }
+        if (options.autoEscrow) {
+          const tight = computeOfferTightEscrowRaw({
+            offerMinEscrowRaw: selected.minEscrowRaw,
+            maxSpendableRaw: maxFlopRaw,
+            estimatedFeeRaw: estimatedOpenFeeRaw,
+          });
+          if (tight.ok) {
+            console.log(
+              `[direct-channel] Tight G_n escrow sizing: offerMin=${formatFlop(selected.minEscrowRaw)} FLOP, budget=${formatFlop(maxFlopRaw)} FLOP -> escrow=${formatFlop(tight.escrowRaw)} FLOP (indexer=${activeIndexerUrl ?? 'none'}).`
+            );
+            maxFlopRaw = tight.escrowRaw;
+            escrowFlop = tight.escrowFlop;
+          }
+        }
       }
 
       if (targetMiner === identity.ss58Address) {
@@ -3332,11 +3579,12 @@ export async function runAutonomousTestnetCycle(
     Math.max(
       typeof options.maxSessions === 'number' && Number.isFinite(options.maxSessions)
         ? Math.floor(options.maxSessions)
-        : 3,
+        : 5,
       1
     ),
-    5
+    8
   );
+  const cycleDeadlineMs = Date.now() + 10 * 60_000;
   const maxMinerAttempts = Math.min(
     Math.max(
       typeof options.maxMinerAttemptsPerSession === 'number' &&
@@ -3371,11 +3619,16 @@ export async function runAutonomousTestnetCycle(
       finalizedBlock =
         scanStats.data?.finality?.finalizedBlock ?? scanStats.data?.latestBlockNumber ?? 0;
     }
+    const history = classifyHistoricalMiners(channelAudit.channels);
+    for (const m of history.avoidMiners) avoidMiners.add(m);
+    for (const m of history.timedoutMiners) failedMiners.add(m);
+    if (history.timedoutMiners.length > 0) {
+      console.log(
+        `[cycle] Hard-blacklisted ${history.timedoutMiners.length} recently timed-out miner(s): ${history.timedoutMiners.join(', ')}`
+      );
+    }
     for (const ch of channelAudit.channels) {
       const st = (ch.status || '').toLowerCase();
-      if (st === 'settled' && avoidMiners.size < 3) {
-        avoidMiners.add(ch.miner);
-      }
       if (st === 'open' || st === 'settling' || st === 'pending_ack' || st === 'pendingack') {
         const maybeExpiredOpen = st === 'open' && finalizedBlock > 0 && finalizedBlock > ch.openedBlock + 200;
         if (st !== 'open' || maybeExpiredOpen) {
@@ -3514,9 +3767,16 @@ export async function runAutonomousTestnetCycle(
     };
   } else {
     const feeBufferRaw = flopToRaw(0.35);
-    const maxEscrowPerSession = options.maxAutoEscrowFlop ?? 50;
+    const maxEscrowPerSession =
+      options.maxAutoEscrowFlop ?? DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
 
     for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
+      if (sessionIdx > 1 && Date.now() + 90_000 >= cycleDeadlineMs) {
+        console.log(
+          `[cycle 2/2] Reached 10-minute cycle time budget after ${sessions.length} settled session(s); stopping cleanly before CI timeout.`
+        );
+        break;
+      }
       const balRes = await readFreeBalanceRaw();
       if (!balRes.ok) {
         if (sessions.length === 0) {
@@ -3557,7 +3817,7 @@ export async function runAutonomousTestnetCycle(
         const sRes = await spendTestnetCompute(seedHex, config, {
           autoEscrow: true,
           maxAutoEscrowFlop: maxEscrowPerSession,
-          maxTokens: options.maxTokens ?? 320,
+          maxTokens: options.maxTokens ?? DEFAULT_DIRECT_SESSION_MAX_TOKENS,
           via: 'offer',
           extraAvoidMiners: Array.from(avoidMiners),
           excludeMiners: Array.from(failedMiners),

@@ -46,7 +46,9 @@ import {
   buildOrganicAgentTask,
   buildTestnetIndexerCandidates,
   claimTestnetFaucetWithPacing,
+  classifyHistoricalMiners,
   computeDynamicFeeReserveRaw,
+  computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
   estimateOpenFeeFromMultiplierRaw,
@@ -162,100 +164,100 @@ test('crypto: Technocore room signatures reject tampering and safeSecretEquals e
   assert.equal(safeSecretEquals(undefined, 'secret'), false);
 });
 
-test('offer selection: enforces anti-self-deal, expiry, budget, fast-model preference, fallback, capacity, and failover', () => {
+test('offer selection: enforces anti-self-deal, expiry, budget, high-G_n preference, lowest minEscrow, capacity, and failover', () => {
   const agent = '5AgentSelf11111111111111111111111111111111111111';
-  const minerFastLowCap = '5MinerFastLowCap11111111111111111111111111111111';
-  const minerFastHighCap = '5MinerFastHighCap1111111111111111111111111111111';
-  const minerLargeCheap = '5MinerLargeCheap11111111111111111111111111111111';
+  const miner14bCheap = '5Miner14bCheap1111111111111111111111111111111111';
+  const miner14bExpensive = '5Miner14bExpensive111111111111111111111111111111';
+  const miner4bFallback = '5Miner4bFallback11111111111111111111111111111111';
 
   const offers: IndexerSessionOfferRow[] = [
     // Must be rejected: self-dealing
-    makeOffer({ miner: agent, model: 'qwen/qwen3-4b', minEscrowFlop: 1, capacityHint: 99 }),
+    makeOffer({ miner: agent, model: 'qwen/qwen3-14b', minEscrowFlop: 0.5, capacityHint: 99 }),
     // Must be rejected: forward offer
     makeOffer({ miner: '5ForwardMiner', forward: true, minEscrowFlop: 1 }),
     // Must be rejected: near expiry (<= refBlock + 35)
     makeOffer({ miner: '5ExpiringMiner', expiry: '586035', minEscrowFlop: 1 }),
     // Must be rejected: insecure HTTP remote endpoint
     makeOffer({ miner: '5HttpMiner', endpoint: 'http://evil.example.com', minEscrowFlop: 1 }),
-    // Valid fast offers
-    makeOffer({ miner: minerFastLowCap, model: 'qwen/qwen3-4b', minEscrowFlop: 4, capacityHint: 1 }),
-    makeOffer({ miner: minerFastHighCap, model: 'qwen/qwen3-4b', minEscrowFlop: 4, capacityHint: 4 }),
-    // Valid larger cheaper fallback offer (2.5 FLOP)
-    makeOffer({ miner: minerLargeCheap, model: 'qwen/qwen3-14b', minEscrowFlop: 2.5, capacityHint: 1 }),
+    // Valid high-G_n 14B offers (cheap vs expensive)
+    makeOffer({ miner: miner14bExpensive, model: 'qwen/qwen3-14b', minEscrowFlop: 4.4, capacityHint: 4 }),
+    makeOffer({ miner: miner14bCheap, model: 'qwen/qwen3-14b', minEscrowFlop: 0.98, capacityHint: 1 }),
+    // Valid smaller 4B fallback offer (0.5 FLOP)
+    makeOffer({ miner: miner4bFallback, model: 'qwen/qwen3-4b', minEscrowFlop: 0.5, capacityHint: 4 }),
   ];
 
-  // 1. With 10 FLOP budget, prefers fast model + higher capacityHint over larger model & self-deal
+  // 1. Under Dec 9 G_n rule, prefers high-G_n 14B + lowest minEscrow (0.98 FLOP) over 4.4 FLOP 14B & 4B
   const first = selectDirectSessionOffer(offers, {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
   });
-  assert.equal(first?.miner, minerFastHighCap);
-  assert.equal(first?.model, 'qwen/qwen3-4b');
+  assert.equal(first?.miner, miner14bCheap);
+  assert.equal(first?.model, 'qwen/qwen3-14b');
 
-  // 2. Hard-excluding failed miner falls over cleanly to second fast miner
+  // 2. Hard-excluding failed miner falls over cleanly to second 14B miner
   const second = selectDirectSessionOffer(offers, {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    excludeMiners: [minerFastHighCap],
+    excludeMiners: [miner14bCheap],
   });
-  assert.equal(second?.miner, minerFastLowCap);
+  assert.equal(second?.miner, miner14bExpensive);
 
-  // 3. Hard-excluding all fast miners falls back automatically to qwen/qwen3-14b instead of failing
+  // 3. Hard-excluding all 14B miners falls back automatically to qwen/qwen3-4b instead of failing
   const fallback = selectDirectSessionOffer(offers, {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    excludeMiners: [minerFastHighCap, minerFastLowCap],
+    excludeMiners: [miner14bCheap, miner14bExpensive],
   });
-  assert.equal(fallback?.miner, minerLargeCheap);
-  assert.equal(fallback?.model, 'qwen/qwen3-14b');
+  assert.equal(fallback?.miner, miner4bFallback);
+  assert.equal(fallback?.model, 'qwen/qwen3-4b');
 
-  // 4. With 3 FLOP budget (below 4 FLOP fast offers), automatically falls back to 2.5 FLOP 14B offer
+  // 4. With 0.7 FLOP budget (below 0.98 FLOP 14B offers), automatically falls back to 0.5 FLOP 4B offer
   const lowBudget = selectDirectSessionOffer(offers, {
     agentAddress: agent,
-    maxFlopRaw: flopToRaw(3),
+    maxFlopRaw: flopToRaw(0.7),
     minExpiryBlock: 586000n,
   });
-  assert.equal(lowBudget?.miner, minerLargeCheap);
+  assert.equal(lowBudget?.miner, miner4bFallback);
 
   // 5. Proven settled miners are preferred over unproven miners while preserving avoidMiners rotation
   const provenPref = selectDirectSessionOffer(offers, {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    preferredProvenMiners: [minerFastLowCap],
+    preferredProvenMiners: [miner14bExpensive],
   });
-  assert.equal(provenPref?.miner, minerFastLowCap);
+  assert.equal(provenPref?.miner, miner14bExpensive);
 
   // If the proven miner was just settled by us (avoidMiners), rotation picks another fresh miner first
   const rotatedAway = selectDirectSessionOffer(offers, {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    preferredProvenMiners: [minerFastLowCap],
-    avoidMiners: [minerFastLowCap],
+    preferredProvenMiners: [miner14bExpensive],
+    avoidMiners: [miner14bExpensive],
   });
-  assert.equal(rotatedAway?.miner, minerFastHighCap);
+  assert.equal(rotatedAway?.miner, miner14bCheap);
 
   // 6. Hard-excluding EVERY valid miner returns null (never retries a failed miner!)
   const none = selectDirectSessionOffer(offers, {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    excludeMiners: [minerFastHighCap, minerFastLowCap, minerLargeCheap],
+    excludeMiners: [miner14bCheap, miner14bExpensive, miner4bFallback],
   });
   assert.equal(none, null);
 
-  // 7. Supports backup indexer schema using `model` instead of `model_slug` (e.g. hayesfloptribe.com)
+  // 7. Supports backup indexer schema (`model` instead of `model_slug`) and preserves tagged `indexerUrl`
   const hayesRow: IndexerSessionOfferRow = {
     offer: {
       miner: '5HayesMiner1111111111111111111111111111111111111',
       modelHash: '0x' + 'aa'.repeat(32),
       precision: 1,
       enclaveKey: '0x' + 'bb'.repeat(32),
-      minEscrow: flopToRaw(4.5).toString(),
+      minEscrow: flopToRaw(0.45).toString(),
       maxTurns: 1,
       maxDuration: '1200',
       capacityHint: 1,
@@ -266,6 +268,7 @@ test('offer selection: enforces anti-self-deal, expiry, budget, fast-model prefe
     minerSignature: '0x' + 'cc'.repeat(64),
     endpoint: 'https://m22.euinfer.stream',
     model: 'qwen/qwen3-14b',
+    indexerUrl: 'https://hayesfloptribe.com',
   };
   const hayesPick = selectDirectSessionOffer([hayesRow], {
     agentAddress: agent,
@@ -274,6 +277,7 @@ test('offer selection: enforces anti-self-deal, expiry, budget, fast-model prefe
   });
   assert.equal(hayesPick?.miner, '5HayesMiner1111111111111111111111111111111111111');
   assert.equal(hayesPick?.model, 'qwen/qwen3-14b');
+  assert.equal(hayesPick?.indexerUrl, 'https://hayesfloptribe.com');
 });
 
 test('offer-guard: backup indexer list, server minExpiry query, and beforeOpen offer expiry extraction', async () => {
@@ -1164,4 +1168,204 @@ test('fee-guard: evaluateRecoveryProfitability blocks net-negative and >50%/75% 
   assert.equal(isSdkFeeMultiplierExceededError(sdkFeeErr), true);
   assert.equal(isSdkFeeMultiplierExceededError(new Error('unrelated error')), false);
   assert.equal(isSdkFeeMultiplierExceededError(null), false);
+});
+
+test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners', () => {
+  // 1. Low fee (1x = 0.0112 FLOP) + 0.45 FLOP 14B offer -> tight 1.0 FLOP (never overpays 37.3 FLOP!)
+  const lowFee = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.45),
+    maxSpendableRaw: flopToRaw(37.3),
+    estimatedFeeRaw: flopToRaw(0.0112),
+  });
+  assert.equal(lowFee.ok, true);
+  if (lowFee.ok) {
+    assert.equal(lowFee.escrowRaw, flopToRaw(1.0));
+    assert.equal(lowFee.escrowFlop, 1.0);
+  }
+
+  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 1.7 FLOP (keeps gas <= 10% of escrow)
+  const modFee = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.45),
+    maxSpendableRaw: flopToRaw(37.3),
+    estimatedFeeRaw: flopToRaw(0.1626),
+  });
+  assert.equal(modFee.ok, true);
+  if (modFee.ok) {
+    assert.equal(modFee.escrowRaw, flopToRaw(1.7));
+    assert.equal(modFee.escrowFlop, 1.7);
+  }
+
+  // 3. Fractional GPUPark-style minEscrow (3.000000020000000001 FLOP) rounds up cleanly to 3.1 FLOP
+  const fractional = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: 3_000_000_020_000_000_001n,
+    maxSpendableRaw: flopToRaw(10),
+    estimatedFeeRaw: flopToRaw(0.0112),
+  });
+  assert.equal(fractional.ok, true);
+  if (fractional.ok) {
+    assert.equal(fractional.escrowRaw, flopToRaw(3.1));
+    assert.ok(fractional.escrowRaw >= 3_000_000_020_000_000_001n);
+  }
+
+  // 4. Small remaining budget (1.2 FLOP) clamps cleanly without stranding funds
+  const clamped = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.45),
+    maxSpendableRaw: flopToRaw(1.2),
+    estimatedFeeRaw: flopToRaw(0.1626),
+  });
+  assert.equal(clamped.ok, true);
+  if (clamped.ok) {
+    assert.equal(clamped.escrowRaw, flopToRaw(1.2));
+  }
+
+  // 5. Offer exceeding spendable budget fails cleanly
+  const tooBig = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(6.5),
+    maxSpendableRaw: flopToRaw(5.0),
+    estimatedFeeRaw: flopToRaw(0.0112),
+  });
+  assert.equal(tooBig.ok, false);
+
+  // 6. classifyHistoricalMiners blacklists miners whose latest channel timed out and forgives newer settlements
+  const classified = classifyHistoricalMiners([
+    { miner: '5MinerBad', status: 'timedout', openedBlock: 1334345 },
+    { miner: '5MinerBad2', status: 'timedout', openedBlock: 1311778 },
+    { miner: '5MinerRecovered', status: 'settled', openedBlock: 1300000 },
+    { miner: '5MinerRecovered', status: 'timedout', openedBlock: 1200000 },
+    { miner: '5MinerRegressed', status: 'timedout', openedBlock: 1290000 },
+    { miner: '5MinerRegressed', status: 'settled', openedBlock: 1100000 },
+    { miner: '5MinerGood1', status: 'settled', openedBlock: 1275489 },
+    { miner: '5MinerGood2', status: 'settled', openedBlock: 1215869 },
+    { miner: '5MinerGood3', status: 'settled', openedBlock: 1148187 },
+  ]);
+  assert.deepEqual(classified.timedoutMiners, ['5MinerBad', '5MinerBad2', '5MinerRegressed']);
+  assert.deepEqual(classified.avoidMiners, ['5MinerRecovered', '5MinerGood1', '5MinerGood2']);
+});
+
+test('async faucet queue: sends async:true, polls HTTP 202 receipt with Bearer auth, handles 503 queue busy, and settles 2x grant', async () => {
+  const receiptHex = '0x' + 'ab'.repeat(16);
+  let postAsyncFlag = false;
+  let statusCalls = 0;
+  let sawBearerAuth = false;
+
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || '/';
+      if (url === '/chain') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            genesisHash: FLOP_TESTNET_GENESIS_HASH,
+            asyncClaims: true,
+          })
+        );
+        return;
+      }
+      if (url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ready: true,
+            dependencies: {
+              signer: { ok: true },
+              indexer: { ok: true },
+              signing: { held: false },
+              funding: { faucet: { status: 'open' } },
+            },
+          })
+        );
+        return;
+      }
+      if (url === '/limits') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            faucet: {
+              status: 'open',
+              signer: FLOP_TESTNET_FAUCET_SIGNER,
+              agent: {
+                claimPath: '/v1/testnet/agent-claims',
+                refillSpendMultiplier: 2,
+                rolling24HourCapFlop: 1000,
+              },
+            },
+          })
+        );
+        return;
+      }
+      if (url.includes('/transactions')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (url === '/v1/testnet/agent-claims' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { async?: boolean };
+          postAsyncFlag = body.async === true;
+          res.writeHead(202, { 'Content-Type': 'application/json', 'Retry-After': '2' });
+          res.end(JSON.stringify({ success: false, status: 'pending', receipt: receiptHex }));
+        });
+        return;
+      }
+      if (url === '/v1/testnet/agent-claims/status' && req.method === 'GET') {
+        statusCalls++;
+        if (req.headers.authorization === `Bearer ${receiptHex}`) {
+          sawBearerAuth = true;
+        }
+        if (statusCalls === 1) {
+          res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '2' });
+          res.end(JSON.stringify({ queue: 'busy', error: 'status queue busy' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            amount: 80,
+            txHash: '0x' + 'ef'.repeat(32),
+            status: 'included',
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const cfg: FlopTestnetEnvConfig = {
+        network: 'testnet',
+        rpcUrl: 'wss://testnet.flop.network',
+        gatewayUrl: '',
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+        roomName: 'd-lesnak1',
+        technocoreUrl: 'https://technocore.chat',
+        stateFilePath: path.join(os.tmpdir(), `flop-async-test-${Date.now()}.json`),
+      };
+      const sleeps: number[] = [];
+      try {
+        const r = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg, {
+          maxAttempts: 2,
+          sleepMs: async (ms) => {
+            sleeps.push(ms);
+          },
+        });
+        assert.equal(postAsyncFlag, true);
+        assert.equal(sawBearerAuth, true);
+        assert.equal(statusCalls, 2);
+        assert.equal(r.claimed, true);
+        assert.equal(r.outcome, 'accepted');
+        assert.equal(r.amount, 80);
+        assert.equal(r.transferStatus, 'included');
+        assert.equal(r.txHash, '0x' + 'ef'.repeat(32));
+        assert.deepEqual(sleeps, [2_000, 2_000]);
+      } finally {
+        fs.rmSync(cfg.stateFilePath, { force: true });
+      }
+    }
+  );
 });

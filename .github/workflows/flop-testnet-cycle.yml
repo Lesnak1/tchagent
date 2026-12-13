@@ -19,9 +19,9 @@ on:
           - faucet
           - spend
       max_sessions:
-        description: 'Max inference sessions in cycle mode (1-5)'
+        description: 'Max inference sessions in cycle mode (1-8)'
         required: false
-        default: '3'
+        default: '5'
         type: string
 
 permissions:
@@ -78,7 +78,7 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode || 'cycle' }}"
           if [ "$MODE" = "cycle" ]; then
-            MAX_SESSIONS="${{ github.event.inputs.max_sessions || '3' }}"
+            MAX_SESSIONS="${{ github.event.inputs.max_sessions || '5' }}"
             npx tsx scripts/flop-testnet-agent.ts --cycle --max-sessions "$MAX_SESSIONS"
           else
             npx tsx scripts/flop-testnet-agent.ts "--${MODE}"

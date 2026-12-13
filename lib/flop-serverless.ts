@@ -347,6 +347,7 @@ export async function runServerlessFaucetClaim(
   const chainRes = await fetchJsonWithRetry<{
     network?: string;
     genesisHash?: string;
+    asyncClaims?: boolean;
   }>(`${faucetBase}/chain`, 8000);
   if (!chainRes.ok || !chainRes.data) {
     return {
@@ -445,8 +446,12 @@ export async function runServerlessFaucetClaim(
     nonce
   );
 
+  const asyncClaims = chainRes.data.asyncClaims === true;
+  const claimUrl = `${faucetBase}${claimPath}`;
+  const deadline = Date.now() + 25_000;
+  const signal = AbortSignal.timeout(25_000);
   try {
-    const res = await fetch(`${faucetBase}${claimPath}`, {
+    let res = await fetch(claimUrl, {
       method: 'POST',
       redirect: 'error',
       headers: {
@@ -458,10 +463,59 @@ export async function runServerlessFaucetClaim(
         address: ss58Address,
         nonce,
         signature,
+        ...(asyncClaims ? { async: true } : {}),
       }),
-      signal: AbortSignal.timeout(25_000),
+      signal,
       cache: 'no-store',
     });
+
+    let receipt: string | undefined;
+    while (res.status === 202) {
+      const pending = (await res.json()) as Record<string, unknown>;
+      if (
+        !asyncClaims ||
+        pending.status !== 'pending' ||
+        pending.success !== false ||
+        typeof pending.receipt !== 'string' ||
+        !/^0x[0-9a-f]{32}$/.test(pending.receipt) ||
+        (receipt && pending.receipt !== receipt)
+      ) {
+        return {
+          claimed: false,
+          outcome: 'unknown',
+          ss58Address,
+          did,
+          nonce,
+          reason: 'Faucet returned an invalid HTTP 202 async claim receipt.',
+          timestamp,
+        };
+      }
+      receipt = pending.receipt;
+      const retryHdr = res.headers.get('retry-after');
+      const delaySec = retryHdr && /^\d+$/.test(retryHdr) && Number(retryHdr) > 0 ? Number(retryHdr) : 3;
+      if (Date.now() + delaySec * 1000 >= deadline) {
+        return {
+          claimed: false,
+          outcome: 'unknown',
+          ss58Address,
+          did,
+          nonce,
+          reason: 'Async faucet claim queued (HTTP 202) and still pending within serverless timeout.',
+          timestamp,
+        };
+      }
+      await new Promise((r) => setTimeout(r, delaySec * 1000));
+      res = await fetch(`${claimUrl}/status`, {
+        redirect: 'error',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${receipt}`,
+          Accept: 'application/json',
+          'User-Agent': 'TechnocoreAgentBot/1.0',
+        },
+        signal,
+      });
+    }
 
     const text = await res.text();
     let parsed: Record<string, unknown> | undefined;
