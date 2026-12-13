@@ -184,12 +184,14 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
-// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): maximize delivered G_n per FLOP
-// with higher-token turns on high-G_n models and tight offer-matched escrows.
-export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 1024;
+// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): 512 tokens on 14B/32B delivers
+// ~17.5k-20k G_n/FLOP while cutting pallet `waitForSettlement` (`gN <= cap * elapsed`) latency in half.
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 512;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
 export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 10.0;
 export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 10n;
+// Miners calibrated below 120 G_n/block require 150-300+ blocks (~8-17 min) to settle a 14B turn.
+export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 
 /**
  * High-G_n, reliable Testnet models prioritized under the Dec 9 delivered-compute voucher rule:
@@ -646,6 +648,10 @@ export function selectDirectSessionOffer(
     avoidMiners?: string[];
     excludeMiners?: string[];
     preferredProvenMiners?: string[];
+    /** Optional on-chain `hwCalibration.benchmarkBurstCaps` map (`miner -> capGflopsPerSec`) for fast-settlement ranking. */
+    minerBurstCaps?: Record<string, bigint>;
+    /** Effective escrow floor (default 1.0 FLOP) so sub-1-FLOP offers tie on cost and rank by highest calibrated speed. */
+    minEffectiveEscrowRaw?: bigint;
   }
 ): {
   miner: string;
@@ -654,10 +660,16 @@ export function selectDirectSessionOffer(
   minEscrowRaw: bigint;
   expiryBlock: bigint;
   indexerUrl?: string;
+  calibratedCap?: bigint;
 } | null {
   const avoidSet = new Set(options.avoidMiners ?? []);
   const excludeSet = new Set(options.excludeMiners ?? []);
   const provenSet = new Set(options.preferredProvenMiners ?? []);
+  const burstCaps = options.minerBurstCaps ?? {};
+  const effectiveFloorRaw =
+    options.minEffectiveEscrowRaw !== undefined && options.minEffectiveEscrowRaw >= 0n
+      ? options.minEffectiveEscrowRaw
+      : flopToRaw(DEFAULT_MIN_TIGHT_ESCROW_FLOP);
   const expiryMarginBlocks =
     options.minExpiryMarginBlocks !== undefined && options.minExpiryMarginBlocks >= 0n
       ? options.minExpiryMarginBlocks
@@ -667,6 +679,9 @@ export function selectDirectSessionOffer(
     endpoint: string;
     model: string;
     minEscrowRaw: bigint;
+    effectiveEscrowRaw: bigint;
+    calibratedCap: bigint;
+    slowCapPenalty: number;
     expiryBlock: bigint;
     indexerUrl?: string;
     capacityHint: number;
@@ -720,18 +735,25 @@ export function selectDirectSessionOffer(
         continue;
       }
 
-      // Prefer high-G_n reliable models (14B -> 32B -> 8B -> 4B) and lowest minEscrow
-      // to maximize delivered G_n per FLOP under the Dec 9 voucher rule.
+      // Prefer high-G_n reliable models (14B -> 32B -> 8B -> 4B), fast calibrated settlement caps,
+      // and lowest effective escrow (>= 1.0 FLOP floor) to maximize G_n/FLOP and session throughput.
       const prefIdx = PREFERRED_HIGH_GN_TESTNET_MODELS.indexOf(lowerModel);
       const capacityHint =
         typeof offer.capacityHint === 'number' && Number.isFinite(offer.capacityHint) && offer.capacityHint > 0
           ? Math.floor(offer.capacityHint)
           : 1;
+      const effectiveEscrowRaw = minEscrowRaw > effectiveFloorRaw ? minEscrowRaw : effectiveFloorRaw;
+      const calibratedCap = burstCaps[offer.miner] ?? 0n;
+      const slowCapPenalty =
+        calibratedCap > 0n && calibratedCap < MIN_FAST_SETTLEMENT_CAP_GFLOPS ? 1 : 0;
       candidates.push({
         miner: offer.miner,
         endpoint: row.endpoint.replace(/\/+$/, ''),
         model: modelSlug,
         minEscrowRaw,
+        effectiveEscrowRaw,
+        calibratedCap,
+        slowCapPenalty,
         expiryBlock,
         indexerUrl: row.indexerUrl,
         capacityHint,
@@ -748,6 +770,11 @@ export function selectDirectSessionOffer(
     if (a.avoidPenalty !== b.avoidPenalty) return a.avoidPenalty - b.avoidPenalty;
     if (a.provenRank !== b.provenRank) return a.provenRank - b.provenRank;
     if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
+    if (a.slowCapPenalty !== b.slowCapPenalty) return a.slowCapPenalty - b.slowCapPenalty;
+    if (a.effectiveEscrowRaw !== b.effectiveEscrowRaw) {
+      return a.effectiveEscrowRaw < b.effectiveEscrowRaw ? -1 : 1;
+    }
+    if (a.calibratedCap !== b.calibratedCap) return a.calibratedCap > b.calibratedCap ? -1 : 1;
     if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
     if (a.capacityHint !== b.capacityHint) return b.capacityHint - a.capacityHint;
     if (a.expiryBlock !== b.expiryBlock) return a.expiryBlock > b.expiryBlock ? -1 : 1;
@@ -763,6 +790,7 @@ export function selectDirectSessionOffer(
     minEscrowRaw: best.minEscrowRaw,
     expiryBlock: best.expiryBlock,
     ...(best.indexerUrl ? { indexerUrl: best.indexerUrl } : {}),
+    ...(best.calibratedCap > 0n ? { calibratedCap: best.calibratedCap } : {}),
   };
 }
 
@@ -2419,7 +2447,7 @@ export type PreflightFeeAbortCode =
   | 'STALE_RPC_REPLICA';
 
 export const DEFAULT_MAX_RPC_HEAD_AGE_MS = 90_000;
-export const DEFAULT_FRESH_RPC_MAX_ATTEMPTS = 6;
+export const DEFAULT_FRESH_RPC_MAX_ATTEMPTS = 10;
 
 export interface RpcNodeFreshnessInput {
   isSyncing: boolean;
@@ -3094,7 +3122,7 @@ export async function connectFreshFlopApi(
     }
 
     if (attempt < maxAttempts) {
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 300));
     }
   }
 
@@ -3152,6 +3180,65 @@ async function readRpcChannelStateSafe(
   } catch {
     return 'error';
   }
+}
+
+async function fetchMinerBurstCaps(
+  atFin: unknown,
+  miners: string[],
+  finalizedBlock: bigint
+): Promise<Record<string, bigint>> {
+  const result: Record<string, bigint> = {};
+  if (miners.length === 0) return result;
+  try {
+    const at = atFin as {
+      query?: {
+        hwCalibration?: {
+          benchmarkBurstCaps?: (miner: string) => Promise<{
+            isSome?: boolean;
+            unwrap?: () => {
+              capGflopsPerSec?: { toString(): string };
+              acceptedAt?: { toString(): string };
+            };
+          }>;
+        };
+      };
+      consts?: { hwCalibration?: { calibrationLeaseBlocks?: { toString(): string } } };
+    };
+    const queryFn = at.query?.hwCalibration?.benchmarkBurstCaps;
+    if (typeof queryFn !== 'function') return result;
+    const leaseRaw = at.consts?.hwCalibration?.calibrationLeaseBlocks?.toString();
+    const lease = leaseRaw && /^\d+$/.test(leaseRaw) ? BigInt(leaseRaw) : 0n;
+    const unique = Array.from(new Set(miners)).slice(0, 45);
+    await withBoundedTimeout(
+      Promise.all(
+        unique.map(async (miner) => {
+          try {
+            const opt = await queryFn(miner);
+            if (!opt?.isSome || typeof opt.unwrap !== 'function') return;
+            const entry = opt.unwrap();
+            const capStr = entry?.capGflopsPerSec?.toString();
+            const accStr = entry?.acceptedAt?.toString();
+            if (!capStr || !/^\d+$/.test(capStr)) return;
+            const cap = BigInt(capStr);
+            if (lease > 0n && accStr && /^\d+$/.test(accStr)) {
+              const acceptedAt = BigInt(accStr);
+              if (finalizedBlock >= acceptedAt + lease) return;
+            }
+            if (cap > 0n) {
+              result[miner] = cap;
+            }
+          } catch {
+            // Skip individual miner calibration lookup failure
+          }
+        })
+      ),
+      8_000,
+      'hwCalibration.benchmarkBurstCaps'
+    );
+  } catch {
+    // Optional fast-settlement optimization; fall back cleanly to default offer ranking
+  }
+  return result;
 }
 
 async function readAccountBalanceSnapshot(
@@ -3398,6 +3485,8 @@ export async function spendTestnetCompute(
     excludeMiners?: string[];
     minBlockNumber?: bigint;
     minFinalizedBlock?: bigint;
+    /** Optional caller-owned fresh RPC connection to reuse across balance checks and sessions. */
+    sharedApi?: FlopApi;
   } = {}
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
@@ -3426,29 +3515,34 @@ export async function spendTestnetCompute(
 
     const maxOpenFeeRaw = flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP);
 
+    const reuseSharedApi = Boolean(options.sharedApi && options.sharedApi.isConnected);
     let api: FlopApi;
-    try {
-      const freshConn = await connectFreshFlopApi(config.rpcUrl, {
-        expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-        timeoutMs: 25_000,
-        maxAttempts: DEFAULT_FRESH_RPC_MAX_ATTEMPTS,
-        minBlockNumber: options.minBlockNumber,
-        minFinalizedBlock: options.minFinalizedBlock,
-      });
-      api = freshConn.api;
-    } catch (err: unknown) {
-      if (err instanceof PreflightFeeAbortError) {
-        return {
-          spent: false,
-          rail: 'direct-compute-channel',
-          details: {
-            abortedBeforeSubmit: true,
-            abortCode: err.code,
-            reason: err.message,
-          },
-        };
+    if (reuseSharedApi && options.sharedApi) {
+      api = options.sharedApi;
+    } else {
+      try {
+        const freshConn = await connectFreshFlopApi(config.rpcUrl, {
+          expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+          timeoutMs: 25_000,
+          maxAttempts: DEFAULT_FRESH_RPC_MAX_ATTEMPTS,
+          minBlockNumber: options.minBlockNumber,
+          minFinalizedBlock: options.minFinalizedBlock,
+        });
+        api = freshConn.api;
+      } catch (err: unknown) {
+        if (err instanceof PreflightFeeAbortError) {
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              abortedBeforeSubmit: true,
+              abortCode: err.code,
+              reason: err.message,
+            },
+          };
+        }
+        throw err;
       }
-      throw err;
     }
 
     try {
@@ -3563,6 +3657,7 @@ export async function spendTestnetCompute(
       let targetEndpoint = explicitMinerUrl;
       let targetModel = options.modelId;
       let activeIndexerUrl = indexerUrl;
+      let selectedCalibratedCap: bigint | undefined;
 
       const recentMiners = Array.from(
         new Set([
@@ -3612,6 +3707,21 @@ export async function spendTestnetCompute(
           }
         }
         const totalOffersInspected = mergedOffers.length;
+        const excludeSetForCaps = new Set(options.excludeMiners ?? []);
+        const candidateMinersForCaps = mergedOffers
+          .map((row) => row?.offer?.miner)
+          .filter(
+            (m): m is string =>
+              typeof m === 'string' &&
+              m.length > 0 &&
+              m !== identity.ss58Address &&
+              !excludeSetForCaps.has(m)
+          );
+        const minerBurstCaps = await fetchMinerBurstCaps(
+          atFin,
+          candidateMinersForCaps,
+          finalizedBlock
+        );
         const selected = selectDirectSessionOffer(mergedOffers, {
           agentAddress: identity.ss58Address,
           maxFlopRaw,
@@ -3622,6 +3732,7 @@ export async function spendTestnetCompute(
           avoidMiners: recentMiners,
           excludeMiners: options.excludeMiners,
           preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
+          minerBurstCaps,
         });
 
         if (!selected) {
@@ -3643,6 +3754,7 @@ export async function spendTestnetCompute(
         targetMiner = selected.miner;
         targetEndpoint = selected.endpoint;
         targetModel = selected.model;
+        selectedCalibratedCap = selected.calibratedCap;
         if (selected.indexerUrl) {
           activeIndexerUrl = selected.indexerUrl;
         }
@@ -3671,8 +3783,12 @@ export async function spendTestnetCompute(
       }
 
       const via = options.via ?? 'offer';
+      const capLabel =
+        selectedCalibratedCap !== undefined && selectedCalibratedCap > 0n
+          ? ` cap=${selectedCalibratedCap.toString()}G/s`
+          : '';
       console.log(
-        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
+        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens}${capLabel} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
       );
 
       let verifiedTurns = 0;
@@ -3941,7 +4057,9 @@ export async function spendTestnetCompute(
         },
       };
     } finally {
-      await api.disconnect();
+      if (!reuseSharedApi) {
+        await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
+      }
     }
   }
 
@@ -4119,7 +4237,7 @@ export async function runAutonomousTestnetCycle(
     ),
     8
   );
-  const cycleDeadlineMs = Date.now() + 10 * 60_000;
+  const cycleDeadlineMs = Date.now() + 12 * 60_000;
   const maxMinerAttempts = Math.min(
     Math.max(
       typeof options.maxMinerAttemptsPerSession === 'number' &&
@@ -4271,34 +4389,117 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
+  const sharedCycleApiRef: { current: FlopApi | null } = { current: null };
+  const disconnectSharedCycleApi = async () => {
+    if (sharedCycleApiRef.current) {
+      const toClose = sharedCycleApiRef.current;
+      sharedCycleApiRef.current = null;
+      await withBoundedTimeout(toClose.disconnect(), 5_000, 'api.disconnect').catch(() => {});
+    }
+  };
+
+  const ensureFreshCycleApi = async (): Promise<{
+    api: FlopApi;
+    bestBlock: bigint;
+    finalizedBlock: bigint;
+  }> => {
+    const existingApi = sharedCycleApiRef.current;
+    if (existingApi && existingApi.isConnected) {
+      try {
+        const [health, bestHash, finHash] = await withBoundedTimeout(
+          Promise.all([
+            existingApi.rpc.system.health().catch(() => null),
+            existingApi.rpc.chain.getBlockHash(),
+            existingApi.rpc.chain.getFinalizedHead(),
+          ]),
+          12_000,
+          'sharedRpc.heads'
+        );
+        const [bestHdr, finHdr, atBest] = await withBoundedTimeout(
+          Promise.all([
+            existingApi.rpc.chain.getHeader(bestHash),
+            existingApi.rpc.chain.getHeader(finHash),
+            existingApi.at(bestHash),
+          ]),
+          12_000,
+          'sharedRpc.headers'
+        );
+        const bestBlock = BigInt(bestHdr.number.toString());
+        const finalizedBlock = BigInt(finHdr.number.toString());
+        const isSyncing = Boolean(
+          (health as { isSyncing?: { isTrue?: boolean } } | null)?.isSyncing?.isTrue === true
+        );
+        let blockTimestampMs: number | undefined;
+        try {
+          const tsQuery = (
+            atBest.query as unknown as {
+              timestamp?: { now?: () => Promise<{ toString(): string }> };
+            }
+          ).timestamp?.now;
+          if (typeof tsQuery === 'function') {
+            const tsCodec = await withBoundedTimeout(tsQuery(), 8_000, 'timestamp.now');
+            const parsedTs = Number(tsCodec.toString());
+            if (Number.isFinite(parsedTs) && parsedTs > 0) {
+              blockTimestampMs = parsedTs;
+            }
+          }
+        } catch {
+          // Optional timestamp check
+        }
+        const check = evaluateRpcNodeFreshness({
+          isSyncing,
+          bestBlock,
+          finalizedBlock,
+          blockTimestampMs,
+          minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+          minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
+        });
+        if (check.fresh) {
+          noteObservedBlocks(bestBlock, finalizedBlock);
+          return { api: existingApi, bestBlock, finalizedBlock };
+        }
+        console.log(
+          `[rpc-freshness] Shared RPC replica became stale (${check.reason ?? 'stale'}); reconnecting...`
+        );
+      } catch {
+        // Drop and reconnect below
+      }
+      await disconnectSharedCycleApi();
+    }
+
+    const freshConn = await connectFreshFlopApi(config.rpcUrl, {
+      expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+      timeoutMs: 25_000,
+      maxAttempts: DEFAULT_FRESH_RPC_MAX_ATTEMPTS,
+      minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+      minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
+    });
+    sharedCycleApiRef.current = freshConn.api;
+    noteObservedBlocks(freshConn.bestBlock, freshConn.finalizedBlock);
+    return {
+      api: freshConn.api,
+      bestBlock: freshConn.bestBlock,
+      finalizedBlock: freshConn.finalizedBlock,
+    };
+  };
+
   const readFreeBalanceRaw = async (): Promise<
     { ok: true; freeRaw: bigint; bestBlock: bigint; finalizedBlock: bigint } | { ok: false; error: string }
   > => {
     try {
-      const freshConn = await connectFreshFlopApi(config.rpcUrl, {
-        expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
-        timeoutMs: 25_000,
-        maxAttempts: DEFAULT_FRESH_RPC_MAX_ATTEMPTS,
-        minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
-        minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
-      });
-      const { api, bestBlock, finalizedBlock } = freshConn;
-      try {
-        const acctCodec = await withBoundedTimeout(
-          api.query.system.account(identity.ss58Address),
-          20_000,
-          'system.account'
-        );
-        const freeRaw = BigInt(
-          (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
-          '0'
-        );
-        noteObservedBlocks(bestBlock, finalizedBlock);
-        return { ok: true, freeRaw, bestBlock, finalizedBlock };
-      } finally {
-        await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
-      }
+      const { api, bestBlock, finalizedBlock } = await ensureFreshCycleApi();
+      const acctCodec = await withBoundedTimeout(
+        api.query.system.account(identity.ss58Address),
+        20_000,
+        'system.account'
+      );
+      const freeRaw = BigInt(
+        (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
+        '0'
+      );
+      return { ok: true, freeRaw, bestBlock, finalizedBlock };
     } catch (err: unknown) {
+      await disconnectSharedCycleApi();
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   };
@@ -4306,157 +4507,165 @@ export async function runAutonomousTestnetCycle(
   // Phase 3: Balance-gated direct ComputeChannel spend (1:1 Agent Vouchers, multi-miner failover)
   const sessions: Array<Record<string, unknown>> = [];
   let spendResult: Record<string, unknown> = { skipped: true };
-  if (options.skipSpend) {
-    spendResult = { skipped: true, reason: 'skipSpend requested' };
-  } else if (activeOpenChannelId) {
-    spendResult = {
-      skipped: true,
-      reason: `Active open channel ${activeOpenChannelId} already in flight; refusing overlap.`,
-    };
-  } else {
-    const feeBufferRaw = flopToRaw(0.35);
-    const maxEscrowPerSession =
-      options.maxAutoEscrowFlop ?? DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
+  try {
+    if (options.skipSpend) {
+      spendResult = { skipped: true, reason: 'skipSpend requested' };
+    } else if (activeOpenChannelId) {
+      spendResult = {
+        skipped: true,
+        reason: `Active open channel ${activeOpenChannelId} already in flight; refusing overlap.`,
+      };
+    } else {
+      const feeBufferRaw = flopToRaw(0.35);
+      const maxEscrowPerSession =
+        options.maxAutoEscrowFlop ?? DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
 
-    for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
-      if (sessionIdx > 1 && Date.now() + 90_000 >= cycleDeadlineMs) {
-        console.log(
-          `[cycle 2/2] Reached 10-minute cycle time budget after ${sessions.length} settled session(s); stopping cleanly before CI timeout.`
-        );
-        break;
-      }
-      const balRes = await readFreeBalanceRaw();
-      if (!balRes.ok) {
-        if (sessions.length === 0) {
-          spendResult = {
-            skipped: true,
-            reason: `RPC balance check temporarily unavailable: ${balRes.error}`,
-          };
-        }
-        break;
-      }
-      const freeRaw = balRes.freeRaw;
-      const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
-      const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
-
-      if (spendableWhole < 1) {
-        if (sessions.length === 0) {
-          spendResult = {
-            skipped: true,
-            reason: `Free balance (${formatFlop(freeRaw)} FLOP) is below minimum fee + session threshold; waiting for next refill.`,
-            freeFlop: formatFlop(freeRaw),
-          };
-        } else {
+      for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
+        if (sessionIdx > 1 && Date.now() + 90_000 >= cycleDeadlineMs) {
           console.log(
-            `[cycle 2/2] Remaining free balance (${formatFlop(freeRaw)} FLOP) is at fee buffer after ${sessions.length} session(s); done.`
+            `[cycle 2/2] Reached 12-minute cycle time budget after ${sessions.length} settled session(s); stopping cleanly before CI timeout.`
           );
+          break;
         }
-        break;
-      }
-
-      let sessionSettled = false;
-      let openedChannelAndFailed = false;
-      let lastAttemptResult: Record<string, unknown> | null = null;
-
-      for (let attempt = 1; attempt <= maxMinerAttempts; attempt++) {
-        console.log(
-          `[cycle 2/2] Session ${sessionIdx}/${maxSessions} (attempt ${attempt}/${maxMinerAttempts}): free=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
-        );
-        const sRes = await spendTestnetCompute(seedHex, config, {
-          autoEscrow: true,
-          maxAutoEscrowFlop: maxEscrowPerSession,
-          maxTokens: options.maxTokens ?? DEFAULT_DIRECT_SESSION_MAX_TOKENS,
-          via: 'offer',
-          extraAvoidMiners: Array.from(avoidMiners),
-          excludeMiners: Array.from(failedMiners),
-          minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
-          minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
-        });
-        lastAttemptResult = sRes as unknown as Record<string, unknown>;
-        if (typeof sRes.details?.observedBestBlock === 'string' && /^\d+$/.test(sRes.details.observedBestBlock)) {
-          noteObservedBlocks(BigInt(sRes.details.observedBestBlock), undefined);
+        const balRes = await readFreeBalanceRaw();
+        if (!balRes.ok) {
+          if (sessions.length === 0) {
+            spendResult = {
+              skipped: true,
+              reason: `RPC balance check temporarily unavailable: ${balRes.error}`,
+            };
+          }
+          break;
         }
-        if (
-          typeof sRes.details?.observedFinalizedBlock === 'string' &&
-          /^\d+$/.test(sRes.details.observedFinalizedBlock)
-        ) {
-          noteObservedBlocks(undefined, BigInt(sRes.details.observedFinalizedBlock));
-        }
+        const freeRaw = balRes.freeRaw;
+        const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
+        const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
 
-        const usedMiner =
-          typeof sRes.details?.miner === 'string' && sRes.details.miner.length > 0
-            ? sRes.details.miner
-            : undefined;
-        if (usedMiner) {
-          avoidMiners.add(usedMiner);
-        }
-
-        if (sRes.spent) {
-          sessionSettled = true;
-          sessions.push(lastAttemptResult);
-          spendResult = lastAttemptResult;
+        if (spendableWhole < 1) {
+          if (sessions.length === 0) {
+            spendResult = {
+              skipped: true,
+              reason: `Free balance (${formatFlop(freeRaw)} FLOP) is below minimum fee + session threshold; waiting for next refill.`,
+              freeFlop: formatFlop(freeRaw),
+            };
+          } else {
+            console.log(
+              `[cycle 2/2] Remaining free balance (${formatFlop(freeRaw)} FLOP) is at fee buffer after ${sessions.length} session(s); done.`
+            );
+          }
           break;
         }
 
-        if (sRes.details?.abortedBeforeSubmit === true) {
-          if (sRes.details?.abortCode === 'OFFER_EXPIRING') {
-            if (usedMiner) {
-              failedMiners.add(usedMiner);
+        let sessionSettled = false;
+        let openedChannelAndFailed = false;
+        let lastAttemptResult: Record<string, unknown> | null = null;
+
+        for (let attempt = 1; attempt <= maxMinerAttempts; attempt++) {
+          console.log(
+            `[cycle 2/2] Session ${sessionIdx}/${maxSessions} (attempt ${attempt}/${maxMinerAttempts}): free=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
+          );
+          const sRes = await spendTestnetCompute(seedHex, config, {
+            autoEscrow: true,
+            maxAutoEscrowFlop: maxEscrowPerSession,
+            maxTokens: options.maxTokens ?? DEFAULT_DIRECT_SESSION_MAX_TOKENS,
+            via: 'offer',
+            extraAvoidMiners: Array.from(avoidMiners),
+            excludeMiners: Array.from(failedMiners),
+            minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+            minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
+            sharedApi:
+              sharedCycleApiRef.current && sharedCycleApiRef.current.isConnected
+                ? sharedCycleApiRef.current
+                : undefined,
+          });
+          lastAttemptResult = sRes as unknown as Record<string, unknown>;
+          if (typeof sRes.details?.observedBestBlock === 'string' && /^\d+$/.test(sRes.details.observedBestBlock)) {
+            noteObservedBlocks(BigInt(sRes.details.observedBestBlock), undefined);
+          }
+          if (
+            typeof sRes.details?.observedFinalizedBlock === 'string' &&
+            /^\d+$/.test(sRes.details.observedFinalizedBlock)
+          ) {
+            noteObservedBlocks(undefined, BigInt(sRes.details.observedFinalizedBlock));
+          }
+
+          const usedMiner =
+            typeof sRes.details?.miner === 'string' && sRes.details.miner.length > 0
+              ? sRes.details.miner
+              : undefined;
+          if (usedMiner) {
+            avoidMiners.add(usedMiner);
+          }
+
+          if (sRes.spent) {
+            sessionSettled = true;
+            sessions.push(lastAttemptResult);
+            spendResult = lastAttemptResult;
+            break;
+          }
+
+          if (sRes.details?.abortedBeforeSubmit === true) {
+            if (sRes.details?.abortCode === 'OFFER_EXPIRING') {
+              if (usedMiner) {
+                failedMiners.add(usedMiner);
+              }
+              console.log(
+                `[cycle 2/2] Pre-submit OfferExpired guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'OFFER_EXPIRING')}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this cycle.'}`
+              );
+              if (attempt < maxMinerAttempts) {
+                await new Promise((r) => setTimeout(r, 2_000));
+              }
+              continue;
             }
             console.log(
-              `[cycle 2/2] Pre-submit OfferExpired guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'OFFER_EXPIRING')}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this cycle.'}`
+              `[cycle 2/2] Pre-submit fee/balance guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'abortedBeforeSubmit')}`
             );
-            if (attempt < maxMinerAttempts) {
-              await new Promise((r) => setTimeout(r, 2_000));
+            if (sessions.length === 0) {
+              spendResult = lastAttemptResult;
             }
-            continue;
+            break;
           }
+
+          if (usedMiner) {
+            failedMiners.add(usedMiner);
+          }
+
+          const openedChannelId =
+            typeof sRes.details?.channelId === 'string' ? sRes.details.channelId : undefined;
+          if (openedChannelId) {
+            // A channel was opened on-chain and did not settle cleanly; stop immediately to avoid overlapping channels.
+            activeOpenChannelId = openedChannelId;
+            openedChannelAndFailed = true;
+            spendResult = lastAttemptResult;
+            console.log(
+              `[cycle 2/2] Session failed after opening channel ${openedChannelId}; stopping to prevent overlap (will auto-refund after timeout if unsettled).`
+            );
+            break;
+          }
+
           console.log(
-            `[cycle 2/2] Pre-submit fee/balance guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'abortedBeforeSubmit')}`
+            `[cycle 2/2] Pre-open attempt ${attempt}/${maxMinerAttempts} failed (${String(sRes.details?.reason ?? 'unknown')}); ${attempt < maxMinerAttempts ? 'failing over to another independent miner...' : 'giving up for this cycle.'}`
           );
-          if (sessions.length === 0) {
+          if (attempt < maxMinerAttempts) {
+            await new Promise((r) => setTimeout(r, 3_000));
+          }
+        }
+
+        if (!sessionSettled) {
+          if (!openedChannelAndFailed && lastAttemptResult && sessions.length === 0) {
             spendResult = lastAttemptResult;
           }
           break;
         }
 
-        if (usedMiner) {
-          failedMiners.add(usedMiner);
+        if (sessionIdx < maxSessions) {
+          console.log('[cycle 2/2] Waiting 10s for settlement finality before checking remaining balance...');
+          await new Promise((r) => setTimeout(r, 10_000));
         }
-
-        const openedChannelId =
-          typeof sRes.details?.channelId === 'string' ? sRes.details.channelId : undefined;
-        if (openedChannelId) {
-          // A channel was opened on-chain and did not settle cleanly; stop immediately to avoid overlapping channels.
-          activeOpenChannelId = openedChannelId;
-          openedChannelAndFailed = true;
-          spendResult = lastAttemptResult;
-          console.log(
-            `[cycle 2/2] Session failed after opening channel ${openedChannelId}; stopping to prevent overlap (will auto-refund after timeout if unsettled).`
-          );
-          break;
-        }
-
-        console.log(
-          `[cycle 2/2] Pre-open attempt ${attempt}/${maxMinerAttempts} failed (${String(sRes.details?.reason ?? 'unknown')}); ${attempt < maxMinerAttempts ? 'failing over to another independent miner...' : 'giving up for this cycle.'}`
-        );
-        if (attempt < maxMinerAttempts) {
-          await new Promise((r) => setTimeout(r, 3_000));
-        }
-      }
-
-      if (!sessionSettled) {
-        if (!openedChannelAndFailed && lastAttemptResult && sessions.length === 0) {
-          spendResult = lastAttemptResult;
-        }
-        break;
-      }
-
-      if (sessionIdx < maxSessions) {
-        console.log('[cycle 2/2] Waiting 10s for settlement finality before checking remaining balance...');
-        await new Promise((r) => setTimeout(r, 10_000));
       }
     }
+  } finally {
+    await disconnectSharedCycleApi();
   }
 
   await new Promise((r) => setTimeout(r, 900));

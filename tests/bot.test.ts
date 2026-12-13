@@ -37,11 +37,13 @@ import {
 import {
   type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
+  DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
   DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
+  MIN_FAST_SETTLEMENT_CAP_GFLOPS,
   PreflightFeeAbortError,
   buildOrganicAgentTask,
   buildTestnetIndexerCandidates,
@@ -1619,4 +1621,58 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
     }),
   });
   assert.equal(resTimedout.outcome, 'timedout');
+});
+
+test('settlement throughput tuning: 512-token default and on-chain burst-cap fast-miner ranking', () => {
+  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 512);
+  assert.equal(MIN_FAST_SETTLEMENT_CAP_GFLOPS, 120n);
+
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const slowDustMiner = '5SlowDustMiner1111111111111111111111111111111111';
+  const medTightMiner = '5MedTightMiner1111111111111111111111111111111111';
+  const fastTightMiner = '5FastTightMiner111111111111111111111111111111111';
+  const fastExpensiveMiner = '5FastExpensive1111111111111111111111111111111111';
+
+  const offers: IndexerSessionOfferRow[] = [
+    makeOffer({ miner: slowDustMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 0.01 }),
+    makeOffer({ miner: medTightMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 0.45 }),
+    makeOffer({ miner: fastTightMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0 }),
+    makeOffer({ miner: fastExpensiveMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 6.5 }),
+  ];
+
+  // 1. Sub-1-FLOP offers tie at 1.0 FLOP effective escrow; highest calibratedCap wins (450G/s > 200G/s > 60G/s)
+  //    while still strictly beating expensive 6.5 FLOP offer (even if cap is higher).
+  const pick1 = selectDirectSessionOffer(offers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    minerBurstCaps: {
+      [slowDustMiner]: 60n,
+      [medTightMiner]: 200n,
+      [fastTightMiner]: 450n,
+      [fastExpensiveMiner]: 900n,
+    },
+  });
+  assert.equal(pick1?.miner, fastTightMiner);
+  assert.equal(pick1?.calibratedCap, 450n);
+
+  // 2. Slow miner (< 120 G/s) is deprioritized behind a fast 1.5 FLOP miner to avoid 17m+ waitForSettlement traps
+  const fastSlightlyHigher = '5Fast15Flop1111111111111111111111111111111111111';
+  const pick2 = selectDirectSessionOffer(
+    [
+      makeOffer({ miner: slowDustMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 0.01 }),
+      makeOffer({ miner: fastSlightlyHigher, model: 'qwen/qwen3-14b', minEscrowFlop: 1.5 }),
+    ],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10),
+      minExpiryBlock: 586000n,
+      minerBurstCaps: {
+        [slowDustMiner]: 60n,
+        [fastSlightlyHigher]: 400n,
+      },
+    }
+  );
+  assert.equal(pick2?.miner, fastSlightlyHigher);
+  assert.equal(pick2?.calibratedCap, 400n);
 });
