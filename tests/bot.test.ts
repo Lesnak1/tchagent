@@ -65,6 +65,7 @@ import {
   isAgentFaucetReady,
   isAmbiguousSettlementError,
   isSdkFeeMultiplierExceededError,
+  probeIndexerSdkModelHashFilter,
   reconcileAmbiguousChannelSettlement,
   sanitizeFaucetError,
   selectDirectSessionOffer,
@@ -1732,4 +1733,43 @@ test('settlement throughput tuning: 768-token default, adaptive balance escrow, 
   });
   assert.equal(cap1000.ok, true);
   if (cap1000.ok) assert.equal(cap1000.escrowFlop, 25.0);
+});
+
+test('indexer SDK filter probe: detects broken ?model=0x hash filtering vs compatible indexers', async () => {
+  let returnEmptyOnModelFilter = true;
+  await withMockServer(
+    (req, res) => {
+      const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+      if (parsed.pathname === '/api/session-offers') {
+        const hasHexModel = (parsed.searchParams.get('model') || '').startsWith('0x');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (hasHexModel && returnEmptyOnModelFilter) {
+          res.end(JSON.stringify({ data: [] }));
+        } else {
+          res.end(JSON.stringify({ data: [{ offer: { miner: '5TestMiner' } }] }));
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const broken = await probeIndexerSdkModelHashFilter(baseUrl, {
+        miner: '5TestMiner',
+        modelHash: '0x' + '4f'.repeat(32),
+      });
+      assert.equal(broken.compatible, false);
+      assert.equal(broken.status, 200);
+      assert.equal(broken.matchedCount, 0);
+
+      returnEmptyOnModelFilter = false;
+      const healthy = await probeIndexerSdkModelHashFilter(baseUrl, {
+        miner: '5TestMiner',
+        modelHash: '0x' + '4f'.repeat(32),
+      });
+      assert.equal(healthy.compatible, true);
+      assert.equal(healthy.status, 200);
+      assert.equal(healthy.matchedCount, 1);
+    }
+  );
 });

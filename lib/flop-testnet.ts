@@ -624,6 +624,43 @@ export async function fetchIndexerSessionOffers(
   return { ok: false, status: 503, offers: [], error: 'HTTP 503' };
 }
 
+/**
+ * Verifies that an indexer honors `@flop-labs/sdk`'s `?miner=<ss58>&model=<0xModelHash>` query
+ * filter (`verifiedDirectOffers`). Indexers that fail hex `modelHash` filtering return HTTP 200
+ * with 0 rows for their own live offers, causing every `runDirectSession()` call against them to miss.
+ */
+export async function probeIndexerSdkModelHashFilter(
+  indexerUrl: string,
+  sampleOffer: { miner: string; modelHash: string }
+): Promise<{ compatible: boolean; status: number; matchedCount: number; error?: string }> {
+  const base = indexerUrl.replace(/\/+$/, '');
+  const params = new URLSearchParams({
+    miner: sampleOffer.miner,
+    model: sampleOffer.modelHash,
+    limit: '5',
+  });
+  try {
+    const res = await fetch(`${base}/api/session-offers?${params.toString()}`, {
+      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
+      signal: AbortSignal.timeout(5_000),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      return { compatible: false, status: res.status, matchedCount: 0, error: `HTTP ${res.status}` };
+    }
+    const body = (await res.json()) as { data?: unknown[] };
+    const matchedCount = Array.isArray(body.data) ? body.data.length : 0;
+    return { compatible: matchedCount > 0, status: res.status, matchedCount };
+  } catch (err: unknown) {
+    return {
+      compatible: false,
+      status: 0,
+      matchedCount: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function isValidDirectEndpoint(endpoint: unknown): endpoint is string {
   if (typeof endpoint !== 'string' || !endpoint.trim()) return false;
   try {
@@ -3766,20 +3803,49 @@ export async function spendTestnetCompute(
         const indexerErrors: string[] = [];
         const minOfferQueryBlock = liveRefBlock + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS;
 
-        // Fetch all candidate indexers in parallel so slow primaries never hide faster/cheaper high-G_n offers.
+        // Fetch all candidate indexers in parallel and probe SDK `?miner=&model=0x...` compatibility
+        // so indexers with broken hex model-hash filtering (e.g. returning 0 rows to SDK) never stall failovers.
         const offerResults = await Promise.all(
-          indexerCandidates.map(async (candidateIndexer) => ({
-            indexerUrl: candidateIndexer,
-            res: await fetchIndexerSessionOffers(candidateIndexer, {
+          indexerCandidates.map(async (candidateIndexer) => {
+            const res = await fetchIndexerSessionOffers(candidateIndexer, {
               minExpiryBlock: minOfferQueryBlock,
-            }),
-          }))
+            });
+            let sdkFilterBroken = false;
+            if (res.ok && res.offers.length > 0) {
+              const sample = res.offers.find(
+                (row) =>
+                  row?.offer &&
+                  !row.offer.forward &&
+                  typeof row.offer.miner === 'string' &&
+                  row.offer.miner.length > 0 &&
+                  typeof row.offer.modelHash === 'string' &&
+                  row.offer.modelHash.startsWith('0x')
+              );
+              if (sample) {
+                const probe = await probeIndexerSdkModelHashFilter(candidateIndexer, {
+                  miner: sample.offer.miner,
+                  modelHash: sample.offer.modelHash,
+                });
+                if (!probe.compatible && probe.status === 200 && probe.matchedCount === 0) {
+                  sdkFilterBroken = true;
+                }
+              }
+            }
+            return { indexerUrl: candidateIndexer, res, sdkFilterBroken };
+          })
         );
 
         const mergedOffers: IndexerSessionOfferRow[] = [];
         for (const item of offerResults) {
           if (!item.res.ok) {
             indexerErrors.push(`${item.indexerUrl}: ${item.res.error ?? `HTTP ${item.res.status}`}`);
+            continue;
+          }
+          if (item.sdkFilterBroken) {
+            console.log(
+              `[direct-channel] Skipping SDK-incompatible indexer ${item.indexerUrl} (returned 0 rows for ?miner=&model=0x... filter probe).`
+            );
+            indexerErrors.push(`${item.indexerUrl}: SDK ?model=0x filter returned 0 rows`);
             continue;
           }
           for (const row of item.res.offers) {
