@@ -1773,3 +1773,30 @@ test('indexer SDK filter probe: detects broken ?model=0x hash filtering vs compa
     }
   );
 });
+
+test('organic task diversity: stateless calls rotate across 18 topics with live telemetry and zero prompt bloat', () => {
+  const seenTopics = new Set<string>();
+  const seenIds = new Set<string>();
+  const seenPrompts = new Set<string>();
+
+  for (let i = 0; i < 24; i++) {
+    const task = buildOrganicAgentTask(undefined, {
+      blockNumber: 1_365_000n + BigInt(i * 17),
+      feeMultiplierX: 12.5 + i * 0.25,
+      escrowFlop: 2.5,
+      modelId: 'qwen/qwen3-14b',
+      calibratedCapGflops: 233_615n,
+      offersInspected: 42,
+    });
+    seenTopics.add(task.topic);
+    seenIds.add(task.id);
+    seenPrompts.add(task.turns[0]);
+    assert.ok(task.turns[0].includes('#1365'), 'Expected live block context in prompt');
+    assert.ok(task.turns[0].includes('qwen/qwen3-14b'), 'Expected live model context in prompt');
+    assert.ok(task.turns[0].length < 900, `Prompt should remain concise (got ${task.turns[0].length} chars)`);
+  }
+
+  assert.ok(seenTopics.size >= 6, `Expected diverse stateless topics, got ${seenTopics.size}`);
+  assert.equal(seenIds.size, 24, 'Each stateless session must receive a unique task id');
+  assert.equal(seenPrompts.size, 24, 'Each stateless session must produce a distinct prompt');
+});

@@ -173,6 +173,15 @@ export interface OrganicTaskSpec {
   turns: [string, string];
 }
 
+export interface OrganicTaskLiveContext {
+  blockNumber?: bigint | number;
+  feeMultiplierX?: number;
+  escrowFlop?: number;
+  modelId?: string;
+  calibratedCapGflops?: bigint;
+  offersInspected?: number;
+}
+
 export const FLOP_TESTNET_GENESIS_HASH = D10_FAUCET_GENESIS_HASH;
 export const FLOP_TESTNET_EXPLORER_URL = 'https://testnet.flopscan.io';
 export const FLOP_TESTNET_INDEXER_URL = 'https://flopmesh.com';
@@ -975,117 +984,228 @@ export async function httpGetNoSecFetch(
   });
 }
 
-export function buildOrganicAgentTask(seedIndex?: number): OrganicTaskSpec {
-  const daySeed = new Date().toISOString().slice(0, 10);
-  const tasks: OrganicTaskSpec[] = [
+export function buildOrganicAgentTask(
+  seedIndex?: number,
+  liveContext?: OrganicTaskLiveContext
+): OrganicTaskSpec {
+  const now = new Date();
+  const daySeed = now.toISOString().slice(0, 10);
+  const utcSlot = now.toISOString().slice(11, 16);
+  const deterministic = typeof seedIndex === 'number' && Number.isFinite(seedIndex);
+  const entropyTag = deterministic
+    ? `d${Math.abs(Math.floor(seedIndex))}`
+    : crypto.randomBytes(3).toString('hex');
+
+  const blockLabel =
+    liveContext?.blockNumber !== undefined ? `#${liveContext.blockNumber.toString()}` : undefined;
+  const feeLabel =
+    typeof liveContext?.feeMultiplierX === 'number' && Number.isFinite(liveContext.feeMultiplierX)
+      ? `${liveContext.feeMultiplierX.toFixed(2)}x`
+      : undefined;
+  const escrowLabel =
+    typeof liveContext?.escrowFlop === 'number' && Number.isFinite(liveContext.escrowFlop)
+      ? `${liveContext.escrowFlop} FLOP`
+      : '2.5 FLOP';
+  const modelLabel = liveContext?.modelId?.trim() || 'qwen/qwen3-14b';
+  const capLabel =
+    liveContext?.calibratedCapGflops !== undefined && liveContext.calibratedCapGflops > 0n
+      ? `${liveContext.calibratedCapGflops.toString()} G/s`
+      : undefined;
+
+  const liveNotes: string[] = [];
+  if (blockLabel) liveNotes.push(`block ${blockLabel}`);
+  if (feeLabel) liveNotes.push(`fee multiplier ${feeLabel}`);
+  if (liveContext?.escrowFlop !== undefined) liveNotes.push(`escrow ${escrowLabel}`);
+  if (capLabel) liveNotes.push(`miner cap ${capLabel}`);
+  if (typeof liveContext?.offersInspected === 'number' && liveContext.offersInspected > 0) {
+    liveNotes.push(`${liveContext.offersInspected} live offers`);
+  }
+  const telemetryClause =
+    liveNotes.length > 0
+      ? ` Use live session context (${liveNotes.join(', ')} on ${modelLabel} at ${utcSlot} UTC) where numerical examples apply.`
+      : '';
+
+  const lenses = [
+    'Structure the response with a concise comparison table, one worked calculation, and 3 concrete engineering takeaways.',
+    'Frame the answer as a brief production architecture memo with clear trade-offs and edge-case mitigations.',
+    'Include an explicit failure-mode matrix, root-cause signals, and an actionable mitigation checklist.',
+    'Present a step-by-step quantitative derivation followed by practical pitfalls observed in live deployments.',
+    'Write a crisp technical review comparing design options, operational telemetry to monitor, and invariants to assert in tests.',
+    'Provide a decision tree for engineers on call, covering detection criteria, safe fallback behavior, and verification steps.',
+  ];
+
+  const tasks: Array<{
+    slug: string;
+    topic: string;
+    systemPrompt: string;
+    turn1: string;
+    turn2: string;
+  }> = [
     {
-      id: `substrate-invariants-${daySeed}`,
+      slug: 'substrate-invariants',
       topic: 'Substrate pallet escrow invariants',
       systemPrompt:
-        'You are a careful senior systems engineer analyzing state-transition invariants. Return thorough, structured markdown with detailed tables, step-by-step numerical derivations, and concrete failure-mode checklists.',
-      turns: [
-        `[${daySeed}] Compare four payment-channel settlement paths (cooperative close, force_settle + finalize, open timeout, and expire_force_open) in a compact markdown table with columns: trigger condition, finality deadline, funds recipient, and replay/nonce guard. Then compute the net fee overhead for a 10 FLOP escrow settled in 1 turn vs 3 turns assuming 0.055 FLOP per extrinsic.`,
-        'Now write a minimal checklist of invariant assertions an automated integration test should check after force_settle followed by finalize.',
-      ],
+        'You are a careful senior systems engineer analyzing state-transition invariants in Substrate payment channels.',
+      turn1: `Compare four payment-channel settlement paths (cooperative close, force_settle + finalize, open timeout, and expire_force_open) across trigger condition, finality deadline, funds recipient, and replay/nonce guard. Compute net fee overhead for an ${escrowLabel} escrow settled in 1 turn vs 3 turns assuming ${feeLabel ? `live multiplier ${feeLabel}` : '0.055 FLOP per extrinsic'}.`,
+      turn2: 'Write a minimal checklist of invariant assertions an automated integration test should check after force_settle followed by finalize.',
     },
     {
-      id: `distributed-idempotency-${daySeed}`,
+      slug: 'distributed-idempotency',
       topic: 'Idempotent API reconciliation after network timeouts',
       systemPrompt:
-        'You are a principal reliability engineer designing idempotent payment clients. Provide thorough failure matrices, explicit state machines, and concrete retry/reconciliation algorithms.',
-      turns: [
-        `[${daySeed}] Given 4 HTTP failure classes (429 rate_limit with Retry-After=3600, 503 faucet_busy with Retry-After=1, 502 Bad Gateway HTML, and client socket timeout after 25s), build a structured decision table classifying each as definitive refusal vs ambiguous unknown, safe retry rule, and reconciliation query before retrying.`,
-        'Give a compact state machine (states + allowed transitions) for recovering cleanly from an unknown transaction outcome.',
-      ],
+        'You are a principal reliability engineer designing idempotent payment and queue clients.',
+      turn1: 'Given four HTTP failure classes (429 rate_limit with Retry-After=3600, 503 queue_busy with Retry-After=30, 502 Bad Gateway HTML, and client socket timeout after 25s), classify each as definitive refusal vs ambiguous unknown, safe retry rule, and reconciliation query before retrying.',
+      turn2: 'Give a compact state machine (states and allowed transitions) for recovering cleanly from an unknown transaction outcome.',
     },
     {
-      id: `ed25519-multicodec-${daySeed}`,
+      slug: 'ed25519-multicodec',
       topic: 'Ed25519 did:key verification and canonical signing',
       systemPrompt:
-        'You are a cryptography engineer reviewing message authentication protocols. Give complete byte layouts, worked encoding examples, attack scenarios, and concrete test vectors.',
-      turns: [
-        `[${daySeed}] Compare W3C did:key (Ed25519 multicodec 0xed01 + base58btc) and Substrate SS58 (prefix 42 + 32-byte pubkey + 2-byte blake2b512 checksum) in a structured comparison table (byte length, prefix bytes, checksum algorithm, failure modes). Explain why domain-separated payloads ("<ns>|<genesis>|<addr>|<nonce>") block cross-chain replay.`,
-        'List 4 concrete unit tests that verify signature rejection on tampered delimiters, replayed nonces, and trailing padding.',
-      ],
+        'You are a cryptography engineer reviewing message authentication protocols and key encoding.',
+      turn1: 'Compare W3C did:key (Ed25519 multicodec 0xed01 + base58btc) and Substrate SS58 (prefix 42 + 32-byte pubkey + 2-byte blake2b512 checksum) on byte length, prefix bytes, checksum algorithm, and encoding pitfalls. Explain why domain-separated payloads block cross-chain replay.',
+      turn2: 'List 4 concrete unit tests that verify signature rejection on tampered delimiters, replayed nonces, and trailing padding.',
     },
     {
-      id: `poui-microstructure-${daySeed}`,
+      slug: 'poui-microstructure',
       topic: 'Verifiable decentralized inference economics',
       systemPrompt:
-        'You are a protocol economist evaluating Proof-of-Useful-Inference compute markets. Include complete quantitative comparisons, sensitivity tables, and explicit edge-case formulas.',
-      turns: [
-        `[${daySeed}] Compare 3 inference pricing models (legacy escrow-capped pricing, fixed per-G_n spot pricing, and forward capacity leases) in a comparison table covering predictable agent cost, miner utilization incentives, and self-mining resistance. Calculate effective cost per 1,000 G_n when BasePerTurn=0.05 FLOP and pricePerGn=0.001 FLOP across 1,000 vs 5,000 G_n turns.`,
-        'Summarize two quantitative metrics a dashboard should track to spot latency degradation before slash thresholds trigger.',
-      ],
+        'You are a protocol economist evaluating Proof-of-Useful-Inference compute markets.',
+      turn1: `Compare three inference pricing models (escrow-capped pricing, fixed per-G_n spot pricing, and forward capacity leases) on predictable agent cost, miner utilization incentives, and self-mining resistance. Estimate effective unit cost across 15,000 vs 30,000 G_n turns for an ${escrowLabel} budget.`,
+      turn2: 'Summarize two quantitative metrics a dashboard should track to spot latency degradation before slash thresholds trigger.',
     },
     {
-      id: `finality-lag-safety-${daySeed}`,
-      topic: 'Finality lag and mortal transaction eras',
+      slug: 'finality-lag-safety',
+      topic: 'Finality lag and stale RPC replica detection',
       systemPrompt:
-        'You are a blockchain infrastructure engineer analyzing Substrate transaction lifecycles. Be structured and quantitative.',
-      turns: [
-        `[${daySeed}] Analyze 4 Substrate RPC edge cases (64-block mortal era with 35-block finality lag, dropped mempool tx, usurped nonce, and best-block vs finalized-block channel reads) in a markdown table with impact, detection signal, and exact client recovery action.`,
-        'List three defensive pre-flight checks a wallet submitter should perform before signing an escrow-locking extrinsic.',
-      ],
+        'You are a blockchain infrastructure engineer analyzing Substrate RPC pools and transaction lifecycles.',
+      turn1: 'Analyze four Substrate RPC edge cases (load-balanced syncing replica behind head, 64-block mortal era under finality lag, dropped mempool tx, and best-block vs finalized-block reads) with impact, detection signal, and exact client recovery action.',
+      turn2: 'List three defensive pre-flight checks a wallet submitter should perform before signing an escrow-locking extrinsic.',
     },
     {
-      id: `merkle-transcript-commitments-${daySeed}`,
+      slug: 'merkle-transcript-commitments',
       topic: 'Merkle transcript commitments for multi-turn inference',
       systemPrompt:
-        'You are a protocol security engineer reviewing off-chain execution receipts. Provide structured analysis.',
-      turns: [
-        `[${daySeed}] Compare linear hash chains vs binary Merkle transcript roots for 1-turn, 4-turn, and 16-turn verifiable inference sessions (proof size, omission resistance, reordering resistance, and partial dispute cost) in a comparison table, followed by a 3-step receipt verification summary.`,
-        'Describe one edge case where an agent should refuse to sign a turn acknowledgement even after receiving valid text output.',
-      ],
+        'You are a protocol security engineer reviewing off-chain execution receipts and dispute proofs.',
+      turn1: 'Compare linear hash chains vs binary Merkle transcript roots for 1-turn, 4-turn, and 16-turn verifiable inference sessions across proof size, omission resistance, reordering resistance, and partial dispute cost.',
+      turn2: 'Describe one edge case where an agent should refuse to sign a turn acknowledgement even after receiving valid text output.',
     },
     {
-      id: `tee-calibration-leases-${daySeed}`,
+      slug: 'tee-calibration-leases',
       topic: 'Hardware calibration leases and burst caps',
       systemPrompt:
-        'You are a distributed GPU scheduling engineer reviewing capacity leases. Include clear capacity calculations.',
-      turns: [
-        `[${daySeed}] Compare 4 GPU miner tiers (1.7B, 4B, 8B, and 14B models) on memory bandwidth, single-turn latency budget under a 60s timeout, capacityHint slot concurrency, and G_n compute density per 256-token turn in a structured table, plus a brief routing recommendation.`,
-        'Explain how a client should handle a miner whose live calibration cap drops mid-session.',
-      ],
+        'You are a distributed GPU scheduling engineer reviewing capacity leases and settlement pacing.',
+      turn1: `Compare four GPU serving tiers (4B, 8B, 14B, and 32B-FP8 models) on memory bandwidth, single-turn latency budget under a 60s timeout, calibrated burst cap pacing, and compute density per 768-token turn.`,
+      turn2: 'Explain how a client should handle a miner whose live calibration cap drops mid-session.',
     },
     {
-      id: `da-evidence-retention-${daySeed}`,
+      slug: 'da-evidence-retention',
       topic: 'Data availability retention classes for auditability',
       systemPrompt:
         'You are a storage protocol engineer analyzing short-lived dispute data availability.',
-      turns: [
-        `[${daySeed}] Contrast ephemeral, challenge-window, and long-term data availability commitments for inference dispute resolution in a structured table (retention window, on-chain bytes pinned, storage cost profile, and challenger failure mode), then summarize the minimum on-chain fields required to verify retrieval.`,
-        'Outline a concise verification flow for a challenger checking whether published transcript bytes match the settled root.',
-      ],
+      turn1: 'Contrast ephemeral, challenge-window, and long-term data availability commitments for inference dispute resolution across retention window, on-chain bytes pinned, storage cost profile, and challenger failure mode.',
+      turn2: 'Outline a concise verification flow for a challenger checking whether published transcript bytes match the settled root.',
     },
     {
-      id: `rate-limiting-backpressure-${daySeed}`,
-      topic: 'Queue backpressure and anti-bot faucet pacing',
+      slug: 'rate-limiting-backpressure',
+      topic: 'Queue backpressure and fair public API admission',
       systemPrompt:
-        'You are a backend SRE designing fair public API queues under adversarial traffic.',
-      turns: [
-        `[${daySeed}] Compare 4 faucet admission controls (per-IP WAF rate limit, shared rolling daily cap, dual new/active-wallet queues, and on-chain 24h cooldown verification) in a comparison table covering Sybil resistance, legitimate user UX, and optimal client retry cadence.`,
-        'Provide a compact policy for jittered retry intervals and circuit breaking in autonomous CLI agents.',
-      ],
+        'You are a backend SRE designing fair public API queues under bursty traffic.',
+      turn1: 'Compare four API admission controls (per-IP WAF rate limit, shared rolling daily cap, async 202 receipt queues, and on-chain 24h cooldown verification) across Sybil resistance, user UX, and optimal client retry cadence.',
+      turn2: 'Provide a compact policy for jittered retry intervals and circuit breaking in autonomous CLI agents.',
     },
     {
-      id: `multi-operator-routing-${daySeed}`,
-      topic: 'Multi-operator routing and single-slot contention',
+      slug: 'multi-operator-routing',
+      topic: 'Multi-operator routing and offer-nonce contention',
       systemPrompt:
         'You are a distributed systems architect optimizing client routing across heterogeneous compute nodes.',
-      turns: [
-        `[${daySeed}] Evaluate 4 client routing heuristics (lowest minEscrow, highest capacityHint, longest expiry headroom, and round-robin across recent independent miners) in a markdown table showing contention risk, timeout risk, and failover behavior when a node drops pre-open.`,
-        'Describe two telemetry signals a client can read from public chain history to avoid overloaded endpoints.',
-      ],
+      turn1: 'Evaluate four client routing heuristics (lowest minEscrow, highest calibrated burst cap, on-chain unused-nonce pre-filtering, and round-robin across independent operators) on contention risk, timeout risk, and failover behavior.',
+      turn2: 'Describe two telemetry signals a client can read from public chain history to avoid overloaded endpoints.',
+    },
+    {
+      slug: 'kv-cache-batching',
+      topic: 'LLM KV-cache memory sizing and continuous batching',
+      systemPrompt:
+        'You are an ML inference systems engineer optimizing transformer serving engines on modern GPUs.',
+      turn1: `Calculate approximate KV-cache VRAM footprint for a 14B parameter grouped-query-attention transformer serving concurrent 2,048-token contexts in BF16 vs FP8, and explain how paged attention reduces memory fragmentation under mixed prefill/decode workloads.`,
+      turn2: 'List three concrete metrics (TTFT, TPOT, preemption rate) that signal a serving batch size is set too aggressively.',
+    },
+    {
+      slug: 'postgres-mvcc-indexing',
+      topic: 'PostgreSQL MVCC bloat and high-write time-series indexing',
+      systemPrompt:
+        'You are a database internals engineer tuning high-throughput relational indexers.',
+      turn1: 'Compare B-tree, BRIN, and hash indexes for an append-heavy blockchain event indexer handling 3M+ rows with frequent status updates (open -> settled/timedout), covering write amplification, autovacuum pressure, and point-lookup latency.',
+      turn2: 'Explain how HOT (Heap-Only Tuple) updates work and what schema mistake silently disables them.',
+    },
+    {
+      slug: 'websocket-resilience',
+      topic: 'WebSocket connection pooling and heartbeat recovery',
+      systemPrompt:
+        'You are a network systems engineer hardening long-lived WebSocket clients behind reverse proxies.',
+      turn1: 'Analyze half-open TCP sockets, proxy idle-timeout drops, and stale-replica pinning behind Cloudflare WebSocket pools. Compare reconnect-per-call vs health-checked shared connections with bounded RPC timeouts.',
+      turn2: 'Specify exact timeout and disconnect cleanup invariants to prevent leaked event listeners in Node.js.',
+    },
+    {
+      slug: 'rust-async-cancellation',
+      topic: 'Rust async cancellation safety in consensus and networking',
+      systemPrompt:
+        'You are a systems Rust engineer auditing Tokio-based networking and state machines.',
+      turn1: 'Explain why `tokio::select!` breaks cancellation safety for non-idempotent I/O futures, contrast `AsyncReadExt::read` vs buffered framing, and show how to design a cancel-safe RPC request pipeline.',
+      turn2: 'Give three code-review red flags that indicate a dropped future can corrupt shared channel state.',
+    },
+    {
+      slug: 'typescript-boundary-validation',
+      topic: 'Runtime schema validation at untrusted API boundaries',
+      systemPrompt:
+        'You are a staff TypeScript security engineer hardening financial and RPC client libraries.',
+      turn1: 'Compare manual narrowing, JSON Schema, and strict structural parsers for validating untrusted indexer offers (BigInt strings, hex hashes, URLs, and numeric bounds) so malformed payloads never trigger NaN arithmetic or unintended transfers.',
+      turn2: 'List four concrete fuzz-test inputs every decimal-to-BigInt currency parser should reject cleanly.',
+    },
+    {
+      slug: 'consensus-split-brain',
+      topic: 'Finality gadgets, fork choice, and safe-mode freezes',
+      systemPrompt:
+        'You are a consensus protocol researcher analyzing BFT finality lag and liveness trade-offs.',
+      turn1: 'Compare longest-chain fork choice paired with a BFT finality gadget (e.g., BABE + GRANDPA/Aleph) when finality lags 30 vs 120 blocks. Explain why settlement channels should read finalized state rather than best-block state.',
+      turn2: 'Describe how foreign-chain HTLC timeout margins must expand when local finality enters safe mode.',
+    },
+    {
+      slug: 'auction-fee-markets',
+      topic: 'Dynamic fee multipliers and priority congestion control',
+      systemPrompt:
+        'You are a mechanism-design engineer analyzing blockchain transaction fee markets.',
+      turn1: `Analyze exponential dynamic fee multipliers (like Substrate nextFeeMultiplier oscillating between 1x and 100x, currently ${feeLabel ?? '10x'}) versus EIP-1559 base fees on fee predictability, spike damping, and client fee-guard design.`,
+      turn2: 'Derive a safe pre-submission profitability rule for recovery transactions whose fixed cost can exceed the recovered escrow.',
+    },
+    {
+      slug: 'cloud-ci-stateless-workers',
+      topic: 'Stateless cron orchestration and concurrency locking',
+      systemPrompt:
+        'You are a DevOps and distributed-cron engineer designing zero-overlap autonomous workflows.',
+      turn1: 'Compare stateful VM daemons vs stateless ephemeral CI runners with concurrency groups and on-chain state reconstruction. Detail how to avoid overlapping financial transactions when a job exceeds its trigger interval.',
+      turn2: 'Explain why deriving cooldowns and blacklists from finalized chain state beats relying on local JSON caches.',
     },
   ];
 
-  const idx =
-    typeof seedIndex === 'number' && Number.isFinite(seedIndex)
-      ? Math.abs(Math.floor(seedIndex)) % tasks.length
-      : Math.floor(Date.now() / 86_400_000) % tasks.length;
+  const idx = deterministic
+    ? Math.abs(Math.floor(seedIndex)) % tasks.length
+    : crypto.randomInt(0, tasks.length);
+  const lensIdx = deterministic
+    ? Math.abs(Math.floor(seedIndex)) % lenses.length
+    : crypto.randomInt(0, lenses.length);
 
-  return tasks[idx] ?? tasks[0];
+  const chosen = tasks[idx] ?? tasks[0];
+  const lens = lenses[lensIdx] ?? lenses[0];
+
+  return {
+    id: `${chosen.slug}-${daySeed}-${entropyTag}`,
+    topic: chosen.topic,
+    systemPrompt: `${chosen.systemPrompt} ${lens}`,
+    turns: [
+      `${chosen.turn1}${telemetryClause}`,
+      chosen.turn2,
+    ],
+  };
 }
 
 export async function probeTestnetHealth(
@@ -3608,9 +3728,7 @@ export async function spendTestnetCompute(
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
   const state = loadLocalAgentState(config.stateFilePath);
-  const dayOffset = Math.floor(Date.now() / 86_400_000);
-  const sessionOffset = state.completedSessions?.length ?? 0;
-  const taskSpec = buildOrganicAgentTask(dayOffset + sessionOffset);
+  const taskSpec = buildOrganicAgentTask();
 
   const explicitMinerAddress = options.minerAddress ?? config.minerAddress;
   const explicitMinerUrl = options.minerUrl ?? config.minerUrl;
@@ -3775,6 +3893,7 @@ export async function spendTestnetCompute(
       let targetModel = options.modelId;
       let activeIndexerUrl = indexerUrl;
       let selectedCalibratedCap: bigint | undefined;
+      let offersInspectedCount: number | undefined;
 
       const recentMiners = Array.from(
         new Set([
@@ -3853,6 +3972,7 @@ export async function spendTestnetCompute(
           }
         }
         const totalOffersInspected = mergedOffers.length;
+        offersInspectedCount = totalOffersInspected;
         const excludeSetForCaps = new Set(options.excludeMiners ?? []);
         const candidateRows = mergedOffers.filter(
           (row) =>
@@ -3947,12 +4067,20 @@ export async function spendTestnetCompute(
       }
 
       const via = options.via ?? 'offer';
+      const directTaskSpec = buildOrganicAgentTask(undefined, {
+        blockNumber: liveRefBlock,
+        feeMultiplierX: multX,
+        escrowFlop,
+        modelId: targetModel,
+        calibratedCapGflops: selectedCalibratedCap,
+        offersInspected: offersInspectedCount,
+      });
       const capLabel =
         selectedCalibratedCap !== undefined && selectedCalibratedCap > 0n
           ? ` cap=${selectedCalibratedCap.toString()}G/s`
           : '';
       console.log(
-        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens}${capLabel} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
+        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens}${capLabel} task=${directTaskSpec.id} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
       );
 
       let verifiedTurns = 0;
@@ -3971,8 +4099,8 @@ export async function spendTestnetCompute(
           maxTokens,
           ...(via === 'force' ? { maxDurationSeconds: 1200 } : {}),
           messages: [
-            { role: 'system', content: taskSpec.systemPrompt },
-            { role: 'user', content: taskSpec.turns[0] },
+            { role: 'system', content: directTaskSpec.systemPrompt },
+            { role: 'user', content: directTaskSpec.turns[0] },
           ],
           beforeOpen: async (method, args) => {
             const [curFinHead, curBestHead] = await Promise.all([
