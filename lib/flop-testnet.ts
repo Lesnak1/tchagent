@@ -192,9 +192,10 @@ export const FLOP_TESTNET_BACKUP_INDEXER_URLS = [
 // High-contention static-nonce indexers kept strictly as last-resort fallback behind fresh-nonce indexers.
 export const FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS = ['https://flopmesh.com'] as const;
 export const DEFAULT_MAX_USED_OFFER_NONCE_CHECKS = 150;
-// Raise SDK's default 50x fee multiplier ceiling to 65x (~0.73 FLOP) so normal 51x-65x waves don't stall
-// the bot while still hard-blocking 66x-100x spikes cleanly before submission (0 FLOP burned).
-export const DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW = 65n * 10n ** 18n;
+// Runtime 1014049 hard-caps nextFeeMultiplier at 100x (~1.12 FLOP open fee); allow up to 105x so
+// sustained 90x-100x waves never stall 2x faucet rollovers while still blocking uncapped spikes
+// and keeping DEFAULT_MAX_OPEN_FEE_FLOP (5.0 FLOP) + miner profitability floors active.
+export const DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW = 105n * 10n ** 18n;
 export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
@@ -204,7 +205,12 @@ export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
 export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 768;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
 export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 25.0;
-export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 10n;
+// Target >=15x open-fee escrow (~15.9 FLOP at 95x) so agent open fee stays <=6.7% and miner payout (85%)
+// comfortably beats ~4.3 FLOP miner-side settlement gas (#3701), producing 2-3 min cooperative settlements.
+export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 15n;
+// Strict miner break-even guard (#3701): miner settle gas is ~4.14x agent open fee (break-even ~4.87x at 85% payout);
+// refuse opening sub-6x auto-escrow leftovers during high-fee waves so tiny remainders never burn gas on timeouts.
+export const MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE = 6n;
 // Clear wallet balance smoothly across ~12 adaptive sessions (ramping down to 1.0 FLOP floor) so
 // both 28 FLOP and 1,000 FLOP/day 2x faucet rollovers finish well inside 24h while maximizing G_n/FLOP.
 export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 12n;
@@ -3254,6 +3260,21 @@ export function computeOfferTightEscrowRaw(input: {
   };
 }
 
+/**
+ * Ensures an auto-sized session escrow leaves miners strictly net-profitable after runtime 1014049
+ * settlement gas (~4.14x agent open fee; break-even ~4.87x at 85% miner payout, guarded at >=6x).
+ * Prevents small leftover balances from opening unviable channels during 90x-100x fee waves (#3701).
+ */
+export function isMinerProfitableEscrow(
+  escrowRaw: bigint,
+  estimatedOpenFeeRaw: bigint,
+  minMultiple: bigint = MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE
+): boolean {
+  if (escrowRaw <= 0n) return false;
+  if (estimatedOpenFeeRaw <= 0n || minMultiple <= 0n) return true;
+  return escrowRaw >= estimatedOpenFeeRaw * minMultiple;
+}
+
 type FlopApi = Awaited<ReturnType<typeof connectFlopApi>>;
 type QueryApi = {
   query: {
@@ -3944,6 +3965,18 @@ export async function spendTestnetCompute(
         }
         escrowFlop = sizing.escrowFlop;
         maxFlopRaw = sizing.escrowRaw;
+        if (!isMinerProfitableEscrow(maxFlopRaw, estimatedOpenFeeRaw)) {
+          const minViableRaw = estimatedOpenFeeRaw * MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE;
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              abortedBeforeSubmit: true,
+              abortCode: 'FEE_SPIKE',
+              reason: `Spendable session escrow (${formatFlop(maxFlopRaw)} FLOP) is below miner-profitable floor (${formatFlop(minViableRaw)} FLOP = ${MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE.toString()}x open fee at ${multX.toFixed(2)}x); holding remainder with 0 FLOP burned until fees drop or next refill.`,
+            },
+          };
+        }
       } else {
         if (!Number.isFinite(escrowFlop) || escrowFlop <= 0) {
           return {

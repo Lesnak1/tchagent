@@ -45,11 +45,13 @@ import {
   DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
   DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_USED_OFFER_NONCE_CHECKS,
+  DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
   FLOP_TESTNET_INDEXER_URL,
   MIN_FAST_SETTLEMENT_CAP_GFLOPS,
+  MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE,
   PreflightFeeAbortError,
   buildOrganicAgentTask,
   buildTestnetIndexerCandidates,
@@ -69,6 +71,7 @@ import {
   floorFlopToStepRaw,
   isAgentFaucetReady,
   isAmbiguousSettlementError,
+  isMinerProfitableEscrow,
   isSdkFeeMultiplierExceededError,
   probeIndexerSdkModelHashFilter,
   reconcileAmbiguousChannelSettlement,
@@ -1235,7 +1238,7 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
     assert.equal(lowFee.escrowFlop, 1.0);
   }
 
-  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 1.7 FLOP (keeps gas <= 10% of escrow)
+  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 2.5 FLOP (15x fee floor keeps gas <= 6.7% of escrow)
   const modFee = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
     maxSpendableRaw: flopToRaw(37.3),
@@ -1243,8 +1246,8 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
   });
   assert.equal(modFee.ok, true);
   if (modFee.ok) {
-    assert.equal(modFee.escrowRaw, flopToRaw(1.7));
-    assert.equal(modFee.escrowFlop, 1.7);
+    assert.equal(modFee.escrowRaw, flopToRaw(2.5));
+    assert.equal(modFee.escrowFlop, 2.5);
   }
 
   // 3. Fractional GPUPark-style minEscrow (3.000000020000000001 FLOP) rounds up cleanly to 3.1 FLOP
@@ -1898,9 +1901,26 @@ test('contention hardening: fresh-nonce indexers outrank flopmesh fallback, 65x 
   assert.equal(pickFallback?.miner, flopmeshProvenMiner);
   assert.equal(pickFallback?.indexerUrl, 'https://flopmesh.com');
 
-  // 4. SDK fee ceiling raised to 65x (65e18) and usedOfferNonces scan limit raised to 150
-  assert.equal(DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW, 65_000_000_000_000_000_000n);
+  // 4. SDK fee ceiling raised to 105x (105e18) for runtime 1014049's 100x cap, 15x fee-to-escrow floor, and 6x miner profitability guard
+  assert.equal(DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW, 105_000_000_000_000_000_000n);
   assert.equal(DEFAULT_MAX_USED_OFFER_NONCE_CHECKS, 150);
+  assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 15n);
+  assert.equal(MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE, 6n);
+
+  const highFeeSizing = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(1.0),
+    maxSpendableRaw: flopToRaw(25.0),
+    estimatedFeeRaw: flopToRaw(1.06),
+    walletFreeRaw: flopToRaw(85.29),
+  });
+  assert.equal(highFeeSizing.ok, true);
+  if (highFeeSizing.ok) {
+    assert.equal(highFeeSizing.escrowFlop, 15.9);
+  }
+  assert.equal(isMinerProfitableEscrow(flopToRaw(15.9), flopToRaw(1.06)), true);
+  assert.equal(isMinerProfitableEscrow(flopToRaw(6.4), flopToRaw(1.06)), true);
+  assert.equal(isMinerProfitableEscrow(flopToRaw(3.4), flopToRaw(1.06)), false);
+  assert.equal(isMinerProfitableEscrow(flopToRaw(1.0), flopToRaw(0.1626)), true);
 
   // 5. beforeOpen offer identity extraction covers SS58 string, 32-byte AccountId, bigint/0n/string nonces, and rejects forceOpen
   const rawPubKey = seedToSs58(TEST_SEED_A, FLOP_SS58_FORMAT);
