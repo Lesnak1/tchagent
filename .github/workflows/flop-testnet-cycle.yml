@@ -72,7 +72,7 @@ jobs:
           FLOP_RPC_URL: wss://testnet.flop.network
           FLOP_FAUCET_URL: https://faucet.flop.network
           FLOP_EXPLORER_URL: https://testnet.flopscan.io
-          FLOP_INDEXER_URL: https://flopmesh.com
+          FLOP_INDEXER_URL: https://hayesfloptribe.com
           ROOM_NAME: d-lesnak1
           TECHNOCORE_URL: https://technocore.chat
         run: |

@@ -43,8 +43,12 @@ import {
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
   DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
+  DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
+  DEFAULT_MAX_USED_OFFER_NONCE_CHECKS,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
+  FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
+  FLOP_TESTNET_INDEXER_URL,
   MIN_FAST_SETTLEMENT_CAP_GFLOPS,
   PreflightFeeAbortError,
   buildOrganicAgentTask,
@@ -60,6 +64,7 @@ import {
   evaluateRecoveryProfitability,
   evaluateRpcNodeFreshness,
   extractOfferExpiryFromOpenArgs,
+  extractOfferIdentityFromOpenArgs,
   fetchIndexerSessionOffers,
   floorFlopToStepRaw,
   isAgentFaucetReady,
@@ -289,17 +294,26 @@ test('offer selection: enforces anti-self-deal, expiry, budget, high-G_n prefere
 });
 
 test('offer-guard: backup indexer list, server minExpiry query, and beforeOpen offer expiry extraction', async () => {
-  assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com/', 'testnet'), [
+  assert.equal(FLOP_TESTNET_INDEXER_URL, 'https://hayesfloptribe.com');
+  assert.deepEqual(FLOP_TESTNET_BACKUP_INDEXER_URLS, [
+    'https://gpupark.xyz',
     'https://flopmesh.com',
-    ...FLOP_TESTNET_BACKUP_INDEXER_URLS,
   ]);
+  assert.deepEqual(FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS, ['https://flopmesh.com']);
   assert.deepEqual(buildTestnetIndexerCandidates('https://hayesfloptribe.com/', 'testnet'), [
     'https://hayesfloptribe.com',
     'https://gpupark.xyz',
+    'https://flopmesh.com',
   ]);
   assert.deepEqual(buildTestnetIndexerCandidates('https://gpupark.xyz/', 'testnet'), [
     'https://gpupark.xyz',
     'https://hayesfloptribe.com',
+    'https://flopmesh.com',
+  ]);
+  assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com/', 'testnet'), [
+    'https://flopmesh.com',
+    'https://hayesfloptribe.com',
+    'https://gpupark.xyz',
   ]);
   assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com', 'devnet'), [
     'https://flopmesh.com',
@@ -1799,4 +1813,95 @@ test('organic task diversity: stateless calls rotate across 18 topics with live 
   assert.ok(seenTopics.size >= 6, `Expected diverse stateless topics, got ${seenTopics.size}`);
   assert.equal(seenIds.size, 24, 'Each stateless session must receive a unique task id');
   assert.equal(seenPrompts.size, 24, 'Each stateless session must produce a distinct prompt');
+});
+
+test('contention hardening: fresh-nonce indexers outrank flopmesh fallback, 65x SDK fee cap, and beforeOpen nonce guard', () => {
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const flopmeshProvenMiner = '5FlopmeshProven111111111111111111111111111111111';
+  const hayesFreshMiner = '5HayesFresh1111111111111111111111111111111111111';
+  const gpuparkFreshMiner = '5GpuParkFresh11111111111111111111111111111111111';
+
+  const flopmeshRow: IndexerSessionOfferRow = {
+    ...makeOffer({ miner: flopmeshProvenMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 0.45 }),
+    endpoint: 'https://m17.flopmesh.com',
+    indexerUrl: 'https://flopmesh.com',
+  };
+  const hayesRow: IndexerSessionOfferRow = {
+    ...makeOffer({ miner: hayesFreshMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0 }),
+    endpoint: 'https://miner1.r2d2-flop.com',
+    indexerUrl: 'https://hayesfloptribe.com',
+  };
+  const gpuparkRow: IndexerSessionOfferRow = {
+    ...makeOffer({ miner: gpuparkFreshMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 1.2 }),
+    endpoint: 'https://m10.gpupark.xyz',
+    indexerUrl: 'https://gpupark.xyz',
+  };
+
+  // 1. Fresh-nonce indexers beat high-contention flopmesh.com even if flopmesh miner is in preferredProvenMiners
+  const pickFresh = selectDirectSessionOffer([flopmeshRow, gpuparkRow, hayesRow], {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    preferredProvenMiners: [flopmeshProvenMiner],
+  });
+  assert.equal(pickFresh?.miner, hayesFreshMiner);
+  assert.equal(pickFresh?.indexerUrl, 'https://hayesfloptribe.com');
+
+  // 2. When hayesfloptribe.com miner is excluded, picks gpupark.xyz before touching flopmesh.com
+  const pickSecondFresh = selectDirectSessionOffer([flopmeshRow, gpuparkRow, hayesRow], {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    preferredProvenMiners: [flopmeshProvenMiner],
+    excludeMiners: [hayesFreshMiner],
+  });
+  assert.equal(pickSecondFresh?.miner, gpuparkFreshMiner);
+  assert.equal(pickSecondFresh?.indexerUrl, 'https://gpupark.xyz');
+
+  // 3. When no fresh-nonce indexer has an eligible offer, flopmesh.com remains active as last-resort fallback
+  const pickFallback = selectDirectSessionOffer([flopmeshRow, gpuparkRow, hayesRow], {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10),
+    minExpiryBlock: 586000n,
+    excludeMiners: [hayesFreshMiner, gpuparkFreshMiner],
+  });
+  assert.equal(pickFallback?.miner, flopmeshProvenMiner);
+  assert.equal(pickFallback?.indexerUrl, 'https://flopmesh.com');
+
+  // 4. SDK fee ceiling raised to 65x (65e18) and usedOfferNonces scan limit raised to 150
+  assert.equal(DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW, 65_000_000_000_000_000_000n);
+  assert.equal(DEFAULT_MAX_USED_OFFER_NONCE_CHECKS, 150);
+
+  // 5. beforeOpen offer identity extraction covers SS58 string, 32-byte AccountId, bigint/0n/string nonces, and rejects forceOpen
+  const rawPubKey = seedToSs58(TEST_SEED_A, FLOP_SS58_FORMAT);
+  assert.deepEqual(
+    extractOfferIdentityFromOpenArgs('openChannelWithProfiledOffer', [
+      { miner: hayesFreshMiner, nonce: 123456789n },
+    ]),
+    { miner: hayesFreshMiner, nonce: '123456789' }
+  );
+  assert.deepEqual(
+    extractOfferIdentityFromOpenArgs('openChannelWithOffer', [
+      { miner: rawPubKey.publicKey, nonce: 0n },
+    ]),
+    { miner: rawPubKey.ss58Address, nonce: '0' }
+  );
+  assert.deepEqual(
+    extractOfferIdentityFromOpenArgs('openChannelWithProfiledOffer', [
+      { miner: { toString: () => gpuparkFreshMiner }, nonce: { toString: () => '42' } },
+    ]),
+    { miner: gpuparkFreshMiner, nonce: '42' }
+  );
+  assert.equal(
+    extractOfferIdentityFromOpenArgs('forceOpen', [{ miner: hayesFreshMiner, nonce: 42n }]),
+    null
+  );
+  assert.equal(
+    extractOfferIdentityFromOpenArgs('openChannelWithProfiledOffer', [{ miner: hayesFreshMiner, nonce: -1n }]),
+    null
+  );
+
+  const abortErr = new PreflightFeeAbortError('OFFER_NONCE_USED', 'nonce spent');
+  assert.equal(abortErr.code, 'OFFER_NONCE_USED');
+  assert.equal(abortErr.abortedBeforeSubmit, true);
 });
