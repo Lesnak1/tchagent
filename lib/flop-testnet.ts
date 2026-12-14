@@ -2271,6 +2271,7 @@ export async function claimTestnetFaucetWithPacing(
 
   const asyncClaims = chainCheck.data.asyncClaims === true;
   let lastNonceNum = 0;
+  let reuseLastNonce = false;
   let lastResult: FaucetClaimOutcome = {
     claimed: false,
     outcome: 'unavailable',
@@ -2279,8 +2280,9 @@ export async function claimTestnetFaucetWithPacing(
   };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const nonceNum = Math.max(Date.now(), lastNonceNum + 1);
+    const nonceNum = reuseLastNonce && lastNonceNum > 0 ? lastNonceNum : Math.max(Date.now(), lastNonceNum + 1);
     lastNonceNum = nonceNum;
+    reuseLastNonce = false;
     const res = await postSignedTestnetAgentClaim(identity, config.faucetUrl, {
       claimPath,
       nonce: String(nonceNum),
@@ -2318,11 +2320,18 @@ export async function claimTestnetFaucetWithPacing(
       break;
     }
 
+    // Per official flop.network/llms.txt guidance:
+    // - When `queue === "busy"` (edge/proxy refusal before reaching origin), repeat the EXACT same signed nonce.
+    // - Otherwise (origin queue refusal), sign a strictly higher nonce on the next attempt.
+    if (res.queueBusy === true) {
+      reuseLastNonce = true;
+    }
+
     const baseDelaySec = Math.min(Math.max(res.retryAfterSeconds ?? minDelaySec, minDelaySec), 95);
     const jitterSec = jitterMaxSec > 0 ? Math.floor(Math.random() * (jitterMaxSec + 1)) : 0;
     const waitSec = baseDelaySec + jitterSec;
     console.log(
-      `[cycle 1/2] Faucet queue full (faucet_busy); waiting ${waitSec}s (zero extra GETs) before attempt ${attempt + 1}/${maxAttempts}...`
+      `[cycle 1/2] Faucet queue full (${res.queueBusy ? 'edge queue=busy, reusing same nonce' : 'faucet_busy, advancing nonce'}); waiting ${waitSec}s (zero extra GETs) before attempt ${attempt + 1}/${maxAttempts}...`
     );
     await sleep(waitSec * 1000);
   }

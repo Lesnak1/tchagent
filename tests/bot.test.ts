@@ -641,6 +641,7 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
   const postedNonces: string[] = [];
   let scenario:
     | 'succeed_on_3'
+    | 'edge_queue_busy_reuses_nonce'
     | 'cf_429'
     | 'unknown_502'
     | 'cooldown'
@@ -751,6 +752,17 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
           if (scenario === 'unknown_502') {
             res.writeHead(502, { 'Content-Type': 'text/html' });
             res.end('<html>502 Bad Gateway</html>');
+            return;
+          }
+          if (scenario === 'edge_queue_busy_reuses_nonce' && postedNonces.length < 3) {
+            res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '24' });
+            res.end(
+              JSON.stringify({
+                reason: 'faucet_busy',
+                queue: 'busy',
+                error: 'Claim capacity full. This attempt was not forwarded.',
+              })
+            );
             return;
           }
           if (postedNonces.length < 3) {
@@ -897,6 +909,24 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
         assert.deepEqual(sleeps6, [2_500]);
       } finally {
         fs.rmSync(cfg6.stateFilePath, { force: true });
+      }
+
+      // 7. Edge queue="busy" (not forwarded) reuses the EXACT same signed nonce per official llms.txt spec
+      scenario = 'edge_queue_busy_reuses_nonce';
+      postedNonces.length = 0;
+      const cfg7 = makeTempConfig(baseUrl);
+      try {
+        const r7 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg7, {
+          maxAttempts: 3,
+          sleepMs: async () => {},
+        });
+        assert.equal(r7.claimed, true);
+        assert.equal(r7.attempts, 3);
+        assert.equal(postedNonces.length, 3);
+        assert.equal(postedNonces[1], postedNonces[0]);
+        assert.equal(postedNonces[2], postedNonces[0]);
+      } finally {
+        fs.rmSync(cfg7.stateFilePath, { force: true });
       }
     }
   );

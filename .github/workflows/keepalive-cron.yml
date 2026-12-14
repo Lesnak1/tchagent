@@ -2,8 +2,8 @@ name: Technocore Autonomous Keepalive (Fallback Cron)
 
 on:
   schedule:
-    # Runs at 12:00 UTC on Mondays and Thursdays (every 3-4 days)
-    - cron: '0 12 * * 1,4'
+    # Runs at 07:23 UTC (off-peak odd minute) on Mondays and Thursdays (every 3-4 days)
+    - cron: '23 7 * * 1,4'
   workflow_dispatch: # Allows manual trigger from GitHub Actions UI
 
 permissions:
