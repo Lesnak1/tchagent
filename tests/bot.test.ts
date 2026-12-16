@@ -48,6 +48,7 @@ import {
   DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
+  FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES,
   FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
   FLOP_TESTNET_INDEXER_URL,
   MIN_FAST_SETTLEMENT_CAP_GFLOPS,
@@ -1673,9 +1674,9 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 768-token default, adaptive balance escrow, unused-nonce filter, and burst-cap ranking', () => {
-  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 768);
-  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 25.0);
+test('settlement throughput tuning: 512-token default, 40 FLOP cap, adaptive balance escrow, unused-nonce filter, and burst-cap ranking', () => {
+  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 512);
+  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 40.0);
   assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 12n);
   assert.equal(MIN_FAST_SETTLEMENT_CAP_GFLOPS, 120n);
 
@@ -1774,12 +1775,12 @@ test('settlement throughput tuning: 768-token default, adaptive balance escrow, 
 
   const cap1000 = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(25),
+    maxSpendableRaw: flopToRaw(40),
     estimatedFeeRaw: flopToRaw(0.05),
     walletFreeRaw: flopToRaw(1000),
   });
   assert.equal(cap1000.ok, true);
-  if (cap1000.ok) assert.equal(cap1000.escrowFlop, 25.0);
+  if (cap1000.ok) assert.equal(cap1000.escrowFlop, 40.0);
 });
 
 test('indexer SDK filter probe: detects broken ?model=0x hash filtering vs compatible indexers', async () => {
@@ -1848,16 +1849,25 @@ test('organic task diversity: stateless calls rotate across 18 topics with live 
   assert.equal(seenPrompts.size, 24, 'Each stateless session must produce a distinct prompt');
 });
 
-test('contention hardening: fresh-nonce indexers outrank flopmesh fallback, 65x SDK fee cap, and beforeOpen nonce guard', () => {
+test('contention hardening: fresh-nonce indexers and independent endpoints outrank flopmesh fallback, 105x SDK fee cap, and beforeOpen nonce guard', () => {
   const agent = '5AgentSelf11111111111111111111111111111111111111';
   const flopmeshProvenMiner = '5FlopmeshProven111111111111111111111111111111111';
+  const syndicatedFlopmeshMiner = '5FlopmeshSyndicated11111111111111111111111111111';
   const hayesFreshMiner = '5HayesFresh1111111111111111111111111111111111111';
   const gpuparkFreshMiner = '5GpuParkFresh11111111111111111111111111111111111';
+
+  assert.deepEqual(FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES, ['flopmesh.com']);
 
   const flopmeshRow: IndexerSessionOfferRow = {
     ...makeOffer({ miner: flopmeshProvenMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 0.45 }),
     endpoint: 'https://m17.flopmesh.com',
     indexerUrl: 'https://flopmesh.com',
+  };
+  // Even when syndicated through hayesfloptribe.com, *.flopmesh.com endpoints stay demoted behind independent hosts.
+  const syndicatedFlopmeshRow: IndexerSessionOfferRow = {
+    ...makeOffer({ miner: syndicatedFlopmeshMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 0.45 }),
+    endpoint: 'https://m18.flopmesh.com',
+    indexerUrl: 'https://hayesfloptribe.com',
   };
   const hayesRow: IndexerSessionOfferRow = {
     ...makeOffer({ miner: hayesFreshMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0 }),
@@ -1870,33 +1880,33 @@ test('contention hardening: fresh-nonce indexers outrank flopmesh fallback, 65x 
     indexerUrl: 'https://gpupark.xyz',
   };
 
-  // 1. Fresh-nonce indexers beat high-contention flopmesh.com even if flopmesh miner is in preferredProvenMiners
-  const pickFresh = selectDirectSessionOffer([flopmeshRow, gpuparkRow, hayesRow], {
+  // 1. Fresh-nonce indexers + independent endpoints beat both direct and syndicated flopmesh.com even if proven
+  const pickFresh = selectDirectSessionOffer([flopmeshRow, syndicatedFlopmeshRow, gpuparkRow, hayesRow], {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    preferredProvenMiners: [flopmeshProvenMiner],
+    preferredProvenMiners: [flopmeshProvenMiner, syndicatedFlopmeshMiner],
   });
   assert.equal(pickFresh?.miner, hayesFreshMiner);
   assert.equal(pickFresh?.indexerUrl, 'https://hayesfloptribe.com');
 
-  // 2. When hayesfloptribe.com miner is excluded, picks gpupark.xyz before touching flopmesh.com
-  const pickSecondFresh = selectDirectSessionOffer([flopmeshRow, gpuparkRow, hayesRow], {
+  // 2. When hayesfloptribe.com independent miner is excluded, picks gpupark.xyz before syndicated m18.flopmesh.com
+  const pickSecondFresh = selectDirectSessionOffer([flopmeshRow, syndicatedFlopmeshRow, gpuparkRow, hayesRow], {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    preferredProvenMiners: [flopmeshProvenMiner],
+    preferredProvenMiners: [flopmeshProvenMiner, syndicatedFlopmeshMiner],
     excludeMiners: [hayesFreshMiner],
   });
   assert.equal(pickSecondFresh?.miner, gpuparkFreshMiner);
   assert.equal(pickSecondFresh?.indexerUrl, 'https://gpupark.xyz');
 
-  // 3. When no fresh-nonce indexer has an eligible offer, flopmesh.com remains active as last-resort fallback
-  const pickFallback = selectDirectSessionOffer([flopmeshRow, gpuparkRow, hayesRow], {
+  // 3. When no independent endpoint has an eligible offer, flopmesh.com remains active as last-resort fallback
+  const pickFallback = selectDirectSessionOffer([flopmeshRow, syndicatedFlopmeshRow, gpuparkRow, hayesRow], {
     agentAddress: agent,
     maxFlopRaw: flopToRaw(10),
     minExpiryBlock: 586000n,
-    excludeMiners: [hayesFreshMiner, gpuparkFreshMiner],
+    excludeMiners: [hayesFreshMiner, gpuparkFreshMiner, syndicatedFlopmeshMiner],
   });
   assert.equal(pickFallback?.miner, flopmeshProvenMiner);
   assert.equal(pickFallback?.indexerUrl, 'https://flopmesh.com');

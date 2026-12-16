@@ -189,8 +189,9 @@ export const FLOP_TESTNET_BACKUP_INDEXER_URLS = [
   'https://gpupark.xyz',
   'https://flopmesh.com',
 ] as const;
-// High-contention static-nonce indexers kept strictly as last-resort fallback behind fresh-nonce indexers.
+// High-contention static-nonce indexers and saturated endpoint host suffixes kept strictly as last-resort fallback.
 export const FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS = ['https://flopmesh.com'] as const;
+export const FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES = ['flopmesh.com'] as const;
 export const DEFAULT_MAX_USED_OFFER_NONCE_CHECKS = 150;
 // Runtime 1014049 hard-caps nextFeeMultiplier at 100x (~1.12 FLOP open fee); allow up to 105x so
 // sustained 90x-100x waves never stall 2x faucet rollovers while still blocking uncapped spikes
@@ -200,11 +201,12 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
-// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): 768 tokens on fast-cap 14B/32B
-// delivers ~27k-62k G_n in ~25-35s (well inside the 60s HTTP turn timeout) with zero extra settlement wait.
-export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 768;
+// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): 512 tokens on 14B/32B delivers
+// ~18k-20k G_n (sufficient for 100% voucher mint up to 40 FLOP) while cutting turn latency by 33%
+// so medium-cap GPUs (~160k G/s) finish safely inside the SDK's 60,000ms HTTP turn timeout.
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 512;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
-export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 25.0;
+export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 40.0;
 // Target >=15x open-fee escrow (~15.9 FLOP at 95x) so agent open fee stays <=6.7% and miner payout (85%)
 // comfortably beats ~4.3 FLOP miner-side settlement gas (#3701), producing 2-3 min cooperative settlements.
 export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 15n;
@@ -763,6 +765,8 @@ export function selectDirectSessionOffer(
     usedOfferKeys?: Set<string>;
     /** High-contention indexers deprioritized behind fresh-nonce indexers (kept as fallback when others have no eligible offer). */
     deprioritizedIndexers?: readonly string[];
+    /** High-contention endpoint hostname suffixes (e.g. `flopmesh.com` syndicated via third-party indexers) kept as last-resort fallback. */
+    deprioritizedEndpointSuffixes?: readonly string[];
   }
 ): {
   miner: string;
@@ -783,6 +787,11 @@ export function selectDirectSessionOffer(
       .map((u) => u.trim().replace(/\/+$/, '').toLowerCase())
       .filter((u) => u.length > 0)
   );
+  const deprioritizedEndpointSuffixes = (
+    options.deprioritizedEndpointSuffixes ?? FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES
+  )
+    .map((s) => s.trim().replace(/^\.+/, '').toLowerCase())
+    .filter((s) => s.length > 0);
   const effectiveFloorRaw =
     options.minEffectiveEscrowRaw !== undefined && options.minEffectiveEscrowRaw >= 0n
       ? options.minEffectiveEscrowRaw
@@ -875,8 +884,22 @@ export function selectDirectSessionOffer(
         typeof row.indexerUrl === 'string'
           ? row.indexerUrl.trim().replace(/\/+$/, '').toLowerCase()
           : '';
+      let endpointHost = '';
+      try {
+        endpointHost = new URL(row.endpoint.trim()).hostname.toLowerCase();
+      } catch {
+        endpointHost = '';
+      }
+      const endpointDeprioritized =
+        endpointHost.length > 0 &&
+        deprioritizedEndpointSuffixes.some(
+          (suffix) => endpointHost === suffix || endpointHost.endsWith(`.${suffix}`)
+        );
       const indexerPenalty =
-        normalizedIndexer.length > 0 && deprioritizedSet.has(normalizedIndexer) ? 1 : 0;
+        (normalizedIndexer.length > 0 && deprioritizedSet.has(normalizedIndexer)) ||
+        endpointDeprioritized
+          ? 1
+          : 0;
       candidates.push({
         miner: offer.miner,
         endpoint: row.endpoint.replace(/\/+$/, ''),
