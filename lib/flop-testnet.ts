@@ -1662,6 +1662,7 @@ export async function claimDailyFaucet(
         reconcileNonce = state.lastFaucetNonce;
       }
     } else if (
+      config.network !== 'testnet' &&
       state.lastFaucetOutcome === 'accepted' &&
       Number.isFinite(elapsed) &&
       elapsed < FAU_COOLDOWN_MS
@@ -1829,18 +1830,23 @@ export async function claimDailyFaucet(
 
       claimPath = limitsRes.data?.faucet?.agent?.claimPath;
 
-      // Stateless on-chain 24h cooldown check (protects ephemeral CI/serverless runners)
+      // Stateless on-chain rolling-24h cap & post-grant spend check (no fixed 24h lock on qualifying refills)
       const onchainCooldown = await fetchOnchainFaucetCooldown(
         config.explorerUrl,
         identity.ss58Address,
-        limitsRes.data?.faucet?.signer
+        limitsRes.data?.faucet?.signer,
+        {
+          rolling24HourCapFlop: limitsRes.data?.faucet?.agent?.rolling24HourCapFlop,
+        }
       );
       if (onchainCooldown.inCooldown) {
         return {
           claimed: false,
           outcome: 'cooldown',
           txHash: onchainCooldown.lastGrantTxHash,
-          reason: `Already funded on-chain within 24h (${onchainCooldown.hoursRemaining ?? 0}h remaining, lastGrant=${onchainCooldown.lastGrantAt ?? 'n/a'}).`,
+          reason:
+            onchainCooldown.reason ??
+            `Already funded on-chain within 24h (${onchainCooldown.hoursRemaining ?? 0}h remaining, lastGrant=${onchainCooldown.lastGrantAt ?? 'n/a'}).`,
         };
       }
     }
@@ -2169,6 +2175,8 @@ export async function claimTestnetFaucetWithPacing(
     jitterMaxSec?: number;
     timeoutMs?: number;
     sleepMs?: (ms: number) => Promise<void>;
+    /** Optional pre-fetched account channels to verify >=0.425 FLOP post-grant minerPaid spend without extra GETs. */
+    recentChannels?: OnchainChannelSummary[];
   } = {}
 ): Promise<FaucetClaimOutcome> {
   if (!config.faucetUrl) {
@@ -2179,7 +2187,6 @@ export async function claimTestnetFaucetWithPacing(
   const state = loadLocalAgentState(config.stateFilePath);
 
   if (state.lastFaucetAttemptAt && state.network === config.network) {
-    const elapsed = Date.now() - Date.parse(state.lastFaucetAttemptAt);
     if (state.lastFaucetOutcome === 'unknown') {
       return {
         claimed: false,
@@ -2187,19 +2194,6 @@ export async function claimTestnetFaucetWithPacing(
         nonce: state.lastFaucetNonce,
         reason:
           'Prior faucet request outcome was unknown; run with --reconcile to verify balance and repeat the same nonce safely.',
-        attempts: 0,
-      };
-    }
-    if (
-      state.lastFaucetOutcome === 'accepted' &&
-      Number.isFinite(elapsed) &&
-      elapsed < FAU_COOLDOWN_MS
-    ) {
-      const hrsLeft = ((FAU_COOLDOWN_MS - elapsed) / 3_600_000).toFixed(1);
-      return {
-        claimed: false,
-        outcome: 'cooldown',
-        reason: `Already claimed within 24h (${hrsLeft}h remaining before next daily faucet claim).`,
         attempts: 0,
       };
     }
@@ -2250,10 +2244,15 @@ export async function claimTestnetFaucetWithPacing(
   const sleep =
     options.sleepMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
+  const rollingCapFlop = limitsRes.data?.faucet?.agent?.rolling24HourCapFlop;
   let onchainCooldown = await fetchOnchainFaucetCooldown(
     config.explorerUrl,
     identity.ss58Address,
-    limitsRes.data?.faucet?.signer
+    limitsRes.data?.faucet?.signer,
+    {
+      rolling24HourCapFlop: rollingCapFlop,
+      channels: options.recentChannels,
+    }
   );
   if (!onchainCooldown.checked) {
     await sleep(2_500);
@@ -2261,7 +2260,11 @@ export async function claimTestnetFaucetWithPacing(
       config.explorerUrl,
       identity.ss58Address,
       limitsRes.data?.faucet?.signer,
-      { maxAttempts: 2 }
+      {
+        maxAttempts: 2,
+        rolling24HourCapFlop: rollingCapFlop,
+        channels: options.recentChannels,
+      }
     );
   }
   if (onchainCooldown.inCooldown) {
@@ -2269,9 +2272,16 @@ export async function claimTestnetFaucetWithPacing(
       claimed: false,
       outcome: 'cooldown',
       txHash: onchainCooldown.lastGrantTxHash,
-      reason: `Already funded on-chain within 24h (${onchainCooldown.hoursRemaining ?? 0}h remaining, lastGrant=${onchainCooldown.lastGrantAt ?? 'n/a'}).`,
+      reason:
+        onchainCooldown.reason ??
+        `Already funded on-chain within 24h (${onchainCooldown.hoursRemaining ?? 0}h remaining, lastGrant=${onchainCooldown.lastGrantAt ?? 'n/a'}).`,
       attempts: 0,
     };
+  }
+  if (onchainCooldown.rolling24hGrantedFlop) {
+    console.log(
+      `[cycle 1/2] Qualifying refill unlocked (no address cooldown): rolling24h=${onchainCooldown.rolling24hGrantedFlop} FLOP, remainingAllowance=${onchainCooldown.remaining24hAllowanceFlop ?? '?'} FLOP, postGrantMinerPaid=${onchainCooldown.postGrantMinerPaidFlop ?? '?'} FLOP.`
+    );
   }
 
   const claimPath = limitsRes.data?.faucet?.agent?.claimPath || '/v1/testnet/agent-claims';
@@ -3299,6 +3309,23 @@ export function isMinerProfitableEscrow(
   if (escrowRaw <= 0n) return false;
   if (estimatedOpenFeeRaw <= 0n || minMultiple <= 0n) return true;
   return escrowRaw >= estimatedOpenFeeRaw * minMultiple;
+}
+
+/**
+ * Computes the free-balance threshold above which the bot should keep spending its current grant
+ * before requesting the next qualifying 2x faucet refill. Fee-aware so high-fee leftovers that
+ * fall below the 6x miner-profitability guard never deadlock against the faucet skip check.
+ */
+export function computeFaucetSkipBalanceFloorRaw(nextFeeMultiplierRaw: bigint): bigint {
+  const baseFloorRaw = flopToRaw(2.0);
+  const estFeeRaw = estimateOpenFeeFromMultiplierRaw(nextFeeMultiplierRaw);
+  if (estFeeRaw <= 0n) return baseFloorRaw;
+  const reserveRaw = computeDynamicFeeReserveRaw({
+    estimatedFeeRaw: estFeeRaw,
+    existentialDepositRaw: flopToRaw(0.01),
+  });
+  const feeAwareFloorRaw = estFeeRaw * MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE + reserveRaw;
+  return feeAwareFloorRaw > baseFloorRaw ? feeAwareFloorRaw : baseFloorRaw;
 }
 
 type FlopApi = Awaited<ReturnType<typeof connectFlopApi>>;
@@ -4855,25 +4882,6 @@ export async function runAutonomousTestnetCycle(
     4
   );
 
-  // Phase 2: Polite faucet refill honoring on-chain 24h cooldown and Cloudflare WAF ceiling.
-  // Never retries `unknown`, `cooldown`, or HTTP 429 limits.
-  let faucetResult: Record<string, unknown> = { skipped: true };
-  if (!options.skipFaucet) {
-    await new Promise((r) => setTimeout(r, 900));
-    console.log('[cycle 1/2] Checking Testnet agent faucet refill...');
-    const fRes =
-      config.network === 'testnet'
-        ? await claimTestnetFaucetWithPacing(seedHex, config, {
-            maxAttempts: maxFaucetAttempts,
-          })
-        : await claimDailyFaucet(seedHex, config);
-    faucetResult = fRes as unknown as Record<string, unknown>;
-    if (fRes.claimed) {
-      console.log('[cycle 1/2] Waiting 18s for freshly claimed faucet transfer to finalize...');
-      await new Promise((r) => setTimeout(r, 18_000));
-    }
-  }
-
   const sharedCycleApiRef: { current: FlopApi | null } = { current: null };
   const disconnectSharedCycleApi = async () => {
     if (sharedCycleApiRef.current) {
@@ -4969,12 +4977,20 @@ export async function runAutonomousTestnetCycle(
   };
 
   const readFreeBalanceRaw = async (): Promise<
-    { ok: true; freeRaw: bigint; bestBlock: bigint; finalizedBlock: bigint } | { ok: false; error: string }
+    | { ok: true; freeRaw: bigint; nextFeeMultiplierRaw: bigint; bestBlock: bigint; finalizedBlock: bigint }
+    | { ok: false; error: string }
   > => {
     try {
       const { api, bestBlock, finalizedBlock } = await ensureFreshCycleApi();
-      const acctCodec = await withBoundedTimeout(
-        api.query.system.account(identity.ss58Address),
+      const [acctCodec, multCodec] = await withBoundedTimeout(
+        Promise.all([
+          api.query.system.account(identity.ss58Address),
+          (
+            api.query as unknown as {
+              transactionPayment?: { nextFeeMultiplier?: () => Promise<{ toString(): string }> };
+            }
+          ).transactionPayment?.nextFeeMultiplier?.().catch(() => null) ?? Promise.resolve(null),
+        ]),
         20_000,
         'system.account'
       );
@@ -4982,17 +4998,62 @@ export async function runAutonomousTestnetCycle(
         (acctCodec as unknown as { data?: { free?: { toString(): string } } }).data?.free?.toString() ??
         '0'
       );
-      return { ok: true, freeRaw, bestBlock, finalizedBlock };
+      const nextFeeMultiplierRaw = multCodec ? BigInt(multCodec.toString()) : 0n;
+      return { ok: true, freeRaw, nextFeeMultiplierRaw, bestBlock, finalizedBlock };
     } catch (err: unknown) {
       await disconnectSharedCycleApi();
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   };
 
-  // Phase 3: Balance-gated direct ComputeChannel spend (1:1 Agent Vouchers, multi-miner failover)
+  // Phase 2 & 3 wrapped in shared-RPC lifecycle so the connection is always cleanly released.
   const sessions: Array<Record<string, unknown>> = [];
+  let faucetResult: Record<string, unknown> = { skipped: true };
   let spendResult: Record<string, unknown> = { skipped: true };
   try {
+    // Phase 2: Polite faucet refill honoring official rolling-24h 1,000 FLOP cap, >= 0.425 FLOP
+    // post-grant finalized minerPaid spend (no fixed 24h address cooldown), and full-batch discipline
+    // (finish spending current grant before claiming next 2x refill).
+    if (!options.skipFaucet) {
+      if (activeOpenChannelId) {
+        faucetResult = {
+          skipped: true,
+          reason: `Active open channel ${activeOpenChannelId} in flight; finishing settlement before next 2x refill.`,
+        };
+      } else {
+        const preFaucetBal = await readFreeBalanceRaw();
+        const skipFloorRaw = preFaucetBal.ok
+          ? computeFaucetSkipBalanceFloorRaw(preFaucetBal.nextFeeMultiplierRaw)
+          : flopToRaw(2.0);
+        if (preFaucetBal.ok && preFaucetBal.freeRaw >= skipFloorRaw) {
+          console.log(
+            `[cycle 1/2] Skipping faucet check: free=${formatFlop(preFaucetBal.freeRaw)} FLOP >= spendable threshold (${formatFlop(skipFloorRaw)} FLOP); spending current grant first for full 2x refill.`
+          );
+          faucetResult = {
+            skipped: true,
+            reason: `Existing free balance (${formatFlop(preFaucetBal.freeRaw)} FLOP) is ready to spend; completing current batch before next 2x refill.`,
+            freeFlop: formatFlop(preFaucetBal.freeRaw),
+          };
+        } else {
+          await new Promise((r) => setTimeout(r, 900));
+          console.log('[cycle 1/2] Checking Testnet agent faucet refill...');
+          const fRes =
+            config.network === 'testnet'
+              ? await claimTestnetFaucetWithPacing(seedHex, config, {
+                  maxAttempts: maxFaucetAttempts,
+                  recentChannels: channelAudit.ok ? channelAudit.channels : undefined,
+                })
+              : await claimDailyFaucet(seedHex, config);
+          faucetResult = fRes as unknown as Record<string, unknown>;
+          if (fRes.claimed) {
+            console.log('[cycle 1/2] Waiting 18s for freshly claimed faucet transfer to finalize...');
+            await new Promise((r) => setTimeout(r, 18_000));
+          }
+        }
+      }
+    }
+
+    // Phase 3: Balance-gated direct ComputeChannel spend (multi-miner failover)
     if (options.skipSpend) {
       spendResult = { skipped: true, reason: 'skipSpend requested' };
     } else if (activeOpenChannelId) {

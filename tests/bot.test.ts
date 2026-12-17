@@ -28,6 +28,7 @@ import {
 import {
   FLOP_TESTNET_FAUCET_SIGNER,
   FLOP_TESTNET_GENESIS_HASH,
+  extractFaucetGrantRawForAddress,
   fetchOnchainFaucetCooldown,
   fetchRecentSettledMiners,
   formatRawFlop,
@@ -59,6 +60,7 @@ import {
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
   computeDynamicFeeReserveRaw,
+  computeFaucetSkipBalanceFloorRaw,
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
@@ -1993,4 +1995,131 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   const abortErr = new PreflightFeeAbortError('OFFER_NONCE_USED', 'nonce spent');
   assert.equal(abortErr.code, 'OFFER_NONCE_USED');
   assert.equal(abortErr.abortedBeforeSubmit, true);
+});
+
+test('rolling-24h faucet policy: qualifying post-grant refills have zero address cooldown up to 1,000 FLOP rolling cap', async () => {
+  const { ss58Address } = seedToSs58(TEST_SEED_A, FLOP_SS58_FORMAT);
+  const otherAddr = '5OtherRecipient111111111111111111111111111111111';
+  const now = Date.now();
+
+  // 1. BatchAll parser extracts exact comma-formatted grant amount for our address while ignoring other recipients
+  const makeBatchGrant = (flopAmount: number, tsMs: number, hashByte: string) => ({
+    hash: '0x' + hashByte.repeat(32),
+    sender: FLOP_TESTNET_FAUCET_SIGNER,
+    section: 'utility',
+    method: 'batchAll',
+    success: true,
+    timestamp: tsMs,
+    params: [
+      [
+        {
+          section: 'balances',
+          method: 'transferKeepAlive',
+          args: { dest: { Id: otherAddr }, value: '999,000,000,000,000,000,000' },
+        },
+        {
+          section: 'balances',
+          method: 'transferKeepAlive',
+          args: { dest: { Id: ss58Address }, value: `${flopAmount},000,000,000,000,000,000` },
+        },
+      ],
+    ],
+  });
+
+  const grant158 = makeBatchGrant(158, now - 2 * 3_600_000, '11');
+  assert.equal(extractFaucetGrantRawForAddress(grant158, ss58Address), flopToRaw(158));
+  assert.equal(
+    extractFaucetGrantRawForAddress(
+      {
+        section: 'balances',
+        method: 'transferKeepAlive',
+        params: [{ Id: ss58Address }, '84,000,000,000,000,000,000'],
+      },
+      ss58Address
+    ),
+    flopToRaw(84)
+  );
+
+  // 2. Fee-aware faucet skip floor prevents high-fee leftover deadlocks
+  assert.equal(computeFaucetSkipBalanceFloorRaw(2_290_000_000_000_000_000n), flopToRaw(2.0));
+  assert.ok(
+    computeFaucetSkipBalanceFloorRaw(100_000_000_000_000_000_000n) > flopToRaw(8.0),
+    '100x fee skip floor must exceed 6x miner-profitable threshold + fee reserve'
+  );
+
+  let mockTxs: unknown[] = [];
+  let mockChannels: unknown[] = [];
+
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || '/';
+      if (url.includes('/transactions')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(mockTxs));
+        return;
+      }
+      if (url.includes('/compute-channels')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: mockChannels }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      // Case A: Received 158 FLOP 2h ago, NO settled spend since grant (only pre-grant spend) -> stays in cooldown
+      mockTxs = [grant158];
+      mockChannels = [
+        {
+          channelId: '0x' + 'aa'.repeat(32),
+          miner: '5IndependentMiner111111111111111111111111111111',
+          status: 'settled',
+          escrow: flopToRaw(10).toString(),
+          minerPaid: flopToRaw(8.5).toString(),
+          openedBlock: 100,
+          updatedAt: now - 5 * 3_600_000, // BEFORE grant158
+        },
+      ];
+      const noSpend = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(noSpend.checked, true);
+      assert.equal(noSpend.inCooldown, true);
+      assert.equal(noSpend.rolling24hGrantedFlop, '158');
+      assert.equal(noSpend.postGrantMinerPaidFlop, '0');
+
+      // Case B: Received 158 FLOP 2h ago, settled >= 0.425 FLOP minerPaid AFTER grant -> ZERO address cooldown!
+      mockChannels = [
+        {
+          channelId: '0x' + 'bb'.repeat(32),
+          miner: '5IndependentMiner111111111111111111111111111111',
+          status: 'settled',
+          escrow: flopToRaw(12).toString(),
+          minerPaid: flopToRaw(10.2).toString(),
+          openedBlock: 200,
+          settlement: { timestamp: now - 3_600_000 }, // AFTER grant158
+        },
+      ];
+      const qualified = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(qualified.checked, true);
+      assert.equal(qualified.inCooldown, false);
+      assert.equal(qualified.rolling24hGrantedFlop, '158');
+      assert.equal(qualified.remaining24hAllowanceFlop, '842');
+      assert.equal(qualified.postGrantMinerPaidFlop, '10.2');
+
+      // Case C: Rolling 24h grants total 999 FLOP (201 + 400 + 398, remaining 1 FLOP < 2 FLOP min allowance) -> cap cooldown!
+      mockTxs = [
+        makeBatchGrant(201, now - 20 * 3_600_000, '21'),
+        makeBatchGrant(400, now - 10 * 3_600_000, '22'),
+        makeBatchGrant(398, now - 2 * 3_600_000, '23'),
+      ];
+      const capped = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(capped.checked, true);
+      assert.equal(capped.inCooldown, true);
+      assert.equal(capped.rolling24hGrantedFlop, '999');
+      assert.equal(capped.remaining24hAllowanceFlop, '1');
+      assert.ok(
+        capped.hoursRemaining !== undefined && capped.hoursRemaining > 3.5 && capped.hoursRemaining < 4.5,
+        `Expected ~4h remaining until 20h-old 201 FLOP grant rolls off, got ${String(capped.hoursRemaining)}`
+      );
+    }
+  );
 });

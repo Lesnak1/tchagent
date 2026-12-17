@@ -8,6 +8,12 @@ export const FLOP_TESTNET_FAUCET_SIGNER =
   '5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw';
 
 const FAUCET_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP = 1000;
+// Official faucet.flop.network rule: near the 1,000 FLOP rolling 24h cap, refills use remaining whole-FLOP allowance down to 2 FLOP.
+export const DEFAULT_MIN_REFILL_ALLOWANCE_FLOP = 2;
+// Official faucet.flop.network rule: qualifying refills require >= 0.425 FLOP finalized minerPaid spend after the previous grant.
+export const DEFAULT_MIN_REFILL_MINER_PAID_RAW = 425_000_000_000_000_000n;
+const ONE_FLOP_RAW = 10n ** 18n;
 const DEFINITIVE_SERVER_REFUSALS = new Set([
   'faucet_busy',
   'signing_held',
@@ -21,6 +27,10 @@ export interface OnchainFaucetCooldown {
   lastGrantAt?: string;
   lastGrantTxHash?: string;
   hoursRemaining?: number;
+  rolling24hGrantedFlop?: string;
+  remaining24hAllowanceFlop?: string;
+  postGrantMinerPaidFlop?: string;
+  reason?: string;
   error?: string;
 }
 
@@ -43,6 +53,8 @@ export interface OnchainChannelSummary {
   statusBlockNumber?: number;
   aggregateGn?: string | null;
   minerPaid?: string | null;
+  updatedAt?: number;
+  settlement?: { timestamp?: number } | null;
 }
 
 export interface ServerlessFaucetClaimResult {
@@ -138,22 +150,113 @@ async function fetchJsonWithRetry<T>(
   return { ok: false, status: 503, error: 'HTTP 503' };
 }
 
+function parseRawFlopAmount(value: unknown): bigint | null {
+  if (typeof value === 'bigint') {
+    return value > 0n ? value : null;
+  }
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    return BigInt(value);
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.trim().replace(/,/g, '');
+    if (/^\d+$/.test(cleaned)) {
+      const parsed = BigInt(cleaned);
+      return parsed > 0n ? parsed : null;
+    }
+  }
+  return null;
+}
+
+function extractRecipientAddress(dest: unknown): string | null {
+  if (typeof dest === 'string' && dest.trim().length > 0) {
+    return dest.trim();
+  }
+  if (dest && typeof dest === 'object') {
+    const obj = dest as { Id?: unknown; id?: unknown };
+    if (typeof obj.Id === 'string' && obj.Id.trim().length > 0) return obj.Id.trim();
+    if (typeof obj.id === 'string' && obj.id.trim().length > 0) return obj.id.trim();
+  }
+  return null;
+}
+
 /**
- * Checks finalized FLOPScan account history to detect whether the official
- * Testnet faucet signer already funded this wallet within the last 24 hours.
- * Works statelessly on Vercel Serverless and GitHub Actions.
+ * Extracts the total raw FLOP transferred to `address` inside a FLOPScan faucet grant transaction
+ * (supporting both `utility.batchAll`/`batch`/`forceBatch` calls and direct `balances.transfer*`).
+ */
+export function extractFaucetGrantRawForAddress(
+  tx: { section?: string; method?: string; params?: unknown },
+  address: string
+): bigint | null {
+  const params = tx?.params;
+  if (!Array.isArray(params) || params.length === 0) {
+    return null;
+  }
+  const section = String(tx.section ?? '').toLowerCase();
+  const method = String(tx.method ?? '').toLowerCase();
+
+  // Case 1: `utility.batchAll` / `batch` / `forceBatch` wrapping balance transfers
+  if (
+    section === 'utility' &&
+    (method === 'batchall' || method === 'batch' || method === 'forcebatch') &&
+    Array.isArray(params[0])
+  ) {
+    let total = 0n;
+    for (const call of params[0] as Array<{
+      section?: string;
+      method?: string;
+      args?: { dest?: unknown; value?: unknown };
+    }>) {
+      const cSec = String(call?.section ?? '').toLowerCase();
+      const cMeth = String(call?.method ?? '').toLowerCase();
+      if (cSec !== 'balances' || !cMeth.startsWith('transfer')) continue;
+      const recipient = extractRecipientAddress(call?.args?.dest);
+      if (recipient !== address) continue;
+      const amt = parseRawFlopAmount(call?.args?.value);
+      if (amt !== null) {
+        total += amt;
+      }
+    }
+    return total > 0n ? total : null;
+  }
+
+  // Case 2: direct `balances.transfer*` ([dest, value])
+  if (section === 'balances' && method.startsWith('transfer') && params.length >= 2) {
+    const recipient = extractRecipientAddress(params[0]);
+    if (recipient !== address) return null;
+    return parseRawFlopAmount(params[1]);
+  }
+
+  return null;
+}
+
+/**
+ * Checks finalized FLOPScan account history against the official Testnet agent faucet policy
+ * (`https://faucet.flop.network/`):
+ * - Qualifying refills (>= 0.425 FLOP finalized `minerPaid` spend after the previous grant)
+ *   have NO address cooldown up to the rolling 24h cap (1,000 FLOP, down to 2 FLOP allowance).
+ * - If no qualifying post-grant spend exists yet, or rolling 24h grants reached >= (cap - 2 FLOP),
+ *   returns `inCooldown: true` so ephemeral CI/serverless runners send 0 wasted POSTs.
  */
 export async function fetchOnchainFaucetCooldown(
   explorerUrl: string,
   address: string,
   faucetSigner = FLOP_TESTNET_FAUCET_SIGNER,
-  options: { maxAttempts?: number } = {}
+  options: {
+    maxAttempts?: number;
+    rolling24HourCapFlop?: number;
+    minRefillMinerPaidRaw?: bigint;
+    channels?: OnchainChannelSummary[];
+    checkPostGrantSpend?: boolean;
+  } = {}
 ): Promise<OnchainFaucetCooldown> {
   const base = explorerUrl.replace(/\/+$/, '');
   const res = await fetchJsonWithRetry<
     Array<{
       hash?: string;
       sender?: string;
+      section?: string;
+      method?: string;
+      params?: unknown;
       success?: boolean;
       timestamp?: number;
     }>
@@ -171,37 +274,161 @@ export async function fetchOnchainFaucetCooldown(
     };
   }
 
+  const nowMs = Date.now();
+  const rollingGrants: Array<{ timestamp: number; hash?: string; amountRaw: bigint | null }> = [];
   let latestGrantMs = 0;
   let latestGrantHash: string | undefined;
+
   for (const tx of res.data) {
     if (tx?.success !== true) continue;
     if (tx.sender !== faucetSigner) continue;
-    if (typeof tx.timestamp === 'number' && tx.timestamp > latestGrantMs) {
+    if (typeof tx.timestamp !== 'number' || !Number.isFinite(tx.timestamp)) continue;
+    if (tx.timestamp > latestGrantMs) {
       latestGrantMs = tx.timestamp;
       latestGrantHash = tx.hash;
     }
+    const elapsed = nowMs - tx.timestamp;
+    if (elapsed >= 0 && elapsed < FAUCET_COOLDOWN_MS) {
+      rollingGrants.push({
+        timestamp: tx.timestamp,
+        hash: tx.hash,
+        amountRaw: extractFaucetGrantRawForAddress(tx, address),
+      });
+    }
   }
 
-  if (latestGrantMs <= 0) {
-    return { checked: true, inCooldown: false };
+  if (latestGrantMs <= 0 || rollingGrants.length === 0) {
+    return {
+      checked: true,
+      inCooldown: false,
+      ...(latestGrantMs > 0
+        ? { lastGrantAt: new Date(latestGrantMs).toISOString(), lastGrantTxHash: latestGrantHash }
+        : {}),
+    };
   }
 
-  const elapsed = Date.now() - latestGrantMs;
-  if (elapsed >= 0 && elapsed < FAUCET_COOLDOWN_MS) {
+  const capFlop =
+    typeof options.rolling24HourCapFlop === 'number' &&
+    Number.isFinite(options.rolling24HourCapFlop) &&
+    options.rolling24HourCapFlop > 0
+      ? Math.floor(options.rolling24HourCapFlop)
+      : DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP;
+  const capRaw = BigInt(capFlop) * ONE_FLOP_RAW;
+  const minAllowanceRaw = BigInt(DEFAULT_MIN_REFILL_ALLOWANCE_FLOP) * ONE_FLOP_RAW;
+  const minSpendRaw = options.minRefillMinerPaidRaw ?? DEFAULT_MIN_REFILL_MINER_PAID_RAW;
+
+  const allAmountsKnown = rollingGrants.every((g) => g.amountRaw !== null && g.amountRaw > 0n);
+  if (!allAmountsKnown) {
+    // Fallback conservative 24h lock when transaction payloads omit transfer amounts
+    const elapsed = nowMs - latestGrantMs;
     return {
       checked: true,
       inCooldown: true,
       lastGrantAt: new Date(latestGrantMs).toISOString(),
       lastGrantTxHash: latestGrantHash,
       hoursRemaining: Number(((FAUCET_COOLDOWN_MS - elapsed) / 3_600_000).toFixed(2)),
+      reason: 'Recent faucet grant within 24h without parseable transfer amount; waiting conservatively.',
     };
   }
 
+  const rolling24hGrantedRaw = rollingGrants.reduce((acc, g) => acc + (g.amountRaw ?? 0n), 0n);
+  const remainingRaw = capRaw > rolling24hGrantedRaw ? capRaw - rolling24hGrantedRaw : 0n;
+  const rolling24hGrantedFlop = formatRawFlop(rolling24hGrantedRaw.toString());
+  const remaining24hAllowanceFlop = formatRawFlop(remainingRaw.toString());
+
+  if (remainingRaw < minAllowanceRaw) {
+    // Compute exact time until oldest grant(s) roll off the 24h window to free >= 2 FLOP allowance
+    const oldestFirst = [...rollingGrants].sort((a, b) => a.timestamp - b.timestamp);
+    let freedRaw = remainingRaw;
+    let unlockAtMs = oldestFirst[0].timestamp + FAUCET_COOLDOWN_MS;
+    for (const g of oldestFirst) {
+      freedRaw += g.amountRaw ?? 0n;
+      unlockAtMs = g.timestamp + FAUCET_COOLDOWN_MS;
+      if (freedRaw >= minAllowanceRaw) break;
+    }
+    const msLeft = Math.max(0, unlockAtMs - nowMs);
+    return {
+      checked: true,
+      inCooldown: true,
+      lastGrantAt: new Date(latestGrantMs).toISOString(),
+      lastGrantTxHash: latestGrantHash,
+      hoursRemaining: Number((msLeft / 3_600_000).toFixed(2)),
+      rolling24hGrantedFlop,
+      remaining24hAllowanceFlop,
+      reason: `Rolling 24h faucet cap reached (${rolling24hGrantedFlop}/${capFlop} FLOP; remaining ${remaining24hAllowanceFlop} FLOP < ${DEFAULT_MIN_REFILL_ALLOWANCE_FLOP} FLOP minimum).`,
+    };
+  }
+
+  // Remaining rolling 24h allowance >= 2 FLOP: check official post-grant finalized minerPaid spend gate (>= 0.425 FLOP)
+  let channels = options.channels;
+  if (channels === undefined && options.checkPostGrantSpend !== false) {
+    const chRes = await fetchOnchainAccountChannels(explorerUrl, address);
+    if (chRes.ok) {
+      channels = chRes.channels;
+    }
+  }
+
+  if (channels === undefined) {
+    const elapsed = nowMs - latestGrantMs;
+    return {
+      checked: true,
+      inCooldown: true,
+      lastGrantAt: new Date(latestGrantMs).toISOString(),
+      lastGrantTxHash: latestGrantHash,
+      hoursRemaining: Number(((FAUCET_COOLDOWN_MS - elapsed) / 3_600_000).toFixed(2)),
+      rolling24hGrantedFlop,
+      remaining24hAllowanceFlop,
+      reason: 'Unable to verify post-grant finalized compute spend via FLOPScan; skipping refill conservatively.',
+    };
+  }
+
+  let postGrantMinerPaidRaw = 0n;
+  for (const ch of channels) {
+    if (String(ch?.status ?? '').toLowerCase() !== 'settled') continue;
+    if (ch.miner === address) continue;
+    const settledAtMs =
+      typeof ch.settlement?.timestamp === 'number' && Number.isFinite(ch.settlement.timestamp)
+        ? ch.settlement.timestamp
+        : typeof ch.updatedAt === 'number' && Number.isFinite(ch.updatedAt)
+          ? ch.updatedAt
+          : 0;
+    if (settledAtMs <= latestGrantMs) continue;
+    const paid = parseRawFlopAmount(ch.minerPaid);
+    if (paid !== null) {
+      postGrantMinerPaidRaw += paid;
+    } else {
+      const esc = parseRawFlopAmount(ch.escrow);
+      if (esc !== null) {
+        postGrantMinerPaidRaw += (esc * 85n) / 100n;
+      }
+    }
+  }
+
+  const postGrantMinerPaidFlop = formatRawFlop(postGrantMinerPaidRaw.toString());
+  if (postGrantMinerPaidRaw < minSpendRaw) {
+    const elapsed = nowMs - latestGrantMs;
+    return {
+      checked: true,
+      inCooldown: true,
+      lastGrantAt: new Date(latestGrantMs).toISOString(),
+      lastGrantTxHash: latestGrantHash,
+      hoursRemaining: Number(((FAUCET_COOLDOWN_MS - elapsed) / 3_600_000).toFixed(2)),
+      rolling24hGrantedFlop,
+      remaining24hAllowanceFlop,
+      postGrantMinerPaidFlop,
+      reason: `Post-grant finalized minerPaid spend (${postGrantMinerPaidFlop} FLOP) is below 0.425 FLOP refill threshold; spend current grant first.`,
+    };
+  }
+
+  // Qualifying refill unlocked immediately with zero address cooldown!
   return {
     checked: true,
     inCooldown: false,
     lastGrantAt: new Date(latestGrantMs).toISOString(),
     lastGrantTxHash: latestGrantHash,
+    rolling24hGrantedFlop,
+    remaining24hAllowanceFlop,
+    postGrantMinerPaidFlop,
   };
 }
 
@@ -261,7 +488,7 @@ export async function fetchOnchainAccountChannels(
 ): Promise<{ ok: boolean; channels: OnchainChannelSummary[]; error?: string }> {
   const base = explorerUrl.replace(/\/+$/, '');
   const res = await fetchJsonWithRetry<{ data?: OnchainChannelSummary[] }>(
-    `${base}/api/compute-channels?agent=${encodeURIComponent(address)}&limit=20`
+    `${base}/api/compute-channels?agent=${encodeURIComponent(address)}&limit=50`
   );
   if (!res.ok || !res.data) {
     return {
@@ -388,7 +615,7 @@ export async function runServerlessFaucetClaim(
       faucet?: {
         status?: string;
         signer?: string;
-        agent?: { claimPath?: string };
+        agent?: { claimPath?: string; rolling24HourCapFlop?: number };
       };
     }>(`${faucetBase}/limits`, 8000),
   ]);
@@ -415,12 +642,17 @@ export async function runServerlessFaucetClaim(
   const faucetSigner = limitsRes.data?.faucet?.signer || FLOP_TESTNET_FAUCET_SIGNER;
   const claimPath = limitsRes.data?.faucet?.agent?.claimPath || '/v1/testnet/agent-claims';
 
-  // 3. Stateless on-chain 24h cooldown check via FLOPScan (prevents wasted claims)
+  // 3. Stateless on-chain rolling-24h cap & post-grant spend check via FLOPScan
   if (!options.skipCooldownCheck) {
+    const rollingCapFlop =
+      typeof limitsRes.data?.faucet?.agent?.rolling24HourCapFlop === 'number'
+        ? limitsRes.data.faucet.agent.rolling24HourCapFlop
+        : DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP;
     const cooldown = await fetchOnchainFaucetCooldown(
       explorerBase,
       ss58Address,
-      faucetSigner
+      faucetSigner,
+      { rolling24HourCapFlop: rollingCapFlop }
     );
     if (cooldown.inCooldown) {
       return {
@@ -431,7 +663,9 @@ export async function runServerlessFaucetClaim(
         hoursRemaining: cooldown.hoursRemaining,
         lastGrantAt: cooldown.lastGrantAt,
         txHash: cooldown.lastGrantTxHash,
-        reason: `Already funded on-chain within 24h (${cooldown.hoursRemaining ?? 0}h remaining).`,
+        reason:
+          cooldown.reason ??
+          `Already funded on-chain within 24h (${cooldown.hoursRemaining ?? 0}h remaining).`,
         timestamp,
       };
     }
