@@ -34,6 +34,7 @@ function parseArgs(argv: string[]) {
   const via: 'auto' | 'offer' | 'force' | undefined =
     rawVia === 'auto' || rawVia === 'offer' || rawVia === 'force' ? rawVia : undefined;
   const rawMaxTokens = getValue('--max-tokens');
+  const rawMaxTurns = getValue('--max-turns');
 
   const rawEscrow = getValue('--escrow');
   const autoEscrow = rawEscrow?.toLowerCase() === 'auto';
@@ -54,6 +55,7 @@ function parseArgs(argv: string[]) {
     indexerUrl: getValue('--indexer'),
     via,
     maxTokens: rawMaxTokens ? Number(rawMaxTokens) : undefined,
+    maxTurns: rawMaxTurns ? Number(rawMaxTurns) : undefined,
     autoEscrow,
     maxAutoEscrowFlop: rawMaxEscrow ? Number(rawMaxEscrow) : undefined,
     maxSessions: rawMaxSessions ? Number(rawMaxSessions) : undefined,
@@ -85,6 +87,7 @@ async function main() {
       maxSessions: args.maxSessions,
       maxFaucetBusyAttempts: args.maxFaucetBusyAttempts,
       maxTokens: args.maxTokens,
+      maxTurns: args.maxTurns,
       skipFaucet: process.argv.includes('--skip-faucet'),
       skipSpend: process.argv.includes('--skip-spend'),
     });
@@ -139,6 +142,7 @@ async function main() {
       minerUrl: args.minerUrl,
       indexerUrl: args.indexerUrl,
       maxTokens: args.maxTokens,
+      maxTurns: args.maxTurns,
       via: args.via,
     });
     console.log(

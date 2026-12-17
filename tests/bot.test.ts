@@ -26,6 +26,7 @@ import {
   verifyRoomMessage,
 } from '../lib/crypto';
 import {
+  DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
   FLOP_TESTNET_FAUCET_SIGNER,
   FLOP_TESTNET_GENESIS_HASH,
   extractFaucetGrantRawForAddress,
@@ -41,6 +42,7 @@ import {
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
+  DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
   DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
@@ -48,19 +50,23 @@ import {
   DEFAULT_MAX_USED_OFFER_NONCE_CHECKS,
   DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
+  DEFAULT_MULTI_TURN_MAX_TURNS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES,
   FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
   FLOP_TESTNET_INDEXER_URL,
+  FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW,
   MIN_FAST_SETTLEMENT_CAP_GFLOPS,
   MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE,
   PreflightFeeAbortError,
+  buildMultiTurnFollowUpPrompt,
   buildOrganicAgentTask,
   buildTestnetIndexerCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
   computeDynamicFeeReserveRaw,
   computeFaucetSkipBalanceFloorRaw,
+  computeMultiTurnContinuationDecision,
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
@@ -74,12 +80,14 @@ import {
   floorFlopToStepRaw,
   isAgentFaucetReady,
   isAmbiguousSettlementError,
+  isBlockingChannelRecoveryOutcome,
   isMinerProfitableEscrow,
   isSdkFeeMultiplierExceededError,
   probeIndexerSdkModelHashFilter,
   reconcileAmbiguousChannelSettlement,
   sanitizeFaucetError,
   selectDirectSessionOffer,
+  shouldSkipFaucetForCurrentBatch,
 } from '../lib/flop-testnet';
 import { buildTclkOffer } from '../lib/tclk';
 
@@ -1241,7 +1249,7 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
     assert.equal(lowFee.escrowFlop, 1.0);
   }
 
-  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 2.5 FLOP (15x fee floor keeps gas <= 6.7% of escrow)
+  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 1.7 FLOP (10x fee floor keeps gas <= 10% of escrow)
   const modFee = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
     maxSpendableRaw: flopToRaw(37.3),
@@ -1249,8 +1257,8 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
   });
   assert.equal(modFee.ok, true);
   if (modFee.ok) {
-    assert.equal(modFee.escrowRaw, flopToRaw(2.5));
-    assert.equal(modFee.escrowFlop, 2.5);
+    assert.equal(modFee.escrowRaw, flopToRaw(1.7));
+    assert.equal(modFee.escrowFlop, 1.7);
   }
 
   // 3. Fractional GPUPark-style minEscrow (3.000000020000000001 FLOP) rounds up cleanly to 3.1 FLOP
@@ -1676,10 +1684,11 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 1280-token default, 12 FLOP cap, 24-slice adaptive escrow, 32B-FP8 priority, unused-nonce filter, and burst-cap ranking', () => {
-  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 1280);
-  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 12.0);
-  assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 24n);
+test('settlement throughput tuning: 1024-token multi-turn default, 6 FLOP cap, 36-slice adaptive escrow, 32B-FP8 priority, unused-nonce filter, and burst-cap ranking', () => {
+  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 1024);
+  assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 14);
+  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 6.0);
+  assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 36n);
   assert.equal(MIN_FAST_SETTLEMENT_CAP_GFLOPS, 120n);
 
   const agent = '5AgentSelf11111111111111111111111111111111111111';
@@ -1747,10 +1756,10 @@ test('settlement throughput tuning: 1280-token default, 12 FLOP cap, 24-slice ad
   assert.equal(pick2?.miner, fastSlightlyHigher);
   assert.equal(pick2?.calibratedCap, 400n);
 
-  // 4. Adaptive wallet-balance escrow scaling (free / 24, 12 FLOP cap) splits 2x faucet rollovers across ~24+ high-G_n sessions
+  // 4. Adaptive wallet-balance escrow scaling (free / 36, 6 FLOP cap) splits 100 FLOP grants across ~36 tight multi-turn sessions
   const smallBal = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(9.5),
+    maxSpendableRaw: flopToRaw(6),
     estimatedFeeRaw: flopToRaw(0.05),
     walletFreeRaw: flopToRaw(10),
   });
@@ -1759,30 +1768,30 @@ test('settlement throughput tuning: 1280-token default, 12 FLOP cap, 24-slice ad
 
   const curBal = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(12),
+    maxSpendableRaw: flopToRaw(6),
     estimatedFeeRaw: flopToRaw(0.05),
-    walletFreeRaw: flopToRaw(28.8),
+    walletFreeRaw: flopToRaw(72),
   });
   assert.equal(curBal.ok, true);
-  if (curBal.ok) assert.equal(curBal.escrowFlop, 1.2);
+  if (curBal.ok) assert.equal(curBal.escrowFlop, 2.0);
 
-  const refill235 = computeOfferTightEscrowRaw({
+  const refill100 = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(12),
+    maxSpendableRaw: flopToRaw(6),
     estimatedFeeRaw: flopToRaw(0.22),
-    walletFreeRaw: flopToRaw(235.2),
+    walletFreeRaw: flopToRaw(100),
   });
-  assert.equal(refill235.ok, true);
-  if (refill235.ok) assert.equal(refill235.escrowFlop, 9.8);
+  assert.equal(refill100.ok, true);
+  if (refill100.ok) assert.equal(refill100.escrowFlop, 2.8);
 
-  const cap1000 = computeOfferTightEscrowRaw({
+  const capHigh = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(12),
+    maxSpendableRaw: flopToRaw(6),
     estimatedFeeRaw: flopToRaw(0.05),
-    walletFreeRaw: flopToRaw(1000),
+    walletFreeRaw: flopToRaw(300),
   });
-  assert.equal(cap1000.ok, true);
-  if (cap1000.ok) assert.equal(cap1000.escrowFlop, 12.0);
+  assert.equal(capHigh.ok, true);
+  if (capHigh.ok) assert.equal(capHigh.escrowFlop, 6.0);
 
   // 5. Runtime 1014057 G_n priority: 32B-FP8 (~2.3x G_n/token) outranks 14B when affordable, falling back to 14B when excluded
   const miner32b = '5Miner32bFp8111111111111111111111111111111111111';
@@ -1942,10 +1951,11 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   assert.equal(pickFallback?.miner, flopmeshProvenMiner);
   assert.equal(pickFallback?.indexerUrl, 'https://flopmesh.com');
 
-  // 4. SDK fee ceiling raised to 105x (105e18) for runtime 1014049's 100x cap, 15x fee-to-escrow floor, and 6x miner profitability guard
+  // 4. SDK fee ceiling at 105x (105e18), auto-spend ceiling at 45x (45e18), 10x fee-to-escrow floor, and 6x miner profitability guard
   assert.equal(DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW, 105_000_000_000_000_000_000n);
+  assert.equal(DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW, 45_000_000_000_000_000_000n);
   assert.equal(DEFAULT_MAX_USED_OFFER_NONCE_CHECKS, 150);
-  assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 15n);
+  assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 10n);
   assert.equal(MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE, 6n);
 
   const highFeeSizing = computeOfferTightEscrowRaw({
@@ -1956,7 +1966,7 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   });
   assert.equal(highFeeSizing.ok, true);
   if (highFeeSizing.ok) {
-    assert.equal(highFeeSizing.escrowFlop, 15.9);
+    assert.equal(highFeeSizing.escrowFlop, 10.6);
   }
   assert.equal(isMinerProfitableEscrow(flopToRaw(15.9), flopToRaw(1.06)), true);
   assert.equal(isMinerProfitableEscrow(flopToRaw(6.4), flopToRaw(1.06)), true);
@@ -2080,7 +2090,9 @@ test('rolling-24h faucet policy: qualifying post-grant refills have zero address
           updatedAt: now - 5 * 3_600_000, // BEFORE grant158
         },
       ];
-      const noSpend = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      const noSpend = await fetchOnchainFaucetCooldown(baseUrl, ss58Address, FLOP_TESTNET_FAUCET_SIGNER, {
+        rolling24HourCapFlop: 1000,
+      });
       assert.equal(noSpend.checked, true);
       assert.equal(noSpend.inCooldown, true);
       assert.equal(noSpend.rolling24hGrantedFlop, '158');
@@ -2098,12 +2110,15 @@ test('rolling-24h faucet policy: qualifying post-grant refills have zero address
           settlement: { timestamp: now - 3_600_000 }, // AFTER grant158
         },
       ];
-      const qualified = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      const qualified = await fetchOnchainFaucetCooldown(baseUrl, ss58Address, FLOP_TESTNET_FAUCET_SIGNER, {
+        rolling24HourCapFlop: 1000,
+      });
       assert.equal(qualified.checked, true);
       assert.equal(qualified.inCooldown, false);
       assert.equal(qualified.rolling24hGrantedFlop, '158');
       assert.equal(qualified.remaining24hAllowanceFlop, '842');
       assert.equal(qualified.postGrantMinerPaidFlop, '10.2');
+      assert.equal(qualified.postGrantGrossSpendFlop, '12');
 
       // Case C: Rolling 24h grants total 999 FLOP (201 + 400 + 398, remaining 1 FLOP < 2 FLOP min allowance) -> cap cooldown!
       mockTxs = [
@@ -2111,7 +2126,9 @@ test('rolling-24h faucet policy: qualifying post-grant refills have zero address
         makeBatchGrant(400, now - 10 * 3_600_000, '22'),
         makeBatchGrant(398, now - 2 * 3_600_000, '23'),
       ];
-      const capped = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      const capped = await fetchOnchainFaucetCooldown(baseUrl, ss58Address, FLOP_TESTNET_FAUCET_SIGNER, {
+        rolling24HourCapFlop: 1000,
+      });
       assert.equal(capped.checked, true);
       assert.equal(capped.inCooldown, true);
       assert.equal(capped.rolling24hGrantedFlop, '999');
@@ -2120,6 +2137,174 @@ test('rolling-24h faucet policy: qualifying post-grant refills have zero address
         capped.hoursRemaining !== undefined && capped.hoursRemaining > 3.5 && capped.hoursRemaining < 4.5,
         `Expected ~4h remaining until 20h-old 201 FLOP grant rolls off, got ${String(capped.hoursRemaining)}`
       );
+
+      // Case D: Default Testnet 100 FLOP rolling 24h cap (Dec 17 policy) locks immediately after a 100 FLOP grant
+      assert.equal(DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP, 100);
+      mockTxs = [makeBatchGrant(100, now - 6 * 3_600_000, '24')];
+      const capped100 = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(capped100.checked, true);
+      assert.equal(capped100.inCooldown, true);
+      assert.equal(capped100.rolling24hGrantedFlop, '100');
+      assert.equal(capped100.remaining24hAllowanceFlop, '0');
     }
   );
+});
+
+test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconciliation, and multi-turn continuation guards', async () => {
+  // 1. Passive Settling dispute-window channels (604,800 blocks) NEVER freeze new sessions/refills;
+  //    active Open / PendingAck channels still strictly block overlap.
+  assert.equal(
+    isBlockingChannelRecoveryOutcome(
+      { refunded: false, action: 'not_expired_yet', details: { state: 'Settling', challengeEnd: '2129668' } },
+      'settling'
+    ),
+    false
+  );
+  assert.equal(
+    isBlockingChannelRecoveryOutcome(
+      { refunded: false, action: 'skipped_preflight', details: { state: 'Settling' } },
+      'settling'
+    ),
+    false
+  );
+  assert.equal(
+    isBlockingChannelRecoveryOutcome(
+      { refunded: false, action: 'not_expired_yet', details: { state: 'Open' } },
+      'open'
+    ),
+    true
+  );
+  assert.equal(
+    isBlockingChannelRecoveryOutcome(
+      { refunded: false, action: 'not_expired_yet', details: { state: 'PendingAck' } },
+      'pending_ack'
+    ),
+    true
+  );
+  assert.equal(
+    isBlockingChannelRecoveryOutcome({ refunded: true, action: 'timeout' }, 'open'),
+    false
+  );
+  assert.equal(
+    isBlockingChannelRecoveryOutcome({ refunded: false, action: 'already_closed' }, 'open'),
+    false
+  );
+
+  // 2. 100 FLOP cap batch gate: skips when free >= floor and gross 24h spend < 50 FLOP,
+  //    but unlocks immediately once gross 24h spend >= 50 FLOP (2x = full 100 FLOP refill!).
+  const skipWaitingSpend = shouldSkipFaucetForCurrentBatch({
+    freeRaw: flopToRaw(40),
+    nextFeeMultiplierRaw: 10n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(29.7),
+    rollingCapFlop: 100,
+  });
+  assert.equal(skipWaitingSpend.skip, true);
+
+  const unlockFull2x = shouldSkipFaucetForCurrentBatch({
+    freeRaw: flopToRaw(40),
+    nextFeeMultiplierRaw: 10n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(50.5),
+    rollingCapFlop: 100,
+  });
+  assert.equal(unlockFull2x.skip, false);
+
+  const unlockLowBalance = shouldSkipFaucetForCurrentBatch({
+    freeRaw: flopToRaw(1.5),
+    nextFeeMultiplierRaw: 10n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(10),
+    rollingCapFlop: 100,
+  });
+  assert.equal(unlockLowBalance.skip, false);
+
+  // 3. Multi-turn continuation decision enforces all 6 safety bounds cleanly
+  const baseInput = {
+    turnsCompleted: 3,
+    maxTurns: 14,
+    nowMs: 1_000_000,
+    turnBudgetDeadlineMs: 1_200_000,
+    remainingChannelBlocks: 1_000n,
+    aggregateGn: 450_000n,
+    lastTurnGn: 180_000n,
+    escrowRaw: flopToRaw(2.0),
+    pricePerGn: FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW,
+    basePerTurn: 1n,
+    effectiveCapGflops: 400_000n,
+    elapsedAuthoredBlocks: 40n,
+    maxDurationBlocks: 1_200n,
+    nextContextChars: 8_500,
+    nextWireBodyBytes: 24_000,
+  };
+  assert.equal(computeMultiTurnContinuationDecision(baseInput).continueTurns, true);
+  assert.equal(
+    computeMultiTurnContinuationDecision({ ...baseInput, turnsCompleted: 14 }).continueTurns,
+    false
+  );
+  assert.equal(
+    computeMultiTurnContinuationDecision({ ...baseInput, nowMs: 1_200_001 }).continueTurns,
+    false
+  );
+  assert.equal(
+    computeMultiTurnContinuationDecision({ ...baseInput, remainingChannelBlocks: 200n }).continueTurns,
+    false
+  );
+  assert.equal(
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 25_000 }).continueTurns,
+    false
+  );
+  assert.equal(
+    computeMultiTurnContinuationDecision({
+      ...baseInput,
+      escrowRaw: flopToRaw(0.5),
+      aggregateGn: 21_500_000n,
+      lastTurnGn: 1_000_000n,
+    }).continueTurns,
+    false
+  );
+  assert.equal(
+    computeMultiTurnContinuationDecision({
+      ...baseInput,
+      effectiveCapGflops: 5_000n, // slow 5k G/s miner -> cap * (40 + 90) = 650k < 450k + 243k
+    }).continueTurns,
+    false
+  );
+
+  const follow1 = buildMultiTurnFollowUpPrompt('Substrate invariants', 1, 'Prior excerpt about cooperative settle', 'Verify invariants');
+  const follow2 = buildMultiTurnFollowUpPrompt('Substrate invariants', 2, 'Second turn output details here');
+  const follow3 = buildMultiTurnFollowUpPrompt('Substrate invariants', 3, 'Third turn state machine summary');
+  assert.ok(follow1.includes('Verify invariants'));
+  assert.notEqual(follow2, follow3);
+
+  // 4. Runtime 1014057 G_n-based voucher mint reconciliation (when FLOPScan channels 503s and RPC is closed)
+  const verifiedGn = 3_250_000n;
+  const expected1014057Units = verifiedGn * FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW + 12n; // 12 turns
+  const rec1014057 = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: '5AgentTest11111111111111111111111111111111111111',
+    channelIdHex: '0x' + 'cd'.repeat(32),
+    escrowRaw: flopToRaw(2.0),
+    openedMinBlock: 1_537_000n,
+    verifiedGn,
+    maxPolls: 1,
+    pollDelayMs: 0,
+    fetchChannels: async () => ({ ok: false, channels: [], error: 'HTTP 503' }),
+    readRpcChannelState: async () => 'closed',
+    fetchVouchers: async () => ({
+      ok: true,
+      status: 200,
+      data: {
+        address: '5AgentTest11111111111111111111111111111111111111',
+        streams: [],
+        recent: [
+          {
+            blockNumber: 1_537_120,
+            instrument: '0x9eeb',
+            source: 'agent',
+            units: expected1014057Units.toString(),
+          },
+        ],
+      },
+    }),
+  });
+  assert.equal(rec1014057.outcome, 'settled');
+  assert.equal(rec1014057.via, 'flopscan_voucher_and_rpc');
 });

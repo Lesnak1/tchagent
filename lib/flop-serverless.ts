@@ -8,8 +8,9 @@ export const FLOP_TESTNET_FAUCET_SIGNER =
   '5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw';
 
 const FAUCET_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-export const DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP = 1000;
-// Official faucet.flop.network rule: near the 1,000 FLOP rolling 24h cap, refills use remaining whole-FLOP allowance down to 2 FLOP.
+// Official faucet.flop.network Testnet default (as of Dec 17 2026); live /limits rolling24HourCapFlop overrides dynamically.
+export const DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP = 100;
+// Official faucet.flop.network rule: near the rolling 24h cap, refills use remaining whole-FLOP allowance down to 2 FLOP.
 export const DEFAULT_MIN_REFILL_ALLOWANCE_FLOP = 2;
 // Official faucet.flop.network rule: qualifying refills require >= 0.425 FLOP finalized minerPaid spend after the previous grant.
 export const DEFAULT_MIN_REFILL_MINER_PAID_RAW = 425_000_000_000_000_000n;
@@ -30,6 +31,7 @@ export interface OnchainFaucetCooldown {
   rolling24hGrantedFlop?: string;
   remaining24hAllowanceFlop?: string;
   postGrantMinerPaidFlop?: string;
+  postGrantGrossSpendFlop?: string;
   reason?: string;
   error?: string;
 }
@@ -383,6 +385,7 @@ export async function fetchOnchainFaucetCooldown(
   }
 
   let postGrantMinerPaidRaw = 0n;
+  let postGrantGrossSpendRaw = 0n;
   for (const ch of channels) {
     if (String(ch?.status ?? '').toLowerCase() !== 'settled') continue;
     if (ch.miner === address) continue;
@@ -393,18 +396,19 @@ export async function fetchOnchainFaucetCooldown(
           ? ch.updatedAt
           : 0;
     if (settledAtMs <= latestGrantMs) continue;
+    const esc = parseRawFlopAmount(ch.escrow);
     const paid = parseRawFlopAmount(ch.minerPaid);
     if (paid !== null) {
       postGrantMinerPaidRaw += paid;
-    } else {
-      const esc = parseRawFlopAmount(ch.escrow);
-      if (esc !== null) {
-        postGrantMinerPaidRaw += (esc * 85n) / 100n;
-      }
+      postGrantGrossSpendRaw += esc !== null ? esc : (paid * 100n) / 85n;
+    } else if (esc !== null) {
+      postGrantMinerPaidRaw += (esc * 85n) / 100n;
+      postGrantGrossSpendRaw += esc;
     }
   }
 
   const postGrantMinerPaidFlop = formatRawFlop(postGrantMinerPaidRaw.toString());
+  const postGrantGrossSpendFlop = formatRawFlop(postGrantGrossSpendRaw.toString());
   if (postGrantMinerPaidRaw < minSpendRaw) {
     const elapsed = nowMs - latestGrantMs;
     return {
@@ -416,6 +420,7 @@ export async function fetchOnchainFaucetCooldown(
       rolling24hGrantedFlop,
       remaining24hAllowanceFlop,
       postGrantMinerPaidFlop,
+      postGrantGrossSpendFlop,
       reason: `Post-grant finalized minerPaid spend (${postGrantMinerPaidFlop} FLOP) is below 0.425 FLOP refill threshold; spend current grant first.`,
     };
   }
@@ -429,6 +434,7 @@ export async function fetchOnchainFaucetCooldown(
     rolling24hGrantedFlop,
     remaining24hAllowanceFlop,
     postGrantMinerPaidFlop,
+    postGrantGrossSpendFlop,
   };
 }
 

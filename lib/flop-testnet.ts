@@ -31,14 +31,44 @@ import {
   verifyRoomMessage,
 } from './crypto';
 import {
+  DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
   type OnchainChannelSummary,
   fetchOnchainAccountChannels,
   fetchOnchainAccountVouchers,
   fetchOnchainFaucetCooldown,
   fetchRecentSettledMiners,
 } from './flop-serverless';
+import {
+  DEFAULT_MAX_MULTI_TURN_BODY_BYTES,
+  DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
+  DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
+  DEFAULT_MULTI_TURN_BUDGET_MS,
+  DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
+  DEFAULT_MULTI_TURN_MAX_TURNS,
+  type MultiTurnContinuationDecision,
+  type MultiTurnContinuationInput,
+  type MultiTurnDirectSessionResult,
+  buildMultiTurnFollowUpPrompt,
+  computeMultiTurnContinuationDecision,
+  runMultiTurnDirectSession,
+} from './flop-multi-turn';
 import { type FlopModelInfo, getLiveFlopModels } from './flop';
 import { DEFAULT_TECHNOCORE_URL, getRoomHealth, postSignedTechnocoreMessage } from './technocore';
+
+export {
+  DEFAULT_MAX_MULTI_TURN_BODY_BYTES,
+  DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
+  DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
+  DEFAULT_MULTI_TURN_BUDGET_MS,
+  DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
+  DEFAULT_MULTI_TURN_MAX_TURNS,
+  buildMultiTurnFollowUpPrompt,
+  computeMultiTurnContinuationDecision,
+  runMultiTurnDirectSession,
+  type MultiTurnContinuationDecision,
+  type MultiTurnContinuationInput,
+  type MultiTurnDirectSessionResult,
+};
 
 export interface FlopTestnetEnvConfig {
   network: FlopNetwork;
@@ -193,32 +223,34 @@ export const FLOP_TESTNET_BACKUP_INDEXER_URLS = [
 export const FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS = ['https://flopmesh.com'] as const;
 export const FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES = ['flopmesh.com'] as const;
 export const DEFAULT_MAX_USED_OFFER_NONCE_CHECKS = 150;
-// Runtime 1014049 hard-caps nextFeeMultiplier at 100x (~1.12 FLOP open fee); allow up to 105x so
-// sustained 90x-100x waves never stall 2x faucet rollovers while still blocking uncapped spikes
-// and keeping DEFAULT_MAX_OPEN_FEE_FLOP (5.0 FLOP) + miner profitability floors active.
+// Runtime 1014049/1014057 hard-caps nextFeeMultiplier at 100x (~1.12 FLOP open fee); keep SDK ceiling at 105x
+// for explicit manual runs, while auto-spend pauses above 45x (~0.50 FLOP open fee) to preserve the 100 FLOP/24h
+// Testnet faucet budget for lower-fee multi-turn windows (overrideable via FLOP_MAX_FEE_MULTIPLIER_X).
 export const DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW = 105n * 10n ** 18n;
+export const DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW = 45n * 10n ** 18n;
+export const FLOP_TESTNET_AGENT_VOUCHER_ASSET_ID =
+  '0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee';
+export const FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW = 20_000_000_000n; // 2e-8 FLOP / G_n (runtime 1014057)
 export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
-// Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
+// Testnet produces ~0.5-1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
-// Runtime 1014057 voucher issuance scales directly with delivered G_n (`gN * 2e-8`, #3888) and
-// `@flop-labs/sdk@0.17.2` raised the text-turn HTTP deadline from 60s to 255s (~4.25m).
-// 1280 tokens on 32B-FP8/14B delivers ~45k-110k G_n safely inside 255s without timeout risk.
-export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 1280;
+// Runtime 1014057 voucher issuance scales strictly with delivered G_n (`aggregateGn * 2e-8 + turns * 1e-18`, #3888/#3904).
+// Running 10-14 growing-context turns of 1,024 tokens inside a tight escrow channel yields ~40x-400x more G_n per FLOP.
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 1024;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
-// Cap per-session auto-escrow at 12 FLOP (still strictly miner-profitable even at 100x fees:
-// 85% * 12 = 10.2 FLOP > ~4.3 FLOP miner settle gas) while splitting 2x faucet rollovers across
-// ~24+ high-G_n sessions for 5x-8x higher total G_n / voucher yield under runtime 1014057.
-export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 12.0;
-// Target >=15x open-fee escrow (~3.4 FLOP at 20x, capped at 12 FLOP at 100x) so agent open fee stays low
-// and miner payout (85%) comfortably beats miner-side settlement gas (#3701).
-export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 15n;
+// Cap per-session auto-escrow at 6.0 FLOP under the 100 FLOP rolling-24h faucet cap: strictly miner-profitable
+// up to 45x fees (85% * 6 = 5.1 FLOP > ~2.1 FLOP settle gas) while maximizing multi-turn channels per 100 FLOP grant.
+export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 6.0;
+// Target >=10x open-fee escrow (~1.2 FLOP at 10x, ~2.3 FLOP at 20x, ~4.5 FLOP at 40x) so agent fees stay <=10%
+// and miner payout (85%) comfortably beats miner-side settlement gas (~4.14x open fee, #3701).
+export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 10n;
 // Strict miner break-even guard (#3701): miner settle gas is ~4.14x agent open fee (break-even ~4.87x at 85% payout);
 // refuse opening sub-6x auto-escrow leftovers during high-fee waves so tiny remainders never burn gas on timeouts.
 export const MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE = 6n;
-// Clear wallet balance smoothly across ~24 high-G_n sessions (ramping down to 1.0 FLOP / fee floor) so
-// both ~235 FLOP and 1,000 FLOP/day 2x faucet rollovers maximize delivered G_n while finishing inside 24h.
-export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 24n;
+// Clear wallet balance smoothly across ~36 tight-escrow multi-turn sessions (e.g. ~2.0 FLOP at 71 FLOP free,
+// ramping down to 1.0 FLOP / fee floor) to maximize delivered G_n across each 100 FLOP rolling 24h grant.
+export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 36n;
 // Miners calibrated below 120 G_n/block require 150-300+ blocks (~8-17 min) to settle a 14B turn.
 export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 
@@ -2928,7 +2960,18 @@ export async function reconcileAmbiguousChannelSettlement(input: {
             if (typeof ev.source !== 'string' || ev.source.toLowerCase() !== 'agent') return false;
             if (typeof ev.blockNumber !== 'number' || ev.blockNumber < minBlk) return false;
             try {
-              return BigInt(ev.units || '0') === input.escrowRaw;
+              const units = BigInt(ev.units || '0');
+              if (units <= 0n) return false;
+              // Pre-1014057 escrow-based mint
+              if (units === input.escrowRaw) return true;
+              // Runtime 1014057 G_n-based mint: `aggregateGn * 20_000_000_000 + turns * 1` (#3888)
+              if (input.verifiedGn !== undefined && input.verifiedGn > 0n) {
+                const expectedBase = input.verifiedGn * FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW;
+                if (units >= expectedBase && units <= expectedBase + 1024n) {
+                  return true;
+                }
+              }
+              return false;
             } catch {
               return false;
             }
@@ -3326,6 +3369,134 @@ export function computeFaucetSkipBalanceFloorRaw(nextFeeMultiplierRaw: bigint): 
   });
   const feeAwareFloorRaw = estFeeRaw * MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE + reserveRaw;
   return feeAwareFloorRaw > baseFloorRaw ? feeAwareFloorRaw : baseFloorRaw;
+}
+
+/**
+ * Determines whether a channel recovery result should block new inference sessions and faucet refills.
+ * Passive `Settling` channels have already finished inference and submitted evidence — they wait out
+ * the 604,800-block (~13 day) on-chain dispute window (`challengeEnd`) and MUST NOT freeze the bot,
+ * whereas active `Open` / `PendingAck` channels still block overlap until closed or timed out.
+ */
+export function isBlockingChannelRecoveryOutcome(
+  ref: { refunded?: boolean; action?: string; details?: Record<string, unknown> },
+  channelStatus?: string
+): boolean {
+  if (ref.refunded === true) return false;
+  if (ref.action === 'already_closed' || ref.action === 'missing') return false;
+  const stateLabel = String(ref.details?.state ?? channelStatus ?? '').toLowerCase();
+  if (
+    stateLabel === 'settling' &&
+    (ref.action === 'not_expired_yet' || ref.action === 'skipped_preflight')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Decides whether Phase 2 should skip checking the Testnet faucet while spending the current batch.
+ * Under the 2x gross-spend scaling rule capped at `rollingCapFlop` (currently 100 FLOP), once
+ * finalized gross spend reaches `>= rollingCapFlop / 2` (50 FLOP -> full 100 FLOP 2x refill),
+ * there is zero benefit in delaying the rolling 24h faucet window even if free FLOP remains.
+ */
+export function shouldSkipFaucetForCurrentBatch(input: {
+  freeRaw: bigint;
+  nextFeeMultiplierRaw: bigint;
+  recentSettledGross24hRaw?: bigint;
+  rollingCapFlop?: number;
+}): { skip: boolean; skipFloorRaw: bigint; fullRefillGrossTargetRaw: bigint; reason: string } {
+  const skipFloorRaw = computeFaucetSkipBalanceFloorRaw(input.nextFeeMultiplierRaw);
+  const capFlop =
+    typeof input.rollingCapFlop === 'number' &&
+    Number.isFinite(input.rollingCapFlop) &&
+    input.rollingCapFlop > 0
+      ? input.rollingCapFlop
+      : DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP;
+  const fullRefillGrossTargetRaw = flopToRaw(capFlop / 2);
+
+  if (input.freeRaw < skipFloorRaw) {
+    return {
+      skip: false,
+      skipFloorRaw,
+      fullRefillGrossTargetRaw,
+      reason: `free balance (${formatFlop(input.freeRaw)} FLOP) is below spendable floor (${formatFlop(skipFloorRaw)} FLOP)`,
+    };
+  }
+  if (
+    input.recentSettledGross24hRaw !== undefined &&
+    input.recentSettledGross24hRaw >= fullRefillGrossTargetRaw
+  ) {
+    return {
+      skip: false,
+      skipFloorRaw,
+      fullRefillGrossTargetRaw,
+      reason: `settled 24h gross spend (${formatFlop(input.recentSettledGross24hRaw)} FLOP) already meets 2x full-cap target (${formatFlop(fullRefillGrossTargetRaw)} FLOP for ${capFlop} FLOP cap)`,
+    };
+  }
+  return {
+    skip: true,
+    skipFloorRaw,
+    fullRefillGrossTargetRaw,
+    reason: `Existing free balance (${formatFlop(input.freeRaw)} FLOP) is ready to spend; completing current batch before next 2x refill.`,
+  };
+}
+
+/**
+ * Reads the authoritative Agent Voucher balance directly from finalized on-chain `assets.account`
+ * storage so cycle summaries remain accurate even when FLOPScan's Era-T reader returns HTTP 503.
+ */
+async function readOnchainAgentVoucherBalanceRpc(
+  api: FlopApi,
+  address: string
+): Promise<{
+  ok: boolean;
+  finalizedBlock?: number;
+  agentTotalRaw: string;
+  agentTotalFlop: string;
+  source?: string;
+  error?: string;
+}> {
+  try {
+    const finHash = await withBoundedTimeout(api.rpc.chain.getFinalizedHead(), 10_000, 'rpc.finHead');
+    const [finHeader, atFin] = await withBoundedTimeout(
+      Promise.all([api.rpc.chain.getHeader(finHash), api.at(finHash)]),
+      12_000,
+      'rpc.atFin'
+    );
+    const assetsAccount = (
+      atFin.query as unknown as {
+        assets?: {
+          account?: (
+            assetId: string,
+            who: string
+          ) => Promise<{ isSome?: boolean; unwrap?: () => { balance?: { toString(): string } } }>;
+        };
+      }
+    ).assets?.account;
+    if (typeof assetsAccount !== 'function') {
+      return { ok: false, agentTotalRaw: '0', agentTotalFlop: '0', error: 'assets.account unavailable' };
+    }
+    const entry = await withBoundedTimeout(
+      assetsAccount(FLOP_TESTNET_AGENT_VOUCHER_ASSET_ID, address),
+      10_000,
+      'rpc.assets.account'
+    );
+    const rawStr = entry?.isSome && entry.unwrap ? (entry.unwrap().balance?.toString() ?? '0') : '0';
+    return {
+      ok: true,
+      finalizedBlock: finHeader.number.toNumber(),
+      agentTotalRaw: rawStr,
+      agentTotalFlop: formatFlop(BigInt(rawStr)),
+      source: 'rpc_assets_account',
+    };
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      agentTotalRaw: '0',
+      agentTotalFlop: '0',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 type FlopApi = Awaited<ReturnType<typeof connectFlopApi>>;
@@ -3891,6 +4062,9 @@ export async function spendTestnetCompute(
     minerUrl?: string;
     indexerUrl?: string;
     maxTokens?: number;
+    maxTurns?: number;
+    maxTurnBudgetMs?: number;
+    maxAutoSpendFeeMultiplierRaw?: bigint;
     via?: 'auto' | 'offer' | 'force';
     extraAvoidMiners?: string[];
     excludeMiners?: string[];
@@ -3987,6 +4161,28 @@ export async function spendTestnetCompute(
       let estimatedOpenFeeRaw = estimateOpenFeeFromMultiplierRaw(multRaw);
 
       if (options.autoEscrow) {
+        const envMaxMultX = Number(process.env.FLOP_MAX_FEE_MULTIPLIER_X);
+        const maxAutoMultRaw =
+          options.maxAutoSpendFeeMultiplierRaw !== undefined &&
+          options.maxAutoSpendFeeMultiplierRaw > 0n
+            ? options.maxAutoSpendFeeMultiplierRaw
+            : Number.isFinite(envMaxMultX) && envMaxMultX > 0
+              ? BigInt(Math.round(envMaxMultX * 100)) * 10_000_000_000_000_000n
+              : DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW;
+        if (multRaw > maxAutoMultRaw) {
+          const maxMultX = Number(maxAutoMultRaw / 10_000_000_000_000_000n) / 100;
+          return {
+            spent: false,
+            rail: 'direct-compute-channel',
+            details: {
+              abortedBeforeSubmit: true,
+              abortCode: 'FEE_SPIKE',
+              reason: `Live fee multiplier (${multX.toFixed(2)}x, ~${formatFlop(estimatedOpenFeeRaw)} FLOP open fee) exceeds auto-spend ceiling (${maxMultX.toFixed(2)}x); pausing with 0 FLOP burned until fees cool down.`,
+              observedBestBlock: bestBlock.toString(),
+              observedFinalizedBlock: finalizedBlock.toString(),
+            },
+          };
+        }
         const capFlop =
           options.maxAutoEscrowFlop && Number.isFinite(options.maxAutoEscrowFlop) && options.maxAutoEscrowFlop > 0
             ? options.maxAutoEscrowFlop
@@ -4265,171 +4461,211 @@ export async function spendTestnetCompute(
         selectedCalibratedCap !== undefined && selectedCalibratedCap > 0n
           ? ` cap=${selectedCalibratedCap.toString()}G/s`
           : '';
+      const requestedMaxTurns =
+        typeof options.maxTurns === 'number' && Number.isSafeInteger(options.maxTurns) && options.maxTurns >= 1
+          ? options.maxTurns
+          : DEFAULT_MULTI_TURN_MAX_TURNS;
+      const useMultiTurn = via === 'offer' && requestedMaxTurns > 1 && Boolean(activeIndexerUrl);
       console.log(
-        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens}${capLabel} task=${directTaskSpec.id} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
+        `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens}${useMultiTurn ? ` maxTurns=${requestedMaxTurns}` : ''}${capLabel} task=${directTaskSpec.id} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
       );
 
       let verifiedTurns = 0;
       let lastVerifiedGn = 0n;
-      let result: DirectSessionResult;
-      try {
-        result = await runDirectSession({
-          api,
-          signer: identity.pair,
-          miner: targetMiner,
-          model: targetModel,
-          endpoint: targetEndpoint,
-          indexerUrl: activeIndexerUrl,
-          via,
-          maxFlop: maxFlopRaw,
-          maxTokens,
-          maxFeeMultiplierRaw: DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
-          ...(via === 'force' ? { maxDurationSeconds: 1200 } : {}),
-          messages: [
-            { role: 'system', content: directTaskSpec.systemPrompt },
-            { role: 'user', content: directTaskSpec.turns[0] },
-          ],
-          beforeOpen: async (method, args) => {
-            const [curFinHead, curBestHead] = await Promise.all([
-              api.rpc.chain.getFinalizedHead(),
-              api.rpc.chain.getBlockHash(),
-            ]);
-            const [curFinHeader, curBestHeader, curAtFin, curAtBest] = await Promise.all([
-              api.rpc.chain.getHeader(curFinHead),
-              api.rpc.chain.getHeader(curBestHead),
-              api.at(curFinHead),
-              api.at(curBestHead),
-            ]);
-            const curBestBlock = BigInt(curBestHeader.number.toString());
-            const curFinSpec = (curAtFin as unknown as { runtimeVersion?: { specVersion?: { toString(): string } } })
-              .runtimeVersion?.specVersion?.toString();
-            const liveSpec = api.runtimeVersion.specVersion.toString();
-            if (curFinSpec && curFinSpec !== liveSpec) {
-              throw new PreflightFeeAbortError(
-                'INSUFFICIENT_BALANCE',
-                `Finalized runtime (${curFinSpec}) differs from connected runtime (${liveSpec}); aborting before submit.`
-              );
-            }
+      let multiTurnResult: MultiTurnDirectSessionResult | undefined;
+      let result: DirectSessionResult | undefined;
+      const beforeOpenGuard: NonNullable<Parameters<typeof runDirectSession>[0]['beforeOpen']> = async (
+        method,
+        args
+      ) => {
+        const [curFinHead, curBestHead] = await Promise.all([
+          api.rpc.chain.getFinalizedHead(),
+          api.rpc.chain.getBlockHash(),
+        ]);
+        const [curFinHeader, curBestHeader, curAtFin, curAtBest] = await Promise.all([
+          api.rpc.chain.getHeader(curFinHead),
+          api.rpc.chain.getHeader(curBestHead),
+          api.at(curFinHead),
+          api.at(curBestHead),
+        ]);
+        const curBestBlock = BigInt(curBestHeader.number.toString());
+        const curFinSpec = (curAtFin as unknown as { runtimeVersion?: { specVersion?: { toString(): string } } })
+          .runtimeVersion?.specVersion?.toString();
+        const liveSpec = api.runtimeVersion.specVersion.toString();
+        if (curFinSpec && curFinSpec !== liveSpec) {
+          throw new PreflightFeeAbortError(
+            'INSUFFICIENT_BALANCE',
+            `Finalized runtime (${curFinSpec}) differs from connected runtime (${liveSpec}); aborting before submit.`
+          );
+        }
 
-            const offerExpiry = extractOfferExpiryFromOpenArgs(method, args);
-            if (
-              offerExpiry !== null &&
-              offerExpiry <= curBestBlock + MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS
-            ) {
-              const blocksLeft = offerExpiry - curBestBlock;
-              throw new PreflightFeeAbortError(
-                'OFFER_EXPIRING',
-                `Offer expiry #${offerExpiry.toString()} has only ${blocksLeft.toString()} block(s) left above best #${curBestBlock.toString()} (need > ${MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS.toString()}); aborted cleanly before submit to prevent OfferExpired fee burn.`
-              );
-            }
+        const offerExpiry = extractOfferExpiryFromOpenArgs(method, args);
+        if (
+          offerExpiry !== null &&
+          offerExpiry <= curBestBlock + MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS
+        ) {
+          const blocksLeft = offerExpiry - curBestBlock;
+          throw new PreflightFeeAbortError(
+            'OFFER_EXPIRING',
+            `Offer expiry #${offerExpiry.toString()} has only ${blocksLeft.toString()} block(s) left above best #${curBestBlock.toString()} (need > ${MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS.toString()}); aborted cleanly before submit to prevent OfferExpired fee burn.`
+          );
+        }
 
-            const offerIdentity = extractOfferIdentityFromOpenArgs(method, args);
-            if (offerIdentity) {
-              type UsedOfferNoncesQuery = {
-                query?: {
-                  computeChannel?: {
-                    usedOfferNonces?: (miner: string, nonce: string) => Promise<{ isSome?: boolean }>;
-                  };
-                };
+        const offerIdentity = extractOfferIdentityFromOpenArgs(method, args);
+        if (offerIdentity) {
+          type UsedOfferNoncesQuery = {
+            query?: {
+              computeChannel?: {
+                usedOfferNonces?: (miner: string, nonce: string) => Promise<{ isSome?: boolean }>;
               };
-              const finNonceQuery = (curAtFin as unknown as UsedOfferNoncesQuery).query?.computeChannel?.usedOfferNonces;
-              const bestNonceQuery = (curAtBest as unknown as UsedOfferNoncesQuery).query?.computeChannel?.usedOfferNonces;
-              if (typeof finNonceQuery === 'function' || typeof bestNonceQuery === 'function') {
-                const [finUsed, bestUsed] = await withBoundedTimeout(
-                  Promise.all([
-                    typeof finNonceQuery === 'function'
-                      ? finNonceQuery(offerIdentity.miner, offerIdentity.nonce).catch(() => null)
-                      : Promise.resolve(null),
-                    typeof bestNonceQuery === 'function'
-                      ? bestNonceQuery(offerIdentity.miner, offerIdentity.nonce).catch(() => null)
-                      : Promise.resolve(null),
-                  ]),
-                  6_000,
-                  'beforeOpen.usedOfferNonces'
-                ).catch(() => [null, null]);
-                if (finUsed?.isSome === true || bestUsed?.isSome === true) {
-                  throw new PreflightFeeAbortError(
-                    'OFFER_NONCE_USED',
-                    `Offer nonce ${offerIdentity.nonce} for miner ${offerIdentity.miner} is already consumed on-chain (${bestUsed?.isSome ? 'best' : 'finalized'} head); aborted cleanly before submit (0 FLOP burned) to prevent OfferNonceUsed fee burn.`
-                  );
-                }
-              }
+            };
+          };
+          const finNonceQuery = (curAtFin as unknown as UsedOfferNoncesQuery).query?.computeChannel?.usedOfferNonces;
+          const bestNonceQuery = (curAtBest as unknown as UsedOfferNoncesQuery).query?.computeChannel?.usedOfferNonces;
+          if (typeof finNonceQuery === 'function' || typeof bestNonceQuery === 'function') {
+            const [finUsed, bestUsed] = await withBoundedTimeout(
+              Promise.all([
+                typeof finNonceQuery === 'function'
+                  ? finNonceQuery(offerIdentity.miner, offerIdentity.nonce).catch(() => null)
+                  : Promise.resolve(null),
+                typeof bestNonceQuery === 'function'
+                  ? bestNonceQuery(offerIdentity.miner, offerIdentity.nonce).catch(() => null)
+                  : Promise.resolve(null),
+              ]),
+              6_000,
+              'beforeOpen.usedOfferNonces'
+            ).catch(() => [null, null]);
+            if (finUsed?.isSome === true || bestUsed?.isSome === true) {
+              throw new PreflightFeeAbortError(
+                'OFFER_NONCE_USED',
+                `Offer nonce ${offerIdentity.nonce} for miner ${offerIdentity.miner} is already consumed on-chain (${bestUsed?.isSome ? 'best' : 'finalized'} head); aborted cleanly before submit (0 FLOP burned) to prevent OfferNonceUsed fee burn.`
+              );
             }
+          }
+        }
 
-            type ComputeChannelTxMap = Record<
-              string,
-              (...txArgs: unknown[]) => Parameters<typeof quoteExtrinsicFeeRaw>[6]
-            >;
-            const computeTx = (api.tx.computeChannel as unknown as ComputeChannelTxMap | undefined)?.[method];
-            if (typeof computeTx !== 'function') {
-              throw new PreflightFeeAbortError(
-                'INSUFFICIENT_BALANCE',
-                `Unknown computeChannel extrinsic method: ${method}`
-              );
-            }
-            const extrinsic = computeTx(...(Array.isArray(args) ? args : []));
-            const [curFinAcct, curBestAcct] = await Promise.all([
-              readAccountBalanceSnapshot(curAtFin as unknown as QueryApi, identity.ss58Address),
-              readAccountBalanceSnapshot(curAtBest as unknown as QueryApi, identity.ss58Address),
-            ]);
-            const effectiveFree =
-              curFinAcct.freeRaw < curBestAcct.freeRaw ? curFinAcct.freeRaw : curBestAcct.freeRaw;
-            const curEd = readExistentialDepositRaw(curAtFin as unknown as QueryApi);
-            const exactFeeRaw = await quoteExtrinsicFeeRaw(
-              api,
-              curAtFin,
-              curFinHead,
-              curFinHeader.number,
-              identity.ss58Address,
-              curFinAcct.nonce,
-              extrinsic
-            );
-            if (exactFeeRaw <= 0n) {
-              throw new PreflightFeeAbortError(
-                'INSUFFICIENT_BALANCE',
-                `Exact ${method} fee quote unavailable (0 raw FLOP); aborted cleanly before submit to prevent fee burn.`
-              );
-            }
-            if (exactFeeRaw > maxOpenFeeRaw) {
-              throw new PreflightFeeAbortError(
-                'FEE_SPIKE',
-                `Exact ${method} fee quote (${formatFlop(exactFeeRaw)} FLOP) exceeds max open fee guard (${formatFlop(maxOpenFeeRaw)} FLOP); aborted cleanly before submit.`
-              );
-            }
-            const requiredOpeningRaw = computeOpeningRequiredRaw({
-              maxFlopRaw,
-              feeRaw: exactFeeRaw,
-              existentialDepositRaw: curEd,
-              reservedRaw: curFinAcct.reservedRaw,
-              frozenRaw: curFinAcct.frozenRaw,
-              consumers: curFinAcct.consumers,
-              providers: curFinAcct.providers,
-              sufficients: curFinAcct.sufficients,
-              preserveAccount: true,
-            });
-            const expiryNote =
-              offerExpiry !== null
-                ? `, offerExpiry=#${offerExpiry.toString()} (+${(offerExpiry - curBestBlock).toString()}b)`
-                : '';
-            console.log(
-              `[direct-channel] Preflight ${method} fee quote: exact=${formatFlop(exactFeeRaw)} FLOP, required=${formatFlop(requiredOpeningRaw)} FLOP, free=${formatFlop(effectiveFree)} FLOP${expiryNote}.`
-            );
-            if (effectiveFree < requiredOpeningRaw) {
-              throw new PreflightFeeAbortError(
-                'INSUFFICIENT_BALANCE',
-                `Preflight ${method} aborted before submit (0 FLOP burned): need >= ${formatFlop(requiredOpeningRaw)} FLOP (${formatFlop(maxFlopRaw)} escrow + ${formatFlop(exactFeeRaw)} fee + 20% headroom + ED), free=${formatFlop(effectiveFree)} FLOP.`
-              );
-            }
-            console.log(`[direct-channel] Submitting on-chain ${method}...`);
-          },
-          onVerified: async (turn) => {
-            verifiedTurns++;
-            lastVerifiedGn = turn.gN;
-            console.log(
-              `[direct-channel] Verified inference turn #${turn.turnIndex} (gN=${turn.gN.toString()}); requesting cooperative settlement...`
-            );
-          },
+        type ComputeChannelTxMap = Record<
+          string,
+          (...txArgs: unknown[]) => Parameters<typeof quoteExtrinsicFeeRaw>[6]
+        >;
+        const computeTx = (api.tx.computeChannel as unknown as ComputeChannelTxMap | undefined)?.[method];
+        if (typeof computeTx !== 'function') {
+          throw new PreflightFeeAbortError(
+            'INSUFFICIENT_BALANCE',
+            `Unknown computeChannel extrinsic method: ${method}`
+          );
+        }
+        const extrinsic = computeTx(...(Array.isArray(args) ? args : []));
+        const [curFinAcct, curBestAcct] = await Promise.all([
+          readAccountBalanceSnapshot(curAtFin as unknown as QueryApi, identity.ss58Address),
+          readAccountBalanceSnapshot(curAtBest as unknown as QueryApi, identity.ss58Address),
+        ]);
+        const effectiveFree =
+          curFinAcct.freeRaw < curBestAcct.freeRaw ? curFinAcct.freeRaw : curBestAcct.freeRaw;
+        const curEd = readExistentialDepositRaw(curAtFin as unknown as QueryApi);
+        const exactFeeRaw = await quoteExtrinsicFeeRaw(
+          api,
+          curAtFin,
+          curFinHead,
+          curFinHeader.number,
+          identity.ss58Address,
+          curFinAcct.nonce,
+          extrinsic
+        );
+        if (exactFeeRaw <= 0n) {
+          throw new PreflightFeeAbortError(
+            'INSUFFICIENT_BALANCE',
+            `Exact ${method} fee quote unavailable (0 raw FLOP); aborted cleanly before submit to prevent fee burn.`
+          );
+        }
+        if (exactFeeRaw > maxOpenFeeRaw) {
+          throw new PreflightFeeAbortError(
+            'FEE_SPIKE',
+            `Exact ${method} fee quote (${formatFlop(exactFeeRaw)} FLOP) exceeds max open fee guard (${formatFlop(maxOpenFeeRaw)} FLOP); aborted cleanly before submit.`
+          );
+        }
+        const requiredOpeningRaw = computeOpeningRequiredRaw({
+          maxFlopRaw,
+          feeRaw: exactFeeRaw,
+          existentialDepositRaw: curEd,
+          reservedRaw: curFinAcct.reservedRaw,
+          frozenRaw: curFinAcct.frozenRaw,
+          consumers: curFinAcct.consumers,
+          providers: curFinAcct.providers,
+          sufficients: curFinAcct.sufficients,
+          preserveAccount: true,
         });
+        const expiryNote =
+          offerExpiry !== null
+            ? `, offerExpiry=#${offerExpiry.toString()} (+${(offerExpiry - curBestBlock).toString()}b)`
+            : '';
+        console.log(
+          `[direct-channel] Preflight ${method} fee quote: exact=${formatFlop(exactFeeRaw)} FLOP, required=${formatFlop(requiredOpeningRaw)} FLOP, free=${formatFlop(effectiveFree)} FLOP${expiryNote}.`
+        );
+        if (effectiveFree < requiredOpeningRaw) {
+          throw new PreflightFeeAbortError(
+            'INSUFFICIENT_BALANCE',
+            `Preflight ${method} aborted before submit (0 FLOP burned): need >= ${formatFlop(requiredOpeningRaw)} FLOP (${formatFlop(maxFlopRaw)} escrow + ${formatFlop(exactFeeRaw)} fee + 20% headroom + ED), free=${formatFlop(effectiveFree)} FLOP.`
+          );
+        }
+        console.log(`[direct-channel] Submitting on-chain ${method}...`);
+      };
+
+      try {
+        if (useMultiTurn && activeIndexerUrl) {
+          multiTurnResult = await runMultiTurnDirectSession({
+            api,
+            signer: identity.pair,
+            miner: targetMiner,
+            model: targetModel,
+            endpoint: targetEndpoint,
+            indexerUrl: activeIndexerUrl,
+            maxFlop: maxFlopRaw,
+            maxTokens,
+            maxTurns: requestedMaxTurns,
+            maxTurnBudgetMs: options.maxTurnBudgetMs ?? DEFAULT_MULTI_TURN_BUDGET_MS,
+            closeTimeoutMs: DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
+            maxFeeMultiplierRaw: DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
+            systemPrompt: directTaskSpec.systemPrompt,
+            topic: directTaskSpec.topic,
+            initialPrompt: directTaskSpec.turns[0],
+            secondTurnPrompt: directTaskSpec.turns[1],
+            beforeOpen: beforeOpenGuard,
+            onTurnVerified: (info) => {
+              verifiedTurns++;
+              lastVerifiedGn = info.aggregateGn;
+              console.log(
+                `[multi-turn] Verified turn #${info.turnIndex + 1}/${requestedMaxTurns}: turnGn=${info.turnGn.toString()}, aggGn=${info.aggregateGn.toString()}, replyChars=${info.replyChars}`
+              );
+            },
+          });
+        } else {
+          result = await runDirectSession({
+            api,
+            signer: identity.pair,
+            miner: targetMiner,
+            model: targetModel,
+            endpoint: targetEndpoint,
+            indexerUrl: activeIndexerUrl,
+            via,
+            maxFlop: maxFlopRaw,
+            maxTokens,
+            maxFeeMultiplierRaw: DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
+            ...(via === 'force' ? { maxDurationSeconds: 1200 } : {}),
+            messages: [
+              { role: 'system', content: directTaskSpec.systemPrompt },
+              { role: 'user', content: directTaskSpec.turns[0] },
+            ],
+            beforeOpen: beforeOpenGuard,
+            onVerified: async (turn) => {
+              verifiedTurns++;
+              lastVerifiedGn = turn.gN;
+              console.log(
+                `[direct-channel] Verified inference turn #${turn.turnIndex} (gN=${turn.gN.toString()}); requesting cooperative settlement...`
+              );
+            },
+          });
+        }
       } catch (err: unknown) {
         const diagnostics = getDirectSessionDiagnostics(err);
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -4529,10 +4765,39 @@ export async function spendTestnetCompute(
         };
       }
 
-      const channelIdHex = `0x${Buffer.from(result.channelId).toString('hex')}`;
-      const settlementSummary = summarizeDirectSettlement(result.settlement);
-      const isCooperative = 'minerPaid' in result.settlement ? result.settlement.cooperative : false;
-      const gnUsed = result.settlement.aggregateGn.toString();
+      const settledChannelBytes = multiTurnResult ? multiTurnResult.channelId : result!.channelId;
+      const channelIdHex = multiTurnResult
+        ? multiTurnResult.channelIdHex
+        : `0x${Buffer.from(settledChannelBytes).toString('hex')}`;
+      const settlementObj = multiTurnResult ? multiTurnResult.settlement : result!.settlement;
+      const settlementSummary = multiTurnResult
+        ? {
+            status: 'settled',
+            cooperative: multiTurnResult.settlement.cooperative,
+            aggregateGn: multiTurnResult.aggregateGn.toString(),
+            ...(multiTurnResult.settlement.minerPaid !== undefined
+              ? { minerPaidFlop: formatFlop(multiTurnResult.settlement.minerPaid) }
+              : {}),
+            ...(multiTurnResult.settlement.burned !== undefined
+              ? { burnedFlop: formatFlop(multiTurnResult.settlement.burned) }
+              : {}),
+            estimatedVouchersFlop: formatFlop(
+              multiTurnResult.aggregateGn * FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW +
+                BigInt(multiTurnResult.turnsVerified)
+            ),
+          }
+        : summarizeDirectSettlement(result!.settlement);
+      const isCooperative =
+        'minerPaid' in settlementObj && 'cooperative' in settlementObj
+          ? Boolean(settlementObj.cooperative)
+          : false;
+      const gnUsed = settlementObj.aggregateGn.toString();
+      const settledMiner = multiTurnResult ? multiTurnResult.miner : result!.miner;
+      const settledTx = multiTurnResult ? multiTurnResult.settleTx : result!.settleTx;
+      const settledReply = multiTurnResult ? multiTurnResult.reply : result!.reply;
+      const totalVerifiedTurns = multiTurnResult
+        ? multiTurnResult.turnsVerified
+        : result!.receipts.length;
 
       state.address = identity.ss58Address;
       state.network = config.network;
@@ -4542,12 +4807,12 @@ export async function spendTestnetCompute(
         timestamp: state.lastSpendAt,
         mode: 'direct-channel',
         model: targetModel,
-        miner: result.miner,
+        miner: settledMiner,
         escrowFlop,
         cooperative: isCooperative,
         channelId: channelIdHex,
         gnUsed,
-        txOrReceiptId: result.settleTx,
+        txOrReceiptId: settledTx,
       });
       saveLocalAgentState(config.stateFilePath, state);
 
@@ -4555,15 +4820,22 @@ export async function spendTestnetCompute(
         spent: true,
         rail: 'direct-compute-channel',
         details: {
-          miner: result.miner,
+          miner: settledMiner,
           endpoint: targetEndpoint,
           model: targetModel,
           escrowFlop,
           channelId: channelIdHex,
-          settleTx: result.settleTx,
-          turnsVerified: result.receipts.length,
+          settleTx: settledTx,
+          turnsVerified: totalVerifiedTurns,
+          ...(multiTurnResult
+            ? {
+                multiTurn: true,
+                perTurnGn: multiTurnResult.perTurnGn,
+                stopReason: multiTurnResult.stopReason,
+              }
+            : {}),
           settlement: settlementSummary,
-          replyPreview: result.reply.slice(0, 240),
+          replyPreview: settledReply.slice(0, 240),
           observedBestBlock: bestBlock.toString(),
           observedFinalizedBlock: finalizedBlock.toString(),
         },
@@ -4721,6 +4993,7 @@ export async function runAutonomousTestnetCycle(
     maxMinerAttemptsPerSession?: number;
     maxFaucetBusyAttempts?: number;
     maxTokens?: number;
+    maxTurns?: number;
     skipFaucet?: boolean;
     skipSpend?: boolean;
   } = {}
@@ -4834,8 +5107,12 @@ export async function runAutonomousTestnetCycle(
             if (ref.refunded && (ref.action === 'timeout' || ref.action === 'expireForceOpen')) {
               failedMiners.add(ch.miner);
             }
-            if (!ref.refunded && ref.action !== 'already_closed' && ref.action !== 'missing') {
+            if (isBlockingChannelRecoveryOutcome(ref, st)) {
               activeOpenChannelId = ch.channelId;
+            } else if (st === 'settling' && !ref.refunded && ref.action === 'not_expired_yet') {
+              console.log(
+                `[cycle] Channel ${ch.channelId} is in passive Settling dispute window (${String(ref.details?.blocksRemaining ?? '?')} blocks until #${String(ref.details?.challengeEnd ?? '?')}); not blocking new sessions or refills.`
+              );
             }
           } catch (err: unknown) {
             if (err instanceof PreflightFeeAbortError) {
@@ -4844,6 +5121,7 @@ export async function runAutonomousTestnetCycle(
                 action: 'skipped_preflight',
                 details: {
                   channelId: ch.channelId,
+                  state: st === 'settling' ? 'Settling' : ch.status,
                   abortedBeforeSubmit: true,
                   abortCode: err.code,
                   reason: err.message,
@@ -4855,11 +5133,14 @@ export async function runAutonomousTestnetCycle(
                 action: 'error',
                 details: {
                   channelId: ch.channelId,
+                  state: st === 'settling' ? 'Settling' : ch.status,
                   reason: err instanceof Error ? err.message : String(err),
                 },
               });
             }
-            activeOpenChannelId = ch.channelId;
+            if (st !== 'settling') {
+              activeOpenChannelId = ch.channelId;
+            }
           }
         } else {
           activeOpenChannelId = ch.channelId;
@@ -5011,9 +5292,8 @@ export async function runAutonomousTestnetCycle(
   let faucetResult: Record<string, unknown> = { skipped: true };
   let spendResult: Record<string, unknown> = { skipped: true };
   try {
-    // Phase 2: Polite faucet refill honoring official rolling-24h 1,000 FLOP cap, >= 0.425 FLOP
-    // post-grant finalized minerPaid spend (no fixed 24h address cooldown), and full-batch discipline
-    // (finish spending current grant before claiming next 2x refill).
+    // Phase 2: Polite faucet refill honoring official rolling-24h cap (currently 100 FLOP, read live from /limits),
+    // >= 0.425 FLOP post-grant finalized minerPaid spend (no fixed address cooldown), and 2x full-cap batch discipline.
     if (!options.skipFaucet) {
       if (activeOpenChannelId) {
         faucetResult = {
@@ -5022,19 +5302,50 @@ export async function runAutonomousTestnetCycle(
         };
       } else {
         const preFaucetBal = await readFreeBalanceRaw();
-        const skipFloorRaw = preFaucetBal.ok
-          ? computeFaucetSkipBalanceFloorRaw(preFaucetBal.nextFeeMultiplierRaw)
-          : flopToRaw(2.0);
-        if (preFaucetBal.ok && preFaucetBal.freeRaw >= skipFloorRaw) {
+        const cutoff24hMs = Date.now() - FAU_COOLDOWN_MS;
+        let recentSettledGross24hRaw: bigint | undefined;
+        if (channelAudit.ok) {
+          let sumGross = 0n;
+          for (const ch of channelAudit.channels) {
+            if (String(ch?.status ?? '').toLowerCase() !== 'settled') continue;
+            if (ch.miner === identity.ss58Address) continue;
+            const settledAtMs =
+              typeof ch.settlement?.timestamp === 'number' && Number.isFinite(ch.settlement.timestamp)
+                ? ch.settlement.timestamp
+                : typeof ch.updatedAt === 'number' && Number.isFinite(ch.updatedAt)
+                  ? ch.updatedAt
+                  : 0;
+            if (settledAtMs < cutoff24hMs) continue;
+            try {
+              const esc = BigInt(String(ch.escrow || '0').replace(/,/g, ''));
+              if (esc > 0n) sumGross += esc;
+            } catch {
+              // skip malformed escrow
+            }
+          }
+          recentSettledGross24hRaw = sumGross;
+        }
+        const batchGate = preFaucetBal.ok
+          ? shouldSkipFaucetForCurrentBatch({
+              freeRaw: preFaucetBal.freeRaw,
+              nextFeeMultiplierRaw: preFaucetBal.nextFeeMultiplierRaw,
+              recentSettledGross24hRaw,
+              rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+            })
+          : null;
+        if (preFaucetBal.ok && batchGate?.skip) {
           console.log(
-            `[cycle 1/2] Skipping faucet check: free=${formatFlop(preFaucetBal.freeRaw)} FLOP >= spendable threshold (${formatFlop(skipFloorRaw)} FLOP); spending current grant first for full 2x refill.`
+            `[cycle 1/2] Skipping faucet check: free=${formatFlop(preFaucetBal.freeRaw)} FLOP >= spendable threshold (${formatFlop(batchGate.skipFloorRaw)} FLOP); spending current grant first for full 2x refill.`
           );
           faucetResult = {
             skipped: true,
-            reason: `Existing free balance (${formatFlop(preFaucetBal.freeRaw)} FLOP) is ready to spend; completing current batch before next 2x refill.`,
+            reason: batchGate.reason,
             freeFlop: formatFlop(preFaucetBal.freeRaw),
           };
         } else {
+          if (batchGate && !batchGate.skip) {
+            console.log(`[cycle 1/2] Faucet check unlocked: ${batchGate.reason}.`);
+          }
           await new Promise((r) => setTimeout(r, 900));
           console.log('[cycle 1/2] Checking Testnet agent faucet refill...');
           const fRes =
@@ -5110,10 +5421,14 @@ export async function runAutonomousTestnetCycle(
           console.log(
             `[cycle 2/2] Session ${sessionIdx}/${maxSessions} (attempt ${attempt}/${maxMinerAttempts}): free=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
           );
+          const remainingCycleMs = Math.max(60_000, cycleDeadlineMs - Date.now() - 180_000);
+          const sessionTurnBudgetMs = Math.min(DEFAULT_MULTI_TURN_BUDGET_MS, remainingCycleMs);
           const sRes = await spendTestnetCompute(seedHex, config, {
             autoEscrow: true,
             maxAutoEscrowFlop: maxEscrowPerSession,
             maxTokens: options.maxTokens ?? DEFAULT_DIRECT_SESSION_MAX_TOKENS,
+            maxTurns: options.maxTurns ?? DEFAULT_MULTI_TURN_MAX_TURNS,
+            maxTurnBudgetMs: sessionTurnBudgetMs,
             via: 'offer',
             extraAvoidMiners: Array.from(avoidMiners),
             excludeMiners: Array.from(failedMiners),
@@ -5215,24 +5530,42 @@ export async function runAutonomousTestnetCycle(
         }
       }
     }
+    // Snapshot authoritative RPC voucher balance while shared API is still open so we never report 0 on FLOPScan 503.
+    let rpcVoucherSnapshot: Awaited<ReturnType<typeof readOnchainAgentVoucherBalanceRpc>> | null = null;
+    if (sharedCycleApiRef.current && sharedCycleApiRef.current.isConnected) {
+      rpcVoucherSnapshot = await readOnchainAgentVoucherBalanceRpc(
+        sharedCycleApiRef.current,
+        identity.ss58Address
+      );
+    }
+
+    await disconnectSharedCycleApi();
+
+    await new Promise((r) => setTimeout(r, 900));
+    const flopscanVouchers = await fetchOnchainAccountVouchers(
+      config.explorerUrl,
+      identity.ss58Address
+    );
+    const vouchers: Record<string, unknown> = flopscanVouchers.ok
+      ? (flopscanVouchers as unknown as Record<string, unknown>)
+      : rpcVoucherSnapshot?.ok
+        ? {
+            ...rpcVoucherSnapshot,
+            flopscanFallbackError: flopscanVouchers.error,
+          }
+        : (flopscanVouchers as unknown as Record<string, unknown>);
+
+    return {
+      ok: true,
+      address: identity.ss58Address,
+      refunds,
+      activeOpenChannelId,
+      faucet: faucetResult,
+      spend: spendResult,
+      sessions,
+      vouchers,
+    };
   } finally {
     await disconnectSharedCycleApi();
   }
-
-  await new Promise((r) => setTimeout(r, 900));
-  const vouchers = await fetchOnchainAccountVouchers(
-    config.explorerUrl,
-    identity.ss58Address
-  );
-
-  return {
-    ok: true,
-    address: identity.ss58Address,
-    refunds,
-    activeOpenChannelId,
-    faucet: faucetResult,
-    spend: spendResult,
-    sessions,
-    vouchers: vouchers as unknown as Record<string, unknown>,
-  };
 }
