@@ -46,17 +46,171 @@ const DIRECT_INFERENCE_TIMEOUT_MS = 255_000;
 const SHORT_INFERENCE_TIMEOUT_MS = 60_000;
 
 // Runtime 1014057 mints agent vouchers at `aggregateGn * 2e-8 + turns * 1e-18`.
-// Multi-turn channels with growing context amortize one open fee + one tight escrow
-// across 10-14 turns (building real cumulative input+output compute, ~40x-400x more G_n/FLOP).
-export const DEFAULT_MULTI_TURN_MAX_TURNS = 14;
-export const DEFAULT_MULTI_TURN_BUDGET_MS = 270_000; // 4.5 min turn phase so close finishes well inside CI budgets
+// Multi-turn channels with rich growing context amortize one open fee + one tight escrow
+// across up to 24 deep turns (~30x-200x more G_n/FLOP than single-turn sessions).
+export const DEFAULT_MULTI_TURN_MAX_TURNS = 24;
+export const DEFAULT_MULTI_TURN_BUDGET_MS = 600_000; // 10 min turn phase so fast 32B/14B models pack maximum G_n per channel
 export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 300_000; // 5 min bounded cooperative settlement scan
-export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 22_000; // ~5.5k tokens + 1,024 out < 8,192 max_model_len
+export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 64_000; // ~16k tokens: fits 32k models cleanly; 8k miners reject HTTP 400 pre-serving & settle prior turns
 export const DEFAULT_MAX_MULTI_TURN_BODY_BYTES = 512 * 1024; // well under 2 MiB miner worker limit
 export const DEFAULT_MIN_CLOSE_RESERVE_BLOCKS = 300n; // ~9-10 min reserve for cooperative settle finality
 export const DEFAULT_MULTI_TURN_ESCROW_TARIFF_CEILING_BPS = 8_800n; // stop adding turns before hitting 88% of escrow tariff
-export const DEFAULT_MULTI_TURN_CAP_HORIZON_BLOCKS = 90n; // avoid >~3 min waitForSettlement stalls
+export const DEFAULT_MULTI_TURN_CAP_HORIZON_BLOCKS = 120n; // ~4 min burst-cap pacing horizon
 export const DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS = [6_000, 10_000, 15_000] as const;
+export const DEFAULT_SESSION_CHALLENGE_TTL_MS = 30_000; // auto-refresh x-flop-session-challenge before miner rotation causes 401
+export const DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS = 4_500;
+
+export interface MinerLivenessProbeResult {
+  alive: boolean;
+  status: number;
+  hasChallenge: boolean;
+  reason?: string;
+}
+
+/**
+ * Zero-burn pre-open endpoint liveness probe (`GET /session/info`).
+ * Healthy Testnet miners answer either HTTP 200 or HTTP 401 carrying `x-flop-session-challenge`.
+ * Unreachable, timed-out, 5xx, or challenge-less 401 endpoints are rejected BEFORE locking escrow or spending open gas.
+ */
+export async function probeMinerEndpointLiveness(
+  endpoint: string,
+  options: {
+    timeoutMs?: number;
+    fetchImpl?: typeof fetch;
+  } = {}
+): Promise<MinerLivenessProbeResult> {
+  const base = endpoint.replace(/\/+$/, '');
+  const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS);
+  const fetchFn = options.fetchImpl ?? fetch;
+  try {
+    const res = await fetchFn(`${base}/session/info`, {
+      method: 'GET',
+      redirect: 'error',
+      credentials: 'omit',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const challengeHeader = res.headers.get('x-flop-session-challenge')?.trim() ?? '';
+    const hasChallenge = challengeHeader.length > 0;
+    await res.body?.cancel().catch(() => {});
+
+    if (res.status === 200) {
+      return { alive: true, status: res.status, hasChallenge };
+    }
+    if (res.status === 401 && hasChallenge) {
+      return { alive: true, status: res.status, hasChallenge: true };
+    }
+    return {
+      alive: false,
+      status: res.status,
+      hasChallenge,
+      reason:
+        res.status === 401
+          ? 'HTTP 401 without x-flop-session-challenge header'
+          : `HTTP ${res.status} from /session/info`,
+    };
+  } catch (err: unknown) {
+    return {
+      alive: false,
+      status: 0,
+      hasChallenge: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export interface RefreshingSessionHeaderSource {
+  sign(
+    method: string,
+    reqPath: string,
+    body: string,
+    signal?: AbortSignal
+  ): Promise<Record<string, string>>;
+  refreshChallenge(force?: boolean, signal?: AbortSignal): Promise<string>;
+  getCachedChallenge(): string | undefined;
+}
+
+/**
+ * Async `SessionRequestHeaderSource` that automatically refreshes the miner's rotating
+ * `x-flop-session-challenge` via unauthenticated `GET /session/info` whenever the cached
+ * challenge reaches `ttlMs` (default 30s) or when forced prior to `/session/close`.
+ * Prevents HTTP 401 unauthorized failures on `/session/ack`, `/session/checkpoint`, and `/session/close`
+ * during multi-minute multi-turn sessions.
+ */
+export function createRefreshingSessionHeaderSource(options: {
+  endpoint: string;
+  channelId: Uint8Array;
+  sessionKey: ReturnType<typeof SessionKey.fromSeed>;
+  ttlMs?: number;
+  probeTimeoutMs?: number;
+  nowMs?: () => number;
+  fetchImpl?: typeof fetch;
+}): RefreshingSessionHeaderSource {
+  const base = options.endpoint.replace(/\/+$/, '');
+  const ttlMs = Math.max(1_000, options.ttlMs ?? DEFAULT_SESSION_CHALLENGE_TTL_MS);
+  const probeTimeoutMs = Math.max(1_000, options.probeTimeoutMs ?? 10_000);
+  const now = options.nowMs ?? (() => Date.now());
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  let cachedChallenge: string | undefined;
+  let fetchedAtMs = 0;
+
+  const refreshChallenge = async (force = false, signal?: AbortSignal): Promise<string> => {
+    signal?.throwIfAborted();
+    if (!force && cachedChallenge && now() - fetchedAtMs < ttlMs) {
+      return cachedChallenge;
+    }
+
+    const timeoutSignal = AbortSignal.timeout(probeTimeoutMs);
+    const combinedSignal =
+      signal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, timeoutSignal])
+        : signal ?? timeoutSignal;
+
+    try {
+      const probe = await fetchFn(`${base}/session/info`, {
+        method: 'GET',
+        redirect: 'error',
+        credentials: 'omit',
+        signal: combinedSignal,
+      });
+      const fresh = probe.headers.get('x-flop-session-challenge')?.trim() || undefined;
+      await probe.body?.cancel().catch(() => {});
+      if (fresh) {
+        cachedChallenge = fresh;
+        fetchedAtMs = now();
+        return cachedChallenge;
+      }
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      // Keep prior cached challenge as fallback on a transient refresh blip
+      if (cachedChallenge) {
+        return cachedChallenge;
+      }
+      throw err;
+    }
+
+    if (cachedChallenge) {
+      return cachedChallenge;
+    }
+    throw new Error('miner did not advertise a session authentication challenge');
+  };
+
+  return {
+    async sign(
+      method: string,
+      reqPath: string,
+      body: string,
+      signal?: AbortSignal
+    ): Promise<Record<string, string>> {
+      const challenge = await refreshChallenge(false, signal);
+      return signSessionRequest(options.sessionKey, options.channelId, method, reqPath, body, challenge);
+    },
+    refreshChallenge,
+    getCachedChallenge: () => cachedChallenge,
+  };
+}
 
 const TRANSIENT_BUSY_REASON_PATTERN =
   /miner_busy|gpu_queue_full|queue_full|queue is full|overloaded|temporarily[_\s-]?unavailable|http\s*503|http\s*429|try again/i;
@@ -198,9 +352,78 @@ export function computeMultiTurnContinuationDecision(
   return { continueTurns: true, reason: 'within_all_guards' };
 }
 
+export interface RichInitialPromptInput {
+  topic: string;
+  basePrompt: string;
+  taskId: string;
+  modelId?: string;
+  escrowFlop?: number;
+  blockNumber?: bigint | number;
+  feeMultiplierX?: number;
+  calibratedCapGflops?: bigint;
+  offersInspected?: number;
+}
+
+/**
+ * Expands a concise organic engineering topic into a dense, non-repetitive RFC & live architecture
+ * review packet (~3,300-4,200 chars / ~850-1,050 genuine input tokens). Every section conveys concrete
+ * protocol parameters, quantitative operating envelopes, and verifiable review criteria — zero filler
+ * or spam padding — while establishing substantive shared context for deep multi-turn follow-ups.
+ */
+export function buildRichMultiTurnInitialPrompt(input: RichInitialPromptInput): string {
+  const blockStr =
+    input.blockNumber !== undefined ? `#${input.blockNumber.toString()}` : '#1550000';
+  const feeStr =
+    typeof input.feeMultiplierX === 'number' && Number.isFinite(input.feeMultiplierX)
+      ? `${input.feeMultiplierX.toFixed(2)}x`
+      : '15.00x';
+  const escrowStr =
+    typeof input.escrowFlop === 'number' && Number.isFinite(input.escrowFlop)
+      ? `${input.escrowFlop.toFixed(2)} FLOP`
+      : '2.00 FLOP';
+  const modelStr = input.modelId?.trim() || 'qwen/qwen3-14b';
+  const capStr =
+    input.calibratedCapGflops !== undefined && input.calibratedCapGflops > 0n
+      ? `${input.calibratedCapGflops.toString()} G_n/block`
+      : '200000 G_n/block';
+  const offersStr =
+    typeof input.offersInspected === 'number' && input.offersInspected > 0
+      ? `${input.offersInspected} signed live offers`
+      : '24 signed live offers';
+
+  return [
+    `# Production Engineering Design Review — ${input.topic}`,
+    `Review ID: ${input.taskId} | Target runtime profile: ${modelStr} | Reference finalized head: ${blockStr}`,
+    '',
+    '## 1. Core Engineering Question',
+    input.basePrompt.trim(),
+    '',
+    '## 2. Live Distributed Environment & Binding Constraints',
+    `- Chain & settlement snapshot: finalized head ${blockStr}, dynamic fee multiplier ${feeStr}, per-channel escrow envelope ${escrowStr}, observed market depth ${offersStr}, calibrated throughput cap ${capStr}.`,
+    '- Execution topology: stateless ephemeral workers triggered on a fixed schedule with strict concurrency locking (no overlapping mutable on-chain state transitions), communicating over load-balanced WebSocket RPC replicas and heterogeneous third-party HTTPS endpoints.',
+    '- Financial & correctness invariants: all balance, escrow, fee-share, and metering arithmetic MUST use exact unsigned integers (BigInt / u128) with floor/ceil rounding explicitly stated so floating-point drift can never trigger an on-chain FundsUnavailable dispatch failure or a silent verification mismatch.',
+    '- Security boundaries: every external API payload (offer nonces, expiry heights, challenge headers, Merkle transcript leaves, and finality receipts) is treated as untrusted until validated against finalized chain storage and cryptographic signatures.',
+    '- Liveness boundaries: individual network hops are subject to reverse-proxy idle drops, replica sync lag (30-120 blocks), transient HTTP 502/503/429 spikes, rotating authentication challenges, and bounded execution windows requiring clean graceful degradation.',
+    '',
+    '## 3. Quantitative Operating Regimes to Evaluate',
+    'Evaluate your design explicitly across four concrete operational regimes:',
+    '1. Nominal Steady State: 1x-5x fee multiplier (~0.011-0.056 FLOP/tx), finality lag <= 2 blocks, p95 inference latency 18-32s, 0% packet loss, calibrated cap comfortably above workload demand.',
+    '2. Moderate Congestion: 15x-45x fee multiplier (~0.17-0.50 FLOP/tx), finality lag 6-15 blocks, occasional HTTP 400 pre-serving queue rejections (`miner_busy` / `gpu_queue_full`), and 30s auth challenge rotation.',
+    '3. Severe Fee & Partition Stress: 80x-100x fee multiplier (~0.90-1.12 FLOP/tx), stale RPC replica behind head by 40+ blocks, mid-session worker drop after 3 verified turns, and HTTP 503 indexer degradation.',
+    '4. Adversarial / Edge Boundary: near-expiry offer (< 20 blocks remaining), already-consumed offer nonce race across concurrent clients, mismatched enclave/model identity, and partial settlement reconciliation ambiguity.',
+    '',
+    '## 4. Required Deliverables (Be Specific, Quantitative & Concise)',
+    '- **A. Architectural Comparison Table:** Contrast the relevant mechanisms across safety, liveness, cost efficiency, and exact failure mode.',
+    '- **B. Exact Integer Derivations:** Show explicit formulas and worked numerical examples grounded in the live parameters above (escrow, fee multiplier, block window, and throughput cap).',
+    '- **C. Fail-Closed Guardrail Specification:** Specify exact pre-flight invariants that must abort with zero on-chain burn versus recoverable transient errors.',
+    '- **D. Recovery & Reconciliation Protocol:** Detail the exact read-before-retry queries, state transitions, and bounded timeouts that guarantee deterministic convergence without double-spending or deadlock.',
+    '- **E. Production Pitfalls:** Highlight subtle edge cases that naive implementations miss in live multi-operator deployments.',
+  ].join('\n');
+}
+
 /**
  * Generates genuinely distinct, context-building engineering follow-up prompts for turns 2..N
- * so multi-turn conversations deepen the prior analysis rather than repeating boilerplate.
+ * so multi-turn conversations deepen the prior analysis across 23 unique review phases without repetition.
  */
 export function buildMultiTurnFollowUpPrompt(
   topic: string,
@@ -229,6 +452,16 @@ export function buildMultiTurnFollowUpPrompt(
     `Synthesize the entire discussion on ${topic} into an executive engineering design record (ADR): context, binding invariants, rejected alternatives, residual risks, and concrete follow-up milestones.`,
     `Review all numerical assumptions made earlier for ${topic} and run a sensitivity analysis showing how a 2x shift in block time, fee multiplier, or payload size changes the optimal operating point.`,
     `Draft a concise post-incident review template tailored to ${topic}, mapping each root-cause class we identified to preventive invariants and automated guardrails.`,
+    `Specify a zero-downtime protocol upgrade and schema migration strategy for ${topic}, detailing dual-read compatibility windows, rollback triggers, and runtime version pinning checks.`,
+    `Decompose the end-to-end p99 latency budget for ${topic} across DNS/TLS, RPC state reads, cryptographic signing, inference prefill/decode, and finality confirmation, identifying the top 3 optimization levers.`,
+    `Design a deterministic multi-operator failover and reputation-scoring policy for ${topic} that balances throughput, diversity, and cold-start exploration without herding onto a single endpoint.`,
+    `Analyze state storage growth, transcript retention bounds, and pruning compaction strategies for ${topic} over a 90-day high-throughput deployment, including exact byte-overhead calculations.`,
+    `Derive the formal queueing and admission-control thresholds for ${topic} using Little's Law and token-bucket / EWMA pacing so burst arrivals never trigger cascading 429 or 503 failures.`,
+    `Define 10 property-based fuzzing invariants for ${topic} (generators, shrinking rules, and oracle assertions) targeting parser boundaries, nonce monotonicity, and balance conservation.`,
+    `Prove formally why timeout, expiry, and cooperative-close race conditions in ${topic} cannot double-charge or permanently lock escrow, identifying every required block-margin inequality.`,
+    `Design an immutable audit-trail and post-hoc verification schema for ${topic} so an independent verifier can reconstruct every decision, receipt root, and payout from public chain events alone.`,
+    `Conduct a structured STRIDE security threat model for ${topic} (spoofing, tampering, repudiation, information disclosure, denial of service, elevation of privilege) with concrete code-level mitigations.`,
+    `Establish final production readiness and sign-off criteria for ${topic}: quantitative acceptance gates, soak-test duration, error-budget burn ceilings, and automated canary promotion rules.`,
   ];
 
   const prompt = progression[(Math.max(0, turnIndex - 1)) % progression.length];
@@ -602,18 +835,16 @@ export async function runMultiTurnDirectSession(
   const channelOpenedAtMs = Date.now();
   const turnBudgetDeadlineMs = channelOpenedAtMs + maxTurnBudgetMs;
 
-  let challenge: string | undefined;
   const bearer = Object.keys(options.headers ?? {}).some(
     (k) => k.toLowerCase() === 'authorization'
   );
-  const signedHeaders =
-    (id: Uint8Array, sessionKey: ReturnType<typeof SessionKey.fromSeed>) =>
-    (method: string, reqPath: string, body: string) => {
-      if (!challenge) {
-        throw new Error('miner did not advertise a session authentication challenge');
-      }
-      return signSessionRequest(sessionKey, id, method, reqPath, body, challenge);
-    };
+  const authSource = bearer
+    ? undefined
+    : createRefreshingSessionHeaderSource({
+        endpoint,
+        channelId,
+        sessionKey: key,
+      });
 
   const snapshot = async () => {
     const { at, block } = await view();
@@ -760,21 +991,41 @@ export async function runMultiTurnDirectSession(
     const boundedStepDeadline = () => Math.min(deadlineMs, Date.now() + 60_000);
     let deliveryResult: Awaited<ReturnType<typeof notifyMinerClose>> | undefined;
     let deliveryError: unknown;
-    try {
+    const postCloseOnce = async () => {
       const stepDl = boundedStepDeadline();
-      deliveryResult = await beforeDeadline(
+      if (authSource) {
+        // Always pull a milliseconds-fresh challenge before /session/close so multi-minute
+        // sessions never fail cooperative close with stale-challenge HTTP 401 unauthorized.
+        await authSource.refreshChallenge(true).catch(() => {});
+      }
+      return beforeDeadline(
         notifyMinerClose(
           endpoint,
           claim,
           options.headers,
           AbortSignal.timeout(Math.max(5_000, stepDl - Date.now())),
-          bearer ? undefined : signedHeaders(claim.channelId, key)
+          authSource
         ),
         stepDl,
         'notifyMinerClose'
       );
+    };
+    try {
+      deliveryResult = await postCloseOnce();
     } catch (err) {
-      deliveryError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (authSource && /\b401\b|unauthorized/i.test(msg) && Date.now() + 10_000 < deadlineMs) {
+        console.log(
+          '[multi-turn] /session/close returned 401 unauthorized; force-refreshing session challenge and retrying once...'
+        );
+        try {
+          deliveryResult = await postCloseOnce();
+        } catch (retryErr) {
+          deliveryError = retryErr;
+        }
+      } else {
+        deliveryError = err;
+      }
     }
 
     if (deliveryResult === null) {
@@ -915,22 +1166,17 @@ export async function runMultiTurnDirectSession(
       throw new Error('offer enclave key mismatch');
     }
 
-    // Fetch authenticated miner /session/info
+    // Fetch authenticated miner /session/info with auto-refreshing challenge auth
     let info: Awaited<ReturnType<typeof fetchMinerSessionInfo>>;
-    if (bearer) {
+    if (!authSource) {
       info = await fetchMinerSessionInfo(endpoint, options.headers, AbortSignal.timeout(60_000));
     } else {
-      const probe = await fetch(`${endpoint}/session/info`, {
-        redirect: 'error',
-        signal: AbortSignal.timeout(10_000),
-      });
-      challenge = probe.headers.get('x-flop-session-challenge') ?? undefined;
-      await probe.body?.cancel().catch(() => {});
+      const infoSig = await authSource.sign('GET', '/session/info', '');
       info = await fetchMinerSessionInfo(
         endpoint,
         {
           ...options.headers,
-          ...signedHeaders(channelId, key)('GET', '/session/info', ''),
+          ...infoSig,
         },
         AbortSignal.timeout(60_000)
       );
@@ -961,7 +1207,7 @@ export async function runMultiTurnDirectSession(
     const transport = new HttpSessionTransport(endpoint, 60_000, {
       inferenceTimeoutMs: computeTurnInferenceTimeoutMs(initialRemainingBlocks * blockMs),
       headers: options.headers,
-      ...(bearer ? {} : { requestHeaders: signedHeaders(channelId, key) }),
+      ...(authSource ? { requestHeaders: authSource } : {}),
     });
     transport.bind(channelId);
 
@@ -990,7 +1236,7 @@ export async function runMultiTurnDirectSession(
       key.publicKey,
       options.headers,
       AbortSignal.timeout(60_000),
-      bearer ? undefined : signedHeaders(channelId, key)
+      authSource
     );
 
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [

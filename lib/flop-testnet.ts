@@ -41,17 +41,25 @@ import {
 import {
   DEFAULT_MAX_MULTI_TURN_BODY_BYTES,
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
+  DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS,
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_SESSION_CHALLENGE_TTL_MS,
+  type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
+  type RefreshingSessionHeaderSource,
+  type RichInitialPromptInput,
   buildMultiTurnFollowUpPrompt,
+  buildRichMultiTurnInitialPrompt,
   computeMultiTurnContinuationDecision,
+  createRefreshingSessionHeaderSource,
   isTransientMinerTurnRejection,
+  probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
 } from './flop-multi-turn';
 import { type FlopModelInfo, getLiveFlopModels } from './flop';
@@ -60,18 +68,26 @@ import { DEFAULT_TECHNOCORE_URL, getRoomHealth, postSignedTechnocoreMessage } fr
 export {
   DEFAULT_MAX_MULTI_TURN_BODY_BYTES,
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
+  DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS,
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_SESSION_CHALLENGE_TTL_MS,
   buildMultiTurnFollowUpPrompt,
+  buildRichMultiTurnInitialPrompt,
   computeMultiTurnContinuationDecision,
+  createRefreshingSessionHeaderSource,
   isTransientMinerTurnRejection,
+  probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
+  type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
+  type RefreshingSessionHeaderSource,
+  type RichInitialPromptInput,
 };
 
 export interface FlopTestnetEnvConfig {
@@ -246,45 +262,76 @@ export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
 // Cap per-session auto-escrow at 6.0 FLOP under the 100 FLOP rolling-24h faucet cap: strictly miner-profitable
 // up to 45x fees (85% * 6 = 5.1 FLOP > ~2.1 FLOP settle gas) while maximizing multi-turn channels per 100 FLOP grant.
 export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 6.0;
-// Target >=10x open-fee escrow (~1.2 FLOP at 10x, ~2.3 FLOP at 20x, ~4.5 FLOP at 40x) so agent fees stay <=10%
-// and miner payout (85%) comfortably beats miner-side settlement gas (~4.14x open fee, #3701).
-export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 10n;
+// Target >=8x open-fee escrow (~0.9 FLOP at 10x, ~1.8 FLOP at 20x, ~3.6 FLOP at 40x) so agent fees stay <=12.5%
+// and miner payout (85% * 8x = 6.8x) comfortably beats miner-side settlement gas (~4.14x open fee, #3701)
+// while fitting ~25% more deep multi-turn channels into the 100 FLOP rolling-24h faucet cap.
+export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 8n;
 // Strict miner break-even guard (#3701): miner settle gas is ~4.14x agent open fee (break-even ~4.87x at 85% payout);
 // refuse opening sub-6x auto-escrow leftovers during high-fee waves so tiny remainders never burn gas on timeouts.
 export const MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE = 6n;
-// Clear wallet balance smoothly across ~36 tight-escrow multi-turn sessions (e.g. ~2.0 FLOP at 71 FLOP free,
-// ramping down to 1.0 FLOP / fee floor) to maximize delivered G_n across each 100 FLOP rolling 24h grant.
-export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 36n;
+// Clear wallet balance smoothly across ~48 tight-escrow multi-turn sessions (e.g. ~2.1 FLOP at 100 FLOP free,
+// ~1.5 FLOP at 72 FLOP free, ramping down to 1.0 FLOP / fee floor) to maximize delivered G_n across each 100 FLOP grant.
+export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 48n;
 // Miners calibrated below 120 G_n/block require 150-300+ blocks (~8-17 min) to settle a 14B turn.
 export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
+// Prefer offers with maxDuration <= 1,800 blocks (~38-60 min) over 3,600-block (~2h) offers so a broken miner refunds faster.
+export const DEFAULT_PREFERRED_MAX_DURATION_BLOCKS = 1_800n;
 
 /**
- * High-G_n, reliable Testnet models prioritized under runtime 1014057's delivered-G_n voucher rule:
- * Large models (>= 14B, especially 32B-FP8/35B/27B) deliver 12x-26x more G_n per token than 4B,
- * falling back seamlessly to 8B/7B -> 4B -> 1.7B only when larger tiers are unavailable.
+ * Exact `P_active`-aligned relative `G_n` factor per token (anchored at dense `qwen/qwen3-14b = 1_000` bps),
+ * matching `flop-meter.js` (`2 * P_active * N + attention`).
+ * Crucial distinction: MoE `A3B` models (`Qwen3-30B-A3B`, `Qwen4-35B-A3B`) only activate ~3.3B params per token
+ * (`~240` bps), whereas dense `Qwen3-32B-FP8` activates ~32.8B (`2_250` bps — ~9.4x more G_n/token!).
+ * Future dense/MoE models are parsed automatically via `-a(\d+)b` / `(\d+)b` fallback.
  */
-const PREFERRED_HIGH_GN_TESTNET_MODELS = [
-  'qwen/qwen4-35b-a3b-fp8',
-  'qwen/qwen3-32b-fp8',
-  'qwen/qwen3-30b-a3b-fp8',
-  'qwen/qwen3-30b-a3b-instruct-2507-fp8',
-  'qwen/qwen3-coder-30b-a3b-instruct-fp8',
-  'qwen/qwen3.8-27b',
-  'deepseek-ai/deepseek-v4.1-flash-1017',
-  'qwen/qwen3-14b',
-  'qwen/qwen2.5-14b-instruct',
-  'qwen/qwen3-8b',
-  'qwen/qwen2.5-7b-instruct',
-  'qwen/qwen2.5-coder-7b-instruct',
-  'qwen/qwen3-4b',
-  'qwen/qwen3-1.7b',
-];
+const KNOWN_MODEL_GN_FACTOR_BPS: Readonly<Record<string, number>> = {
+  'qwen/qwen3-32b-fp8': 2_250,
+  'qwen/qwen3.8-27b': 1_850,
+  'nousresearch/arete-27b': 1_850,
+  'qwen/qwen3-14b': 1_000,
+  'qwen/qwen2.5-14b-instruct': 1_000,
+  'deepseek-ai/deepseek-v4.1-flash-1017': 650,
+  'qwen/qwen3-8b': 560,
+  'qwen/qwen2.5-7b-instruct': 500,
+  'qwen/qwen2.5-coder-7b-instruct': 500,
+  'qwen/qwen3-4b': 270,
+  'qwen/qwen4-35b-a3b-fp8': 240,
+  'qwen/qwen3-30b-a3b-fp8': 240,
+  'qwen/qwen3-30b-a3b-instruct-2507-fp8': 240,
+  'qwen/qwen3-coder-30b-a3b-instruct-fp8': 240,
+  'qwen/qwen3-1.7b': 120,
+};
+
+export function estimateModelGnFactorBps(modelSlug: string): number {
+  const lower = modelSlug.trim().toLowerCase();
+  const known = KNOWN_MODEL_GN_FACTOR_BPS[lower];
+  if (known !== undefined) {
+    return known;
+  }
+  // MoE active-parameter tag (e.g. "-a3b", "-a12b") takes precedence over total parameter count.
+  const moeMatch = lower.match(/(?:^|[-_/])a(\d+(?:\.\d+)?)b(?:$|[-_/])/);
+  if (moeMatch) {
+    const activeB = Number(moeMatch[1]);
+    if (Number.isFinite(activeB) && activeB > 0) {
+      return Math.max(80, Math.round((activeB / 14.8) * 1_000));
+    }
+  }
+  // Dense parameter tag (e.g. "-72b", "-32b", "-27b", "-14b").
+  const denseMatch = lower.match(/(?:^|[-_/])(\d+(?:\.\d+)?)b(?:$|[-_/])/);
+  if (denseMatch) {
+    const paramsB = Number(denseMatch[1]);
+    if (Number.isFinite(paramsB) && paramsB > 0) {
+      return Math.max(80, Math.round((paramsB / 14.8) * 1_000));
+    }
+  }
+  return 200;
+}
 
 function classifyModelGnTier(lowerModel: string): number {
-  const idx = PREFERRED_HIGH_GN_TESTNET_MODELS.indexOf(lowerModel);
-  if (idx >= 0 && idx <= 8) return 0; // High-G_n large tier (>= 14B)
-  if (idx >= 9 && idx <= 11) return 1; // Medium tier (7B-8B)
-  return 2; // Small tier (<= 4B) or unknown
+  const factor = estimateModelGnFactorBps(lowerModel);
+  if (factor >= 950) return 0; // High-G_n dense large tier (>= 14B active: 32B-FP8, 27B, 14B, future 70B+)
+  if (factor >= 450) return 1; // Medium tier (7B-8B dense, DeepSeek Flash)
+  return 2; // Small active tier (<= 4B dense, MoE A3B, 1.7B) or unknown
 }
 
 export interface FlopscanAccountVoucherStream {
@@ -867,9 +914,10 @@ export function selectDirectSessionOffer(
     indexerPenalty: number;
     capacityHint: number;
     modelGnTier: number;
+    gnPerFlopScore: bigint;
+    shortDurationPenalty: number;
     multiTurnPenalty: number;
     provenRank: number;
-    modelPriority: number;
     avoidPenalty: number;
   }> = [];
 
@@ -925,14 +973,18 @@ export function selectDirectSessionOffer(
         continue;
       }
 
-      // Prefer high-G_n reliable models (14B -> 32B -> 8B -> 4B), fast calibrated settlement caps,
-      // and lowest effective escrow (>= 1.0 FLOP floor) to maximize G_n/FLOP and session throughput.
-      const prefIdx = PREFERRED_HIGH_GN_TESTNET_MODELS.indexOf(lowerModel);
+      // Rank within each active-parameter tier by exact G_n-per-FLOP value density (`P_active / effectiveEscrow`),
+      // preferring fast calibrated caps and shorter maxDuration (<= 1,800 blocks) so broken miners never lock the bot for 2h.
+      const modelGnFactorBps = estimateModelGnFactorBps(lowerModel);
       const capacityHint =
         typeof offer.capacityHint === 'number' && Number.isFinite(offer.capacityHint) && offer.capacityHint > 0
           ? Math.floor(offer.capacityHint)
           : 1;
       const effectiveEscrowRaw = minEscrowRaw > effectiveFloorRaw ? minEscrowRaw : effectiveFloorRaw;
+      const safeDenomRaw = effectiveEscrowRaw > 0n ? effectiveEscrowRaw : 1n;
+      const gnPerFlopScore = (BigInt(modelGnFactorBps) * 10n ** 18n * 1_000n) / safeDenomRaw;
+      const shortDurationPenalty =
+        maxDurationBlocks <= DEFAULT_PREFERRED_MAX_DURATION_BLOCKS ? 0 : 1;
       const calibratedCap = burstCaps[offer.miner] ?? 0n;
       const slowCapPenalty =
         calibratedCap > 0n && calibratedCap < MIN_FAST_SETTLEMENT_CAP_GFLOPS ? 1 : 0;
@@ -969,9 +1021,10 @@ export function selectDirectSessionOffer(
         indexerPenalty,
         capacityHint,
         modelGnTier: classifyModelGnTier(lowerModel),
+        gnPerFlopScore,
+        shortDurationPenalty,
         multiTurnPenalty: typeof offer.maxTurns === 'number' && offer.maxTurns >= 4 ? 0 : 1,
         provenRank: provenSet.size > 0 ? (provenSet.has(offer.miner) ? 0 : 1) : 0,
-        modelPriority: prefIdx >= 0 ? prefIdx : 99,
         avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
       });
     } catch {
@@ -985,10 +1038,10 @@ export function selectDirectSessionOffer(
     if (a.modelGnTier !== b.modelGnTier) return a.modelGnTier - b.modelGnTier;
     if (a.multiTurnPenalty !== b.multiTurnPenalty) return a.multiTurnPenalty - b.multiTurnPenalty;
     if (a.provenRank !== b.provenRank) return a.provenRank - b.provenRank;
-    if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
     if (a.slowCapPenalty !== b.slowCapPenalty) return a.slowCapPenalty - b.slowCapPenalty;
-    if (a.effectiveEscrowRaw !== b.effectiveEscrowRaw) {
-      return a.effectiveEscrowRaw < b.effectiveEscrowRaw ? -1 : 1;
+    if (a.gnPerFlopScore !== b.gnPerFlopScore) return a.gnPerFlopScore > b.gnPerFlopScore ? -1 : 1;
+    if (a.shortDurationPenalty !== b.shortDurationPenalty) {
+      return a.shortDurationPenalty - b.shortDurationPenalty;
     }
     if (a.calibratedCap !== b.calibratedCap) return a.calibratedCap > b.calibratedCap ? -1 : 1;
     if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
@@ -2786,6 +2839,7 @@ const OPEN_FEE_AT_1X_RAW = 11_200_000_000_000_000n;
 const ESCROW_STEP_RAW = 10n ** BigInt(FLOP_DECIMALS - 1); // 0.1 FLOP increments
 
 export type PreflightFeeAbortCode =
+  | 'ENDPOINT_UNHEALTHY'
   | 'FEE_SPIKE'
   | 'INSUFFICIENT_BALANCE'
   | 'OFFER_EXPIRING'
@@ -4473,12 +4527,45 @@ export async function spendTestnetCompute(
         };
       }
 
+      // Zero-burn pre-open endpoint liveness check: verify `/session/info` answers 200 or 401+challenge
+      // before signing or locking escrow so dead/502/503/timed-out miners fail over with 0 FLOP burned.
+      const liveness = await probeMinerEndpointLiveness(targetEndpoint);
+      if (!liveness.alive) {
+        const reason = `Pre-open liveness probe failed for ${targetEndpoint} (${liveness.reason ?? `HTTP ${liveness.status}`}); aborted before submit (0 FLOP burned).`;
+        console.log(`[direct-channel] ${reason}`);
+        return {
+          spent: false,
+          rail: 'direct-compute-channel',
+          details: {
+            abortedBeforeSubmit: true,
+            abortCode: 'ENDPOINT_UNHEALTHY' as PreflightFeeAbortCode,
+            reason,
+            miner: targetMiner,
+            endpoint: targetEndpoint,
+            model: targetModel,
+            observedBestBlock: bestBlock.toString(),
+            observedFinalizedBlock: finalizedBlock.toString(),
+          },
+        };
+      }
+
       const via = options.via ?? 'offer';
       const directTaskSpec = buildOrganicAgentTask(undefined, {
         blockNumber: liveRefBlock,
         feeMultiplierX: multX,
         escrowFlop,
         modelId: targetModel,
+        calibratedCapGflops: selectedCalibratedCap,
+        offersInspected: offersInspectedCount,
+      });
+      const richMultiTurnInitialPrompt = buildRichMultiTurnInitialPrompt({
+        topic: directTaskSpec.topic,
+        basePrompt: directTaskSpec.turns[0],
+        taskId: directTaskSpec.id,
+        modelId: targetModel,
+        escrowFlop,
+        blockNumber: liveRefBlock,
+        feeMultiplierX: multX,
         calibratedCapGflops: selectedCalibratedCap,
         offersInspected: offersInspectedCount,
       });
@@ -4653,7 +4740,7 @@ export async function spendTestnetCompute(
             maxFeeMultiplierRaw: DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
             systemPrompt: directTaskSpec.systemPrompt,
             topic: directTaskSpec.topic,
-            initialPrompt: directTaskSpec.turns[0],
+            initialPrompt: richMultiTurnInitialPrompt,
             secondTurnPrompt: directTaskSpec.turns[1],
             beforeOpen: beforeOpenGuard,
             onTurnVerified: (info) => {
@@ -5047,16 +5134,16 @@ export async function runAutonomousTestnetCycle(
     ),
     8
   );
-  const cycleDeadlineMs = Date.now() + 12 * 60_000;
+  const cycleDeadlineMs = Date.now() + 17 * 60_000;
   const maxMinerAttempts = Math.min(
     Math.max(
       typeof options.maxMinerAttemptsPerSession === 'number' &&
         Number.isFinite(options.maxMinerAttemptsPerSession)
         ? Math.floor(options.maxMinerAttemptsPerSession)
-        : 5,
+        : 6,
       1
     ),
-    6
+    8
   );
 
   // Phase 1: On-chain channel audit & expired/settling channel recovery.
@@ -5403,9 +5490,11 @@ export async function runAutonomousTestnetCycle(
         options.maxAutoEscrowFlop ?? DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
 
       for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
-        if (sessionIdx > 1 && Date.now() + 90_000 >= cycleDeadlineMs) {
+        // Require >= 9 min remaining before launching a subsequent session so we never starve a fresh
+        // channel down to 1-2 turns (the next scheduled cycle immediately takes over via concurrency).
+        if (sessionIdx > 1 && Date.now() + 9 * 60_000 >= cycleDeadlineMs) {
           console.log(
-            `[cycle 2/2] Reached 12-minute cycle time budget after ${sessions.length} settled session(s); stopping cleanly before CI timeout.`
+            `[cycle 2/2] Remaining cycle window < 9m after ${sessions.length} deep settled session(s); stopping cleanly so the next cycle gets a full multi-turn budget.`
           );
           break;
         }
@@ -5446,7 +5535,7 @@ export async function runAutonomousTestnetCycle(
           console.log(
             `[cycle 2/2] Session ${sessionIdx}/${maxSessions} (attempt ${attempt}/${maxMinerAttempts}): free=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
           );
-          const remainingCycleMs = Math.max(60_000, cycleDeadlineMs - Date.now() - 180_000);
+          const remainingCycleMs = Math.max(120_000, cycleDeadlineMs - Date.now() - 330_000);
           const sessionTurnBudgetMs = Math.min(DEFAULT_MULTI_TURN_BUDGET_MS, remainingCycleMs);
           const sRes = await spendTestnetCompute(seedHex, config, {
             autoEscrow: true,
@@ -5492,6 +5581,7 @@ export async function runAutonomousTestnetCycle(
 
           if (sRes.details?.abortedBeforeSubmit === true) {
             if (
+              sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY' ||
               sRes.details?.abortCode === 'OFFER_EXPIRING' ||
               sRes.details?.abortCode === 'OFFER_NONCE_USED'
             ) {
@@ -5499,7 +5589,11 @@ export async function runAutonomousTestnetCycle(
                 failedMiners.add(usedMiner);
               }
               const guardLabel =
-                sRes.details?.abortCode === 'OFFER_NONCE_USED' ? 'OfferNonceUsed' : 'OfferExpired';
+                sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY'
+                  ? 'EndpointLiveness'
+                  : sRes.details?.abortCode === 'OFFER_NONCE_USED'
+                    ? 'OfferNonceUsed'
+                    : 'OfferExpired';
               console.log(
                 `[cycle 2/2] Pre-submit ${guardLabel} guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? sRes.details?.abortCode)}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this cycle.'}`
               );

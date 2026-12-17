@@ -45,13 +45,16 @@ import {
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
   DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
+  DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
   DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
   DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_USED_OFFER_NONCE_CHECKS,
   DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
+  DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES,
   FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
@@ -62,6 +65,7 @@ import {
   PreflightFeeAbortError,
   buildMultiTurnFollowUpPrompt,
   buildOrganicAgentTask,
+  buildRichMultiTurnInitialPrompt,
   buildTestnetIndexerCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
@@ -71,6 +75,8 @@ import {
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
+  createRefreshingSessionHeaderSource,
+  estimateModelGnFactorBps,
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
   evaluateRecoveryProfitability,
@@ -86,6 +92,7 @@ import {
   isSdkFeeMultiplierExceededError,
   isTransientMinerTurnRejection,
   probeIndexerSdkModelHashFilter,
+  probeMinerEndpointLiveness,
   reconcileAmbiguousChannelSettlement,
   sanitizeFaucetError,
   selectDirectSessionOffer,
@@ -1251,7 +1258,7 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
     assert.equal(lowFee.escrowFlop, 1.0);
   }
 
-  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 1.7 FLOP (10x fee floor keeps gas <= 10% of escrow)
+  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 1.4 FLOP (8x fee floor keeps gas <= 12.5% of escrow & miner 6.8x > 4.14x settle gas)
   const modFee = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
     maxSpendableRaw: flopToRaw(37.3),
@@ -1259,8 +1266,8 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
   });
   assert.equal(modFee.ok, true);
   if (modFee.ok) {
-    assert.equal(modFee.escrowRaw, flopToRaw(1.7));
-    assert.equal(modFee.escrowFlop, 1.7);
+    assert.equal(modFee.escrowRaw, flopToRaw(1.4));
+    assert.equal(modFee.escrowFlop, 1.4);
   }
 
   // 3. Fractional GPUPark-style minEscrow (3.000000020000000001 FLOP) rounds up cleanly to 3.1 FLOP
@@ -1686,11 +1693,14 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 1024-token multi-turn default, 6 FLOP cap, 36-slice adaptive escrow, 32B-FP8 priority, unused-nonce filter, and burst-cap ranking', () => {
+test('settlement throughput tuning: 1024-token 24-turn default, 6 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
   assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 1024);
-  assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 14);
+  assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 24);
+  assert.equal(DEFAULT_MULTI_TURN_BUDGET_MS, 600_000);
+  assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 64_000);
   assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 6.0);
-  assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 36n);
+  assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 48n);
+  assert.equal(DEFAULT_PREFERRED_MAX_DURATION_BLOCKS, 1_800n);
   assert.equal(MIN_FAST_SETTLEMENT_CAP_GFLOPS, 120n);
 
   const agent = '5AgentSelf11111111111111111111111111111111111111';
@@ -1758,7 +1768,7 @@ test('settlement throughput tuning: 1024-token multi-turn default, 6 FLOP cap, 3
   assert.equal(pick2?.miner, fastSlightlyHigher);
   assert.equal(pick2?.calibratedCap, 400n);
 
-  // 4. Adaptive wallet-balance escrow scaling (free / 36, 6 FLOP cap) splits 100 FLOP grants across ~36 tight multi-turn sessions
+  // 4. Adaptive wallet-balance escrow scaling (free / 48, 6 FLOP cap) splits 100 FLOP grants across ~48 tight multi-turn sessions
   const smallBal = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
     maxSpendableRaw: flopToRaw(6),
@@ -1775,7 +1785,7 @@ test('settlement throughput tuning: 1024-token multi-turn default, 6 FLOP cap, 3
     walletFreeRaw: flopToRaw(72),
   });
   assert.equal(curBal.ok, true);
-  if (curBal.ok) assert.equal(curBal.escrowFlop, 2.0);
+  if (curBal.ok) assert.equal(curBal.escrowFlop, 1.5);
 
   const refill100 = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
@@ -1784,7 +1794,7 @@ test('settlement throughput tuning: 1024-token multi-turn default, 6 FLOP cap, 3
     walletFreeRaw: flopToRaw(100),
   });
   assert.equal(refill100.ok, true);
-  if (refill100.ok) assert.equal(refill100.escrowFlop, 2.8);
+  if (refill100.ok) assert.equal(refill100.escrowFlop, 2.1);
 
   const capHigh = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
@@ -1953,11 +1963,11 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   assert.equal(pickFallback?.miner, flopmeshProvenMiner);
   assert.equal(pickFallback?.indexerUrl, 'https://flopmesh.com');
 
-  // 4. SDK fee ceiling at 105x (105e18), auto-spend ceiling at 45x (45e18), 10x fee-to-escrow floor, and 6x miner profitability guard
+  // 4. SDK fee ceiling at 105x (105e18), auto-spend ceiling at 45x (45e18), 8x fee-to-escrow floor, and 6x miner profitability guard
   assert.equal(DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW, 105_000_000_000_000_000_000n);
   assert.equal(DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW, 45_000_000_000_000_000_000n);
   assert.equal(DEFAULT_MAX_USED_OFFER_NONCE_CHECKS, 150);
-  assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 10n);
+  assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 8n);
   assert.equal(MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE, 6n);
 
   const highFeeSizing = computeOfferTightEscrowRaw({
@@ -1968,7 +1978,7 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   });
   assert.equal(highFeeSizing.ok, true);
   if (highFeeSizing.ok) {
-    assert.equal(highFeeSizing.escrowFlop, 10.6);
+    assert.equal(highFeeSizing.escrowFlop, 8.5);
   }
   assert.equal(isMinerProfitableEscrow(flopToRaw(15.9), flopToRaw(1.06)), true);
   assert.equal(isMinerProfitableEscrow(flopToRaw(6.4), flopToRaw(1.06)), true);
@@ -2250,7 +2260,11 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
     false
   );
   assert.equal(
-    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 25_000 }).continueTurns,
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 44_000 }).continueTurns,
+    true
+  );
+  assert.equal(
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 65_000 }).continueTurns,
     false
   );
   assert.equal(
@@ -2265,7 +2279,7 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
   assert.equal(
     computeMultiTurnContinuationDecision({
       ...baseInput,
-      effectiveCapGflops: 5_000n, // slow 5k G/s miner -> cap * (40 + 90) = 650k < 450k + 243k
+      effectiveCapGflops: 4_000n, // slow 4k G/s miner -> cap * (40 + 120) = 640k < 450k + 243k
     }).continueTurns,
     false
   );
@@ -2366,4 +2380,225 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
   );
   assert.equal(pickTier?.miner, unproven14b);
   assert.equal(pickTier?.model, 'qwen/qwen3-14b');
+});
+
+test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liveness probe, P_active value-density ranking, short-duration guard, and rich non-repeating prompts', async () => {
+  await computeChannel.ready();
+
+  // 1. P_active model valuation: dense 32B-FP8 (2250) > dense 14B (1000) >> MoE A3B (~240 active params!)
+  assert.equal(estimateModelGnFactorBps('qwen/qwen3-32b-fp8'), 2_250);
+  assert.equal(estimateModelGnFactorBps('qwen/qwen3-14b'), 1_000);
+  assert.equal(estimateModelGnFactorBps('qwen/qwen4-35b-a3b-fp8'), 240);
+  assert.equal(estimateModelGnFactorBps('qwen/qwen3-30b-a3b-fp8'), 240);
+  assert.ok(
+    estimateModelGnFactorBps('meta/llama-70b-instruct') > 4_000,
+    'Future dense 70B models should auto-rank above 32B'
+  );
+  assert.ok(
+    estimateModelGnFactorBps('vendor/giant-80b-a4b-fp8') < 400,
+    'Future MoE A4B models must score by active parameters, not total parameter count'
+  );
+
+  // 2. Live market value-density ranking & short-duration timeout preference:
+  //    - Dense 32B at 3.95 FLOP (569/FLOP) > Dense 14B at 2.0 FLOP floor (500/FLOP) > Overpriced 32B at 5.75 FLOP (391/FLOP)
+  //    - MoE 35B-A3B (tier 2) strictly demoted behind dense 14B (tier 0)
+  //    - Equal-cost 32B dur=1200 strictly beats dur=3600 (2h timeout trap!)
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const m32bFair = '5Miner32bFair11111111111111111111111111111111111';
+  const m14bCheap = '5Miner14bCheap1111111111111111111111111111111111';
+  const m32bExpShort = '5Miner32bExpShort1111111111111111111111111111111';
+  const m32bExpLong = '5Miner32bExpLong11111111111111111111111111111111';
+  const mMoeA3b = '5MinerMoeA3b111111111111111111111111111111111111';
+
+  const marketOffers: IndexerSessionOfferRow[] = [
+    {
+      ...makeOffer({ miner: mMoeA3b, model: 'qwen/qwen4-35b-a3b-fp8', minEscrowFlop: 0.5, maxDuration: '1200' }),
+      endpoint: 'https://moe.example.com',
+      indexerUrl: 'https://hayesfloptribe.com',
+    },
+    {
+      ...makeOffer({ miner: m32bExpLong, model: 'qwen/qwen3-32b-fp8', minEscrowFlop: 5.75, maxDuration: '3600' }),
+      endpoint: 'https://m5.flop.fyi',
+      indexerUrl: 'https://hayesfloptribe.com',
+    },
+    {
+      ...makeOffer({ miner: m32bExpShort, model: 'qwen/qwen3-32b-fp8', minEscrowFlop: 5.75, maxDuration: '1200' }),
+      endpoint: 'https://m8.flop.fyi',
+      indexerUrl: 'https://hayesfloptribe.com',
+    },
+    {
+      ...makeOffer({ miner: m14bCheap, model: 'qwen/qwen3-14b', minEscrowFlop: 0.49, maxDuration: '1200' }),
+      endpoint: 'https://edge-35.f.tensormesh.app',
+      indexerUrl: 'https://hayesfloptribe.com',
+    },
+    {
+      ...makeOffer({ miner: m32bFair, model: 'qwen/qwen3-32b-fp8', minEscrowFlop: 3.95, maxDuration: '1200' }),
+      endpoint: 'https://m11.flop.fyi',
+      indexerUrl: 'https://hayesfloptribe.com',
+    },
+  ];
+
+  // With 2.0 FLOP effective floor: 32B@3.95 (569) > 14B@2.0 (500) > 32B@5.75 dur=1200 (391) > 32B@5.75 dur=3600 (391) > MoE A3B
+  const rank1 = selectDirectSessionOffer(marketOffers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(6.0),
+    minExpiryBlock: 586000n,
+    minEffectiveEscrowRaw: flopToRaw(2.0),
+  });
+  assert.equal(rank1?.miner, m32bFair);
+
+  const rank2 = selectDirectSessionOffer(marketOffers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(6.0),
+    minExpiryBlock: 586000n,
+    minEffectiveEscrowRaw: flopToRaw(2.0),
+    excludeMiners: [m32bFair],
+  });
+  assert.equal(rank2?.miner, m14bCheap);
+
+  const rank3 = selectDirectSessionOffer(marketOffers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(6.0),
+    minExpiryBlock: 586000n,
+    minEffectiveEscrowRaw: flopToRaw(2.0),
+    excludeMiners: [m32bFair, m14bCheap],
+  });
+  assert.equal(rank3?.miner, m32bExpShort);
+
+  const rank4 = selectDirectSessionOffer(marketOffers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(6.0),
+    minExpiryBlock: 586000n,
+    minEffectiveEscrowRaw: flopToRaw(2.0),
+    excludeMiners: [m32bFair, m14bCheap, m32bExpShort],
+  });
+  assert.equal(rank4?.miner, m32bExpLong);
+
+  // 3. Auto-refreshing session challenge auth & zero-burn endpoint liveness probe
+  let mode: '401_challenge' | '200_open' | '401_missing' | '502_down' = '401_challenge';
+  let probeHits = 0;
+  await withMockServer(
+    (req, res) => {
+      if (req.url === '/session/info') {
+        probeHits++;
+        if (mode === '401_challenge') {
+          res.writeHead(401, { 'x-flop-session-challenge': `chal-${probeHits}` });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        if (mode === '200_open') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ is_ready: true }));
+          return;
+        }
+        if (mode === '401_missing') {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        res.writeHead(502);
+        res.end('Bad Gateway');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      // Liveness probe checks
+      mode = '401_challenge';
+      const live401 = await probeMinerEndpointLiveness(baseUrl);
+      assert.equal(live401.alive, true);
+      assert.equal(live401.hasChallenge, true);
+
+      mode = '200_open';
+      const live200 = await probeMinerEndpointLiveness(baseUrl);
+      assert.equal(live200.alive, true);
+
+      mode = '401_missing';
+      const deadNoChal = await probeMinerEndpointLiveness(baseUrl);
+      assert.equal(deadNoChal.alive, false);
+
+      mode = '502_down';
+      const dead502 = await probeMinerEndpointLiveness(baseUrl);
+      assert.equal(dead502.alive, false);
+
+      // Refreshing header source checks: caches within TTL, auto-refreshes past TTL, force-refreshes on close, survives transient 502
+      mode = '401_challenge';
+      probeHits = 0;
+      let virtualNow = 1_000_000;
+      const sessionKey = computeChannel.SessionKey.fromSeed(new Uint8Array(32).fill(7));
+      const chanId = new Uint8Array(32).fill(9);
+      const auth = createRefreshingSessionHeaderSource({
+        endpoint: baseUrl,
+        channelId: chanId,
+        sessionKey,
+        ttlMs: 30_000,
+        nowMs: () => virtualNow,
+      });
+
+      const h1 = await auth.sign('POST', '/session/turn', '{"a":1}');
+      assert.equal(h1['x-flop-challenge'], 'chal-1');
+      assert.ok(h1['x-flop-signature']?.startsWith('0x'));
+      assert.equal(probeHits, 1);
+
+      // Within 30s TTL -> reuses cached chal-1 with zero extra GET
+      virtualNow += 15_000;
+      const h2 = await auth.sign('POST', '/session/ack', '{"b":2}');
+      assert.equal(h2['x-flop-challenge'], 'chal-1');
+      assert.equal(probeHits, 1);
+
+      // Past 30s TTL (e.g. after 95s turn!) -> automatically fetches fresh chal-2 before /session/ack!
+      virtualNow += 20_000;
+      const h3 = await auth.sign('POST', '/session/ack', '{"b":3}');
+      assert.equal(h3['x-flop-challenge'], 'chal-2');
+      assert.equal(probeHits, 2);
+
+      // Force refresh prior to /session/close fetches chal-3 even at +1s
+      virtualNow += 1_000;
+      const forced = await auth.refreshChallenge(true);
+      assert.equal(forced, 'chal-3');
+      const hClose = await auth.sign('POST', '/session/close', '{"c":4}');
+      assert.equal(hClose['x-flop-challenge'], 'chal-3');
+      assert.equal(probeHits, 3);
+
+      // Transient 502 during refresh falls back cleanly to cached chal-3 without throwing
+      mode = '502_down';
+      virtualNow += 40_000;
+      const hFallback = await auth.sign('POST', '/session/turn', '{"d":5}');
+      assert.equal(hFallback['x-flop-challenge'], 'chal-3');
+    }
+  );
+
+  // 4. Rich RFC initial prompt & 23 non-repeating multi-turn follow-ups
+  const task = buildOrganicAgentTask(3, {
+    blockNumber: 1_553_561n,
+    feeMultiplierX: 19.17,
+    escrowFlop: 2.1,
+    modelId: 'qwen/qwen3-32b-fp8',
+    calibratedCapGflops: 327_255n,
+    offersInspected: 27,
+  });
+  const richPrompt = buildRichMultiTurnInitialPrompt({
+    topic: task.topic,
+    basePrompt: task.turns[0],
+    taskId: task.id,
+    modelId: 'qwen/qwen3-32b-fp8',
+    escrowFlop: 2.1,
+    blockNumber: 1_553_561n,
+    feeMultiplierX: 19.17,
+    calibratedCapGflops: 327_255n,
+    offersInspected: 27,
+  });
+  assert.ok(
+    richPrompt.length >= 2_800 && richPrompt.length <= 5_000,
+    `Expected substantive 2.8k-5k char RFC initial prompt, got ${richPrompt.length}`
+  );
+  assert.ok(richPrompt.includes('#1553561') && richPrompt.includes('qwen/qwen3-32b-fp8'));
+  assert.ok(richPrompt.includes(task.turns[0]));
+
+  const followUps = new Set<string>();
+  for (let turnIdx = 1; turnIdx <= 23; turnIdx++) {
+    followUps.add(buildMultiTurnFollowUpPrompt(task.topic, turnIdx, `Prior turn ${turnIdx} substantive analysis.`));
+  }
+  assert.equal(followUps.size, 23, 'All 23 multi-turn follow-up phases must be completely distinct');
 });
