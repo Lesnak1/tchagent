@@ -201,31 +201,34 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
-// Post-Dec 9 voucher rule (`min(escrow, delivered G_n * price)`): 512 tokens on 14B/32B delivers
-// ~18k-20k G_n (sufficient for 100% voucher mint up to 40 FLOP) while cutting turn latency by 33%
-// so medium-cap GPUs (~160k G/s) finish safely inside the SDK's 60,000ms HTTP turn timeout.
-export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 512;
+// Runtime 1014057 voucher issuance scales directly with delivered G_n (`gN * 2e-8`, #3888) and
+// `@flop-labs/sdk@0.17.2` raised the text-turn HTTP deadline from 60s to 255s (~4.25m).
+// 1280 tokens on 32B-FP8/14B delivers ~45k-110k G_n safely inside 255s without timeout risk.
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 1280;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
-export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 40.0;
-// Target >=15x open-fee escrow (~15.9 FLOP at 95x) so agent open fee stays <=6.7% and miner payout (85%)
-// comfortably beats ~4.3 FLOP miner-side settlement gas (#3701), producing 2-3 min cooperative settlements.
+// Cap per-session auto-escrow at 12 FLOP (still strictly miner-profitable even at 100x fees:
+// 85% * 12 = 10.2 FLOP > ~4.3 FLOP miner settle gas) while splitting 2x faucet rollovers across
+// ~24+ high-G_n sessions for 5x-8x higher total G_n / voucher yield under runtime 1014057.
+export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 12.0;
+// Target >=15x open-fee escrow (~3.4 FLOP at 20x, capped at 12 FLOP at 100x) so agent open fee stays low
+// and miner payout (85%) comfortably beats miner-side settlement gas (#3701).
 export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 15n;
 // Strict miner break-even guard (#3701): miner settle gas is ~4.14x agent open fee (break-even ~4.87x at 85% payout);
 // refuse opening sub-6x auto-escrow leftovers during high-fee waves so tiny remainders never burn gas on timeouts.
 export const MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE = 6n;
-// Clear wallet balance smoothly across ~12 adaptive sessions (ramping down to 1.0 FLOP floor) so
-// both 28 FLOP and 1,000 FLOP/day 2x faucet rollovers finish well inside 24h while maximizing G_n/FLOP.
-export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 12n;
+// Clear wallet balance smoothly across ~24 high-G_n sessions (ramping down to 1.0 FLOP / fee floor) so
+// both ~235 FLOP and 1,000 FLOP/day 2x faucet rollovers maximize delivered G_n while finishing inside 24h.
+export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 24n;
 // Miners calibrated below 120 G_n/block require 150-300+ blocks (~8-17 min) to settle a 14B turn.
 export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 
 /**
- * High-G_n, reliable Testnet models prioritized under the Dec 9 delivered-compute voucher rule:
- * 14B/32B deliver 3.5x-8x more G_n per token than 4B while staying well inside the 60s turn timeout.
+ * High-G_n, reliable Testnet models prioritized under runtime 1014057's delivered-G_n voucher rule:
+ * 32B-FP8 delivers ~2.3x more G_n per token than 14B, falling back seamlessly to 14B -> 8B -> 4B.
  */
 const PREFERRED_HIGH_GN_TESTNET_MODELS = [
-  'qwen/qwen3-14b',
   'qwen/qwen3-32b-fp8',
+  'qwen/qwen3-14b',
   'qwen/qwen3-8b',
   'qwen/qwen2.5-14b-instruct',
   'qwen/qwen3-4b',
@@ -1123,12 +1126,12 @@ export function buildOrganicAgentTask(
       : '';
 
   const lenses = [
-    'Structure the response with a concise comparison table, one worked calculation, and 3 concrete engineering takeaways.',
-    'Frame the answer as a brief production architecture memo with clear trade-offs and edge-case mitigations.',
-    'Include an explicit failure-mode matrix, root-cause signals, and an actionable mitigation checklist.',
-    'Present a step-by-step quantitative derivation followed by practical pitfalls observed in live deployments.',
-    'Write a crisp technical review comparing design options, operational telemetry to monitor, and invariants to assert in tests.',
-    'Provide a decision tree for engineers on call, covering detection criteria, safe fallback behavior, and verification steps.',
+    'Provide a thorough comparison table, two worked numerical calculations across normal vs congested conditions, and 4 detailed engineering takeaways.',
+    'Write a thorough production architecture memo detailing design trade-offs, state invariants, failure recovery steps, and concrete edge-case mitigations.',
+    'Include an exhaustive failure-mode matrix, root-cause telemetry signals, step-by-step triage procedure, and an actionable mitigation checklist.',
+    'Present a full step-by-step quantitative derivation, sensitivity bounds, and practical pitfalls observed in live distributed deployments.',
+    'Write a detailed technical design review comparing alternatives, operational metrics to alert on, and concrete test invariants to assert in CI.',
+    'Provide an operational runbook and decision tree for engineers on call, covering detection thresholds, safe fallback transitions, and post-recovery verification.',
   ];
 
   const tasks: Array<{

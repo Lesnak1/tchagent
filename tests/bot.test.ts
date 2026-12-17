@@ -1674,10 +1674,10 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 512-token default, 40 FLOP cap, adaptive balance escrow, unused-nonce filter, and burst-cap ranking', () => {
-  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 512);
-  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 40.0);
-  assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 12n);
+test('settlement throughput tuning: 1280-token default, 12 FLOP cap, 24-slice adaptive escrow, 32B-FP8 priority, unused-nonce filter, and burst-cap ranking', () => {
+  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 1280);
+  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 12.0);
+  assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 24n);
   assert.equal(MIN_FAST_SETTLEMENT_CAP_GFLOPS, 120n);
 
   const agent = '5AgentSelf11111111111111111111111111111111111111';
@@ -1745,7 +1745,7 @@ test('settlement throughput tuning: 512-token default, 40 FLOP cap, adaptive bal
   assert.equal(pick2?.miner, fastSlightlyHigher);
   assert.equal(pick2?.calibratedCap, 400n);
 
-  // 4. Adaptive wallet-balance escrow scaling clears 28.8 FLOP -> 1,000 FLOP smoothly inside 24h while keeping 1.0 FLOP floor
+  // 4. Adaptive wallet-balance escrow scaling (free / 24, 12 FLOP cap) splits 2x faucet rollovers across ~24+ high-G_n sessions
   const smallBal = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
     maxSpendableRaw: flopToRaw(9.5),
@@ -1757,30 +1757,59 @@ test('settlement throughput tuning: 512-token default, 40 FLOP cap, adaptive bal
 
   const curBal = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(25),
+    maxSpendableRaw: flopToRaw(12),
     estimatedFeeRaw: flopToRaw(0.05),
     walletFreeRaw: flopToRaw(28.8),
   });
   assert.equal(curBal.ok, true);
-  if (curBal.ok) assert.equal(curBal.escrowFlop, 2.4);
+  if (curBal.ok) assert.equal(curBal.escrowFlop, 1.2);
 
-  const refill75 = computeOfferTightEscrowRaw({
+  const refill235 = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(25),
-    estimatedFeeRaw: flopToRaw(0.05),
-    walletFreeRaw: flopToRaw(75),
+    maxSpendableRaw: flopToRaw(12),
+    estimatedFeeRaw: flopToRaw(0.22),
+    walletFreeRaw: flopToRaw(235.2),
   });
-  assert.equal(refill75.ok, true);
-  if (refill75.ok) assert.equal(refill75.escrowFlop, 6.3);
+  assert.equal(refill235.ok, true);
+  if (refill235.ok) assert.equal(refill235.escrowFlop, 9.8);
 
   const cap1000 = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
-    maxSpendableRaw: flopToRaw(40),
+    maxSpendableRaw: flopToRaw(12),
     estimatedFeeRaw: flopToRaw(0.05),
     walletFreeRaw: flopToRaw(1000),
   });
   assert.equal(cap1000.ok, true);
-  if (cap1000.ok) assert.equal(cap1000.escrowFlop, 40.0);
+  if (cap1000.ok) assert.equal(cap1000.escrowFlop, 12.0);
+
+  // 5. Runtime 1014057 G_n priority: 32B-FP8 (~2.3x G_n/token) outranks 14B when affordable, falling back to 14B when excluded
+  const miner32b = '5Miner32bFp8111111111111111111111111111111111111';
+  const offer32b: IndexerSessionOfferRow = {
+    ...makeOffer({ miner: miner32b, model: 'qwen/qwen3-32b-fp8', minEscrowFlop: 2.0 }),
+    endpoint: 'https://m1.r2d2-flop.com',
+    indexerUrl: 'https://hayesfloptribe.com',
+  };
+  const offer14b: IndexerSessionOfferRow = {
+    ...makeOffer({ miner: fastTightMiner, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0 }),
+    endpoint: 'https://m2.r2d2-flop.com',
+    indexerUrl: 'https://hayesfloptribe.com',
+  };
+  const pick32b = selectDirectSessionOffer([offer14b, offer32b], {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(12),
+    minExpiryBlock: 586000n,
+  });
+  assert.equal(pick32b?.miner, miner32b);
+  assert.equal(pick32b?.model, 'qwen/qwen3-32b-fp8');
+
+  const pickFallback14b = selectDirectSessionOffer([offer14b, offer32b], {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(12),
+    minExpiryBlock: 586000n,
+    excludeMiners: [miner32b],
+  });
+  assert.equal(pickFallback14b?.miner, fastTightMiner);
+  assert.equal(pickFallback14b?.model, 'qwen/qwen3-14b');
 });
 
 test('indexer SDK filter probe: detects broken ?model=0x hash filtering vs compatible indexers', async () => {
