@@ -15,6 +15,7 @@ const {
   FlopChainSubmitter,
   HttpSessionTransport,
   MAX_SESSION_TURN_BODY_BYTES,
+  MinerTurnRejectedError,
   STRUCTURED_CHAT_TURN_VERSION,
   SessionKey,
   assertFeeMultiplierWithin,
@@ -55,6 +56,30 @@ export const DEFAULT_MAX_MULTI_TURN_BODY_BYTES = 512 * 1024; // well under 2 MiB
 export const DEFAULT_MIN_CLOSE_RESERVE_BLOCKS = 300n; // ~9-10 min reserve for cooperative settle finality
 export const DEFAULT_MULTI_TURN_ESCROW_TARIFF_CEILING_BPS = 8_800n; // stop adding turns before hitting 88% of escrow tariff
 export const DEFAULT_MULTI_TURN_CAP_HORIZON_BLOCKS = 90n; // avoid >~3 min waitForSettlement stalls
+export const DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS = [6_000, 10_000, 15_000] as const;
+
+const TRANSIENT_BUSY_REASON_PATTERN =
+  /miner_busy|gpu_queue_full|queue_full|queue is full|overloaded|temporarily[_\s-]?unavailable|http\s*503|http\s*429|try again/i;
+
+/**
+ * Identifies pre-serving transient miner queue rejections (`MinerTurnRejectedError` HTTP 400)
+ * where `@flop-labs/sdk`'s `HttpSessionTransport` explicitly guarantees neither the miner's
+ * nor the client's turn index advanced (`servedTurns -= 1`). Strictly returns `false` for
+ * HTTP 413, context-length/validation 400s, mid-stream `MinerTurnError`, or receipt errors.
+ */
+export function isTransientMinerTurnRejection(err: unknown): boolean {
+  if (!(err instanceof MinerTurnRejectedError)) {
+    return false;
+  }
+  if (err.status !== 400) {
+    return false;
+  }
+  const combined = `${err.reason ?? ''} ${err.message ?? ''}`;
+  if (/context[_\s-]?length|max[_\s-]?tokens|too[_\s-]?long|invalid[_\s-]?request/i.test(combined)) {
+    return false;
+  }
+  return TRANSIENT_BUSY_REASON_PATTERN.test(combined);
+}
 
 export interface MultiTurnContinuationInput {
   turnsCompleted: number;
@@ -1076,18 +1101,41 @@ export async function runMultiTurnDirectSession(
       try {
         const prevAggGn = session.aggregateGn();
         const prevTurns = session.turnsVerified();
-        const receipt = await session.chatTurn(envelope, (turn) => {
-          const nextTotalGn = prevAggGn + turn.gN;
-          if (
-            forceSettlePayable(basePerTurn, prevTurns + 1, nextTotalGn, opened.pricePerGn) >
-            options.maxFlop
-          ) {
-            throw new Error('turn tariff exceeds escrow');
+        let receipt: Awaited<ReturnType<typeof session.chatTurn>> | undefined;
+        const maxBusyRetries = DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS.length;
+        for (let busyAttempt = 0; ; busyAttempt++) {
+          try {
+            receipt = await session.chatTurn(envelope, (turn) => {
+              const nextTotalGn = prevAggGn + turn.gN;
+              if (
+                forceSettlePayable(basePerTurn, prevTurns + 1, nextTotalGn, opened.pricePerGn) >
+                options.maxFlop
+              ) {
+                throw new Error('turn tariff exceeds escrow');
+              }
+              if (useStructuredV2) {
+                renderDirectChat(turn, envelope);
+              }
+            });
+            break;
+          } catch (attemptErr) {
+            const delayMs = DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS[busyAttempt];
+            if (
+              busyAttempt < maxBusyRetries &&
+              delayMs !== undefined &&
+              isTransientMinerTurnRejection(attemptErr) &&
+              Date.now() + delayMs + 15_000 < turnBudgetDeadlineMs
+            ) {
+              const msg = attemptErr instanceof Error ? attemptErr.message : String(attemptErr);
+              console.log(
+                `[multi-turn] Turn #${turnIdx + 1} hit transient pre-serving busy rejection (${msg.slice(0, 120)}); retrying in ${Math.round(delayMs / 1000)}s (${busyAttempt + 1}/${maxBusyRetries})...`
+              );
+              await new Promise((r) => setTimeout(r, delayMs));
+              continue;
+            }
+            throw attemptErr;
           }
-          if (useStructuredV2) {
-            renderDirectChat(turn, envelope);
-          }
-        });
+        }
 
         const replyText = useStructuredV2
           ? renderDirectChat(receipt, envelope).content

@@ -10,6 +10,7 @@ import { cryptoWaitReady } from '@polkadot/util-crypto';
 import {
   D10_FAUCET_GENESIS_HASH,
   FLOP_SS58_FORMAT,
+  computeChannel,
   d10AgentClaimMessage,
   flopToRaw,
 } from '@flop-labs/sdk';
@@ -83,6 +84,7 @@ import {
   isBlockingChannelRecoveryOutcome,
   isMinerProfitableEscrow,
   isSdkFeeMultiplierExceededError,
+  isTransientMinerTurnRejection,
   probeIndexerSdkModelHashFilter,
   reconcileAmbiguousChannelSettlement,
   sanitizeFaucetError,
@@ -2307,4 +2309,61 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
   });
   assert.equal(rec1014057.outcome, 'settled');
   assert.equal(rec1014057.via, 'flopscan_voucher_and_rpc');
+
+  // 5. Pre-serving transient busy rejection classifier retries miner_busy / gpu_queue_full safely
+  //    while rejecting non-transient 400s, HTTP 413, and mid-stream MinerTurnError (turn index moved!)
+  assert.equal(
+    isTransientMinerTurnRejection(new computeChannel.MinerTurnRejectedError(400, 'miner_busy')),
+    true
+  );
+  assert.equal(
+    isTransientMinerTurnRejection(
+      new computeChannel.MinerTurnRejectedError(
+        400,
+        'inference backend failed: fallback HTTP 503: {"error":"gpu_queue_full"}'
+      )
+    ),
+    true
+  );
+  assert.equal(
+    isTransientMinerTurnRejection(
+      new computeChannel.MinerTurnRejectedError(400, 'context_length_exceeded: 9200 > 8192')
+    ),
+    false
+  );
+  assert.equal(
+    isTransientMinerTurnRejection(new computeChannel.MinerTurnRejectedError(413, 'miner_busy')),
+    false
+  );
+  assert.equal(
+    isTransientMinerTurnRejection(new computeChannel.MinerTurnError('gpu_queue_full')),
+    false
+  );
+  assert.equal(isTransientMinerTurnRejection(new Error('miner_busy')), false);
+
+  // 6. High-G_n large model tier (>= 14B) strictly outranks a proven tiny 4B miner under runtime 1014057
+  const proven4b = '5ProvenTiny4b111111111111111111111111111111111111';
+  const unproven14b = '5UnprovenLarge14b11111111111111111111111111111111';
+  const pickTier = selectDirectSessionOffer(
+    [
+      {
+        ...makeOffer({ miner: proven4b, model: 'qwen/qwen3-4b', minEscrowFlop: 3.5 }),
+        endpoint: 'https://n46.dustnodes.site',
+        indexerUrl: 'https://hayesfloptribe.com',
+      },
+      {
+        ...makeOffer({ miner: unproven14b, model: 'qwen/qwen3-14b', minEscrowFlop: 4.8 }),
+        endpoint: 'https://m16.euinfer.stream',
+        indexerUrl: 'https://hayesfloptribe.com',
+      },
+    ],
+    {
+      agentAddress: '5AgentSelf11111111111111111111111111111111111111',
+      maxFlopRaw: flopToRaw(6.0),
+      minExpiryBlock: 586000n,
+      preferredProvenMiners: [proven4b],
+    }
+  );
+  assert.equal(pickTier?.miner, unproven14b);
+  assert.equal(pickTier?.model, 'qwen/qwen3-14b');
 });

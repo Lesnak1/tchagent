@@ -43,6 +43,7 @@ import {
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
+  DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
   type MultiTurnContinuationDecision,
@@ -50,6 +51,7 @@ import {
   type MultiTurnDirectSessionResult,
   buildMultiTurnFollowUpPrompt,
   computeMultiTurnContinuationDecision,
+  isTransientMinerTurnRejection,
   runMultiTurnDirectSession,
 } from './flop-multi-turn';
 import { type FlopModelInfo, getLiveFlopModels } from './flop';
@@ -60,10 +62,12 @@ export {
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
+  DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
   buildMultiTurnFollowUpPrompt,
   computeMultiTurnContinuationDecision,
+  isTransientMinerTurnRejection,
   runMultiTurnDirectSession,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
@@ -256,17 +260,32 @@ export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 
 /**
  * High-G_n, reliable Testnet models prioritized under runtime 1014057's delivered-G_n voucher rule:
- * 32B-FP8 delivers ~2.3x more G_n per token than 14B, falling back seamlessly to 14B -> 8B -> 4B.
+ * Large models (>= 14B, especially 32B-FP8/35B/27B) deliver 12x-26x more G_n per token than 4B,
+ * falling back seamlessly to 8B/7B -> 4B -> 1.7B only when larger tiers are unavailable.
  */
 const PREFERRED_HIGH_GN_TESTNET_MODELS = [
+  'qwen/qwen4-35b-a3b-fp8',
   'qwen/qwen3-32b-fp8',
+  'qwen/qwen3-30b-a3b-fp8',
+  'qwen/qwen3-30b-a3b-instruct-2507-fp8',
+  'qwen/qwen3-coder-30b-a3b-instruct-fp8',
+  'qwen/qwen3.8-27b',
+  'deepseek-ai/deepseek-v4.1-flash-1017',
   'qwen/qwen3-14b',
-  'qwen/qwen3-8b',
   'qwen/qwen2.5-14b-instruct',
-  'qwen/qwen3-4b',
+  'qwen/qwen3-8b',
   'qwen/qwen2.5-7b-instruct',
+  'qwen/qwen2.5-coder-7b-instruct',
+  'qwen/qwen3-4b',
   'qwen/qwen3-1.7b',
 ];
+
+function classifyModelGnTier(lowerModel: string): number {
+  const idx = PREFERRED_HIGH_GN_TESTNET_MODELS.indexOf(lowerModel);
+  if (idx >= 0 && idx <= 8) return 0; // High-G_n large tier (>= 14B)
+  if (idx >= 9 && idx <= 11) return 1; // Medium tier (7B-8B)
+  return 2; // Small tier (<= 4B) or unknown
+}
 
 export interface FlopscanAccountVoucherStream {
   instrument: string;
@@ -847,6 +866,8 @@ export function selectDirectSessionOffer(
     indexerUrl?: string;
     indexerPenalty: number;
     capacityHint: number;
+    modelGnTier: number;
+    multiTurnPenalty: number;
     provenRank: number;
     modelPriority: number;
     avoidPenalty: number;
@@ -947,6 +968,8 @@ export function selectDirectSessionOffer(
         indexerUrl: row.indexerUrl,
         indexerPenalty,
         capacityHint,
+        modelGnTier: classifyModelGnTier(lowerModel),
+        multiTurnPenalty: typeof offer.maxTurns === 'number' && offer.maxTurns >= 4 ? 0 : 1,
         provenRank: provenSet.size > 0 ? (provenSet.has(offer.miner) ? 0 : 1) : 0,
         modelPriority: prefIdx >= 0 ? prefIdx : 99,
         avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
@@ -959,6 +982,8 @@ export function selectDirectSessionOffer(
   candidates.sort((a, b) => {
     if (a.avoidPenalty !== b.avoidPenalty) return a.avoidPenalty - b.avoidPenalty;
     if (a.indexerPenalty !== b.indexerPenalty) return a.indexerPenalty - b.indexerPenalty;
+    if (a.modelGnTier !== b.modelGnTier) return a.modelGnTier - b.modelGnTier;
+    if (a.multiTurnPenalty !== b.multiTurnPenalty) return a.multiTurnPenalty - b.multiTurnPenalty;
     if (a.provenRank !== b.provenRank) return a.provenRank - b.provenRank;
     if (a.modelPriority !== b.modelPriority) return a.modelPriority - b.modelPriority;
     if (a.slowCapPenalty !== b.slowCapPenalty) return a.slowCapPenalty - b.slowCapPenalty;
