@@ -16,6 +16,7 @@ const {
   HttpSessionTransport,
   MAX_SESSION_TURN_BODY_BYTES,
   MinerTurnRejectedError,
+  RetirementAccepted,
   STRUCTURED_CHAT_TURN_VERSION,
   SessionKey,
   assertFeeMultiplierWithin,
@@ -50,15 +51,62 @@ const SHORT_INFERENCE_TIMEOUT_MS = 60_000;
 // across up to 24 deep turns (~30x-200x more G_n/FLOP than single-turn sessions).
 export const DEFAULT_MULTI_TURN_MAX_TURNS = 24;
 export const DEFAULT_MULTI_TURN_BUDGET_MS = 600_000; // 10 min turn phase so fast 32B/14B models pack maximum G_n per channel
-export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 300_000; // 5 min bounded cooperative settlement scan
+export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 420_000; // 7 min bounded cooperative settlement window (handles congested batched closes)
+export const DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS = 180_000; // 3 min HTTP timeout for /session/close so 12-turn proof + settle finality never aborts early
 export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 64_000; // ~16k tokens: fits 32k models cleanly; 8k miners reject HTTP 400 pre-serving & settle prior turns
 export const DEFAULT_MAX_MULTI_TURN_BODY_BYTES = 512 * 1024; // well under 2 MiB miner worker limit
 export const DEFAULT_MIN_CLOSE_RESERVE_BLOCKS = 300n; // ~9-10 min reserve for cooperative settle finality
 export const DEFAULT_MULTI_TURN_ESCROW_TARIFF_CEILING_BPS = 8_800n; // stop adding turns before hitting 88% of escrow tariff
 export const DEFAULT_MULTI_TURN_CAP_HORIZON_BLOCKS = 120n; // ~4 min burst-cap pacing horizon
 export const DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS = [6_000, 10_000, 15_000] as const;
+export const DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS = [
+  10_000,
+  15_000,
+  20_000,
+  25_000,
+  30_000,
+  30_000,
+] as const;
 export const DEFAULT_SESSION_CHALLENGE_TTL_MS = 30_000; // auto-refresh x-flop-session-challenge before miner rotation causes 401
 export const DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS = 4_500;
+
+const RETRYABLE_OPEN_ERROR_PATTERN =
+  /\b(?:502|503|504|429|401)\b|busy|overloaded|queue[_\s-]?full|temporarily[_\s-]?unavailable|unauthorized|timed?\s*out|aborted|fetch failed|econnreset|socket/i;
+
+const RETRYABLE_CLOSE_ERROR_PATTERN =
+  /\b(?:401|408|429|500|502|503|504)\b|unauthorized|busy|overloaded|temporarily[_\s-]?unavailable|deadline exceeded|timed?\s*out|aborted|fetch failed|econnreset|socket/i;
+
+/**
+ * Classifies transient `/session/open` failures (notably HTTP `503 {"error":"busy"}` on active
+ * 32B/14B GPUs) AFTER the channel is already open on-chain, so we wait briefly for the slot to
+ * clear instead of abandoning a paid channel to a 40-minute timeout.
+ */
+export function isRetryableMinerOpenError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/enclave key|mismatch|channel closed|not found on-chain|403|404/i.test(msg)) {
+    return false;
+  }
+  return RETRYABLE_OPEN_ERROR_PATTERN.test(msg);
+}
+
+/**
+ * Classifies retryable `/session/close` delivery errors (e.g. HTTP timeout, 401 challenge rotation,
+ * or 5xx blip). Strictly returns `false` for `RetirementAccepted` (miner already accepted async
+ * cooperative settlement — proceed straight to finalized block scanning without re-POSTing).
+ */
+export function isRetryableMinerCloseError(err: unknown): boolean {
+  if (err instanceof RetirementAccepted) {
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/accepted retirement|awaiting finalized settlement/i.test(msg)) {
+    return false;
+  }
+  if (/mismatched|invalid signature|invalid claim|channel closed|403|404/i.test(msg)) {
+    return false;
+  }
+  return RETRYABLE_CLOSE_ERROR_PATTERN.test(msg);
+}
 
 export interface MinerLivenessProbeResult {
   alive: boolean;
@@ -991,8 +1039,16 @@ export async function runMultiTurnDirectSession(
     const boundedStepDeadline = () => Math.min(deadlineMs, Date.now() + 60_000);
     let deliveryResult: Awaited<ReturnType<typeof notifyMinerClose>> | undefined;
     let deliveryError: unknown;
+    const maxCloseAttempts = 3;
+
     const postCloseOnce = async () => {
-      const stepDl = boundedStepDeadline();
+      // Allow up to 180s per /session/close HTTP request so 12-turn proof prep + on-chain settle
+      // finality under congestion never aborts prematurely at 60s, while reserving >= 30s to scan.
+      const remainingForCloseMs = Math.max(
+        15_000,
+        Math.min(DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS, deadlineMs - Date.now() - 30_000)
+      );
+      const stepDl = Date.now() + remainingForCloseMs;
       if (authSource) {
         // Always pull a milliseconds-fresh challenge before /session/close so multi-minute
         // sessions never fail cooperative close with stale-challenge HTTP 401 unauthorized.
@@ -1010,21 +1066,52 @@ export async function runMultiTurnDirectSession(
         'notifyMinerClose'
       );
     };
-    try {
-      deliveryResult = await postCloseOnce();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (authSource && /\b401\b|unauthorized/i.test(msg) && Date.now() + 10_000 < deadlineMs) {
-        console.log(
-          '[multi-turn] /session/close returned 401 unauthorized; force-refreshing session challenge and retrying once...'
-        );
-        try {
-          deliveryResult = await postCloseOnce();
-        } catch (retryErr) {
-          deliveryError = retryErr;
+
+    for (let closeAttempt = 1; closeAttempt <= maxCloseAttempts; closeAttempt++) {
+      try {
+        deliveryResult = await postCloseOnce();
+        deliveryError = undefined;
+        if (deliveryResult !== null) {
+          console.log(
+            `[multi-turn] /session/close succeeded on attempt ${closeAttempt}/${maxCloseAttempts}; confirming finalized Settled event on-chain...`
+          );
         }
-      } else {
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (err instanceof RetirementAccepted || /accepted retirement|awaiting finalized settlement/i.test(msg)) {
+          deliveryError = err;
+          console.log(
+            `[multi-turn] Miner accepted async retirement on attempt ${closeAttempt}/${maxCloseAttempts}; scanning finalized blocks for Settled event...`
+          );
+          break;
+        }
         deliveryError = err;
+        console.log(
+          `[multi-turn] /session/close attempt ${closeAttempt}/${maxCloseAttempts} error: ${msg.slice(0, 200)}`
+        );
+
+        // Before retrying /session/close, check if the miner already settled the channel on-chain!
+        const snapCheck = await snapshot().catch(() => null);
+        if (snapCheck && (!snapCheck.channel || snapCheck.channel.state === 'Closed')) {
+          console.log(
+            '[multi-turn] Channel is already closed in finalized state; proceeding directly to Settled event scan.'
+          );
+          break;
+        }
+
+        if (
+          closeAttempt < maxCloseAttempts &&
+          isRetryableMinerCloseError(err) &&
+          Date.now() + 25_000 < deadlineMs
+        ) {
+          console.log(
+            `[multi-turn] Retrying /session/close in 5s with fresh auth challenge (${closeAttempt + 1}/${maxCloseAttempts})...`
+          );
+          await new Promise((r) => setTimeout(r, 5_000));
+          continue;
+        }
+        break;
       }
     }
 
@@ -1037,11 +1124,11 @@ export async function runMultiTurnDirectSession(
     // extrinsics cleanly (avoiding SDK 0.17.2's `call.args[5].isSome` TypeError on batched closes).
     let nextBlock = fromBlock;
     try {
-      while (Date.now() < deadlineMs) {
+      while (Date.now() + 2_000 < deadlineMs) {
         const { block } = await beforeDeadline(view(), boundedStepDeadline(), 'closeScan.view');
-        while (nextBlock <= block && Date.now() < deadlineMs) {
+        while (nextBlock <= block && Date.now() + 2_000 < deadlineMs) {
           const heights: bigint[] = [];
-          while (heights.length < 8 && nextBlock <= block) {
+          while (heights.length < 6 && nextBlock <= block) {
             heights.push(nextBlock++);
           }
           const pages = await beforeDeadline(
@@ -1230,14 +1317,39 @@ export async function runMultiTurnDirectSession(
       }
     );
 
-    await notifyMinerOpen(
-      endpoint,
-      channelId,
-      key.publicKey,
-      options.headers,
-      AbortSignal.timeout(60_000),
-      authSource
-    );
+    const maxOpenBusyRetries = DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS.length;
+    for (let openAttempt = 0; ; openAttempt++) {
+      try {
+        await notifyMinerOpen(
+          endpoint,
+          channelId,
+          key.publicKey,
+          options.headers,
+          AbortSignal.timeout(60_000),
+          authSource
+        );
+        break;
+      } catch (openErr) {
+        const delayMs = DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS[openAttempt];
+        if (
+          openAttempt < maxOpenBusyRetries &&
+          delayMs !== undefined &&
+          isRetryableMinerOpenError(openErr) &&
+          Date.now() + delayMs + 45_000 < turnBudgetDeadlineMs
+        ) {
+          const msg = openErr instanceof Error ? openErr.message : String(openErr);
+          if (authSource && /\b401\b|unauthorized/i.test(msg)) {
+            await authSource.refreshChallenge(true).catch(() => {});
+          }
+          console.log(
+            `[multi-turn] /session/open hit transient busy/error (${msg.slice(0, 140)}); retrying in ${Math.round(delayMs / 1000)}s (${openAttempt + 1}/${maxOpenBusyRetries}) so paid channel is not abandoned...`
+          );
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        throw openErr;
+      }
+    }
 
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
       { role: 'system', content: options.systemPrompt },

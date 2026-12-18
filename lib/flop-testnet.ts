@@ -45,8 +45,10 @@ import {
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
@@ -58,6 +60,8 @@ import {
   buildRichMultiTurnInitialPrompt,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
+  isRetryableMinerCloseError,
+  isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
@@ -72,13 +76,17 @@ export {
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   buildMultiTurnFollowUpPrompt,
   buildRichMultiTurnInitialPrompt,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
+  isRetryableMinerCloseError,
+  isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
@@ -3474,15 +3482,19 @@ export function isBlockingChannelRecoveryOutcome(
 
 /**
  * Decides whether Phase 2 should skip checking the Testnet faucet while spending the current batch.
- * Under the 2x gross-spend scaling rule capped at `rollingCapFlop` (currently 100 FLOP), once
- * finalized gross spend reaches `>= rollingCapFlop / 2` (50 FLOP -> full 100 FLOP 2x refill),
- * there is zero benefit in delaying the rolling 24h faucet window even if free FLOP remains.
+ * Unlocks faucet checking whenever:
+ * 1. Free balance is below the fee-aware spendable floor; OR
+ * 2. Settled 24h gross spend already reaches `rollingCapFlop / 2` (50 FLOP -> full 100 FLOP 2x refill); OR
+ * 3. Auto-spend is currently paused due to a high-fee wave (`nextFeeMultiplierRaw > maxAutoSpendFeeMultiplierRaw`),
+ *    so qualifying no-cooldown Testnet refills can be captured while waiting for fees to drop (remaining 24h
+ *    allowance stays claimable later once fees normalize and further spend settles).
  */
 export function shouldSkipFaucetForCurrentBatch(input: {
   freeRaw: bigint;
   nextFeeMultiplierRaw: bigint;
   recentSettledGross24hRaw?: bigint;
   rollingCapFlop?: number;
+  maxAutoSpendFeeMultiplierRaw?: bigint;
 }): { skip: boolean; skipFloorRaw: bigint; fullRefillGrossTargetRaw: bigint; reason: string } {
   const skipFloorRaw = computeFaucetSkipBalanceFloorRaw(input.nextFeeMultiplierRaw);
   const capFlop =
@@ -3492,6 +3504,10 @@ export function shouldSkipFaucetForCurrentBatch(input: {
       ? input.rollingCapFlop
       : DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP;
   const fullRefillGrossTargetRaw = flopToRaw(capFlop / 2);
+  const maxAutoMultRaw =
+    input.maxAutoSpendFeeMultiplierRaw !== undefined && input.maxAutoSpendFeeMultiplierRaw > 0n
+      ? input.maxAutoSpendFeeMultiplierRaw
+      : DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW;
 
   if (input.freeRaw < skipFloorRaw) {
     return {
@@ -3510,6 +3526,16 @@ export function shouldSkipFaucetForCurrentBatch(input: {
       skipFloorRaw,
       fullRefillGrossTargetRaw,
       reason: `settled 24h gross spend (${formatFlop(input.recentSettledGross24hRaw)} FLOP) already meets 2x full-cap target (${formatFlop(fullRefillGrossTargetRaw)} FLOP for ${capFlop} FLOP cap)`,
+    };
+  }
+  if (maxAutoMultRaw > 0n && input.nextFeeMultiplierRaw > maxAutoMultRaw) {
+    const multX = Number(input.nextFeeMultiplierRaw / 10_000_000_000_000_000n) / 100;
+    const maxMultX = Number(maxAutoMultRaw / 10_000_000_000_000_000n) / 100;
+    return {
+      skip: false,
+      skipFloorRaw,
+      fullRefillGrossTargetRaw,
+      reason: `auto-spend paused during high-fee wave (${multX.toFixed(2)}x > ${maxMultX.toFixed(2)}x); checking qualifying no-cooldown refill while waiting for lower fees`,
     };
   }
   return {
@@ -5437,12 +5463,18 @@ export async function runAutonomousTestnetCycle(
           }
           recentSettledGross24hRaw = sumGross;
         }
+        const envMaxMultX = Number(process.env.FLOP_MAX_FEE_MULTIPLIER_X);
+        const cycleMaxAutoMultRaw =
+          Number.isFinite(envMaxMultX) && envMaxMultX > 0
+            ? BigInt(Math.round(envMaxMultX * 100)) * 10_000_000_000_000_000n
+            : DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW;
         const batchGate = preFaucetBal.ok
           ? shouldSkipFaucetForCurrentBatch({
               freeRaw: preFaucetBal.freeRaw,
               nextFeeMultiplierRaw: preFaucetBal.nextFeeMultiplierRaw,
               recentSettledGross24hRaw,
               rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+              maxAutoSpendFeeMultiplierRaw: cycleMaxAutoMultRaw,
             })
           : null;
         if (preFaucetBal.ok && batchGate?.skip) {

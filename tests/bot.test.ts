@@ -53,7 +53,10 @@ import {
   DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
+  DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
+  DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES,
@@ -89,6 +92,8 @@ import {
   isAmbiguousSettlementError,
   isBlockingChannelRecoveryOutcome,
   isMinerProfitableEscrow,
+  isRetryableMinerCloseError,
+  isRetryableMinerOpenError,
   isSdkFeeMultiplierExceededError,
   isTransientMinerTurnRejection,
   probeIndexerSdkModelHashFilter,
@@ -2601,4 +2606,50 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
     followUps.add(buildMultiTurnFollowUpPrompt(task.topic, turnIdx, `Prior turn ${turnIdx} substantive analysis.`));
   }
   assert.equal(followUps.size, 23, 'All 23 multi-turn follow-up phases must be completely distinct');
+
+  // 5. Hardened cooperative close (180s HTTP / 7m total), /session/open 503 busy retry, and high-fee faucet unlock
+  assert.equal(DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS, 420_000);
+  assert.equal(DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS, 180_000);
+  assert.equal(DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS.length, 6);
+
+  assert.equal(isRetryableMinerCloseError(new computeChannel.RetirementAccepted()), false);
+  assert.equal(
+    isRetryableMinerCloseError(new Error('miner accepted retirement; awaiting finalized settlement')),
+    false
+  );
+  assert.equal(isRetryableMinerCloseError(new Error('The operation was aborted due to timeout')), true);
+  assert.equal(isRetryableMinerCloseError(new Error('notifyMinerClose deadline exceeded')), true);
+  assert.equal(isRetryableMinerCloseError(new Error('https://m.example/session/close -> 401 unauthorized')), true);
+  assert.equal(isRetryableMinerCloseError(new Error('https://m.example/session/close -> 503 busy')), true);
+  assert.equal(isRetryableMinerCloseError(new Error('invalid signature')), false);
+  assert.equal(isRetryableMinerCloseError(new Error('channel closed')), false);
+
+  assert.equal(
+    isRetryableMinerOpenError(
+      new Error('https://m16.138-201-203-184.sslip.io/session/open -> 503 {"error":"busy","message":"this miner is busy"}')
+    ),
+    true
+  );
+  assert.equal(isRetryableMinerOpenError(new Error('https://m.example/session/open -> 401 unauthorized')), true);
+  assert.equal(isRetryableMinerOpenError(new Error('channel not found on-chain')), false);
+  assert.equal(isRetryableMinerOpenError(new Error('enclave key mismatch')), false);
+
+  // During a 100x fee wave (> 45x auto-spend ceiling), faucet check unlocks even with 22.75 FLOP free & < 50 FLOP 24h spend
+  const highFeeUnlock = shouldSkipFaucetForCurrentBatch({
+    freeRaw: flopToRaw(22.75),
+    nextFeeMultiplierRaw: 100n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(24.3),
+    rollingCapFlop: 100,
+  });
+  assert.equal(highFeeUnlock.skip, false);
+  assert.ok(highFeeUnlock.reason.includes('high-fee wave'));
+
+  // At normal 20x fees (<= 45x), batch gate still spends existing balance first
+  const normalFeeHold = shouldSkipFaucetForCurrentBatch({
+    freeRaw: flopToRaw(22.75),
+    nextFeeMultiplierRaw: 20n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(24.3),
+    rollingCapFlop: 100,
+  });
+  assert.equal(normalFeeHold.skip, true);
 });
