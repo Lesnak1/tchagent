@@ -42,6 +42,8 @@ import {
   type IndexerSessionOfferRow,
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
+  DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
+  DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
   DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
@@ -82,6 +84,7 @@ import {
   estimateModelGnFactorBps,
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
+  evaluateHighFeeSpendGate,
   evaluateRecoveryProfitability,
   evaluateRpcNodeFreshness,
   extractOfferExpiryFromOpenArgs,
@@ -1698,12 +1701,12 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 1024-token 24-turn default, 6 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
+test('settlement throughput tuning: 1024-token 24-turn default, 10.5 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
   assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 1024);
   assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 24);
   assert.equal(DEFAULT_MULTI_TURN_BUDGET_MS, 600_000);
   assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 64_000);
-  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 6.0);
+  assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 10.5);
   assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 48n);
   assert.equal(DEFAULT_PREFERRED_MAX_DURATION_BLOCKS, 1_800n);
   assert.equal(MIN_FAST_SETTLEMENT_CAP_GFLOPS, 120n);
@@ -1968,9 +1971,9 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   assert.equal(pickFallback?.miner, flopmeshProvenMiner);
   assert.equal(pickFallback?.indexerUrl, 'https://flopmesh.com');
 
-  // 4. SDK fee ceiling at 105x (105e18), auto-spend ceiling at 45x (45e18), 8x fee-to-escrow floor, and 6x miner profitability guard
+  // 4. SDK fee ceiling at 105x (105e18), auto-spend ceiling at 102x (102e18), 8x fee-to-escrow floor, and 6x miner profitability guard
   assert.equal(DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW, 105_000_000_000_000_000_000n);
-  assert.equal(DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW, 45_000_000_000_000_000_000n);
+  assert.equal(DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW, 102_000_000_000_000_000_000n);
   assert.equal(DEFAULT_MAX_USED_OFFER_NONCE_CHECKS, 150);
   assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 8n);
   assert.equal(MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE, 6n);
@@ -2634,12 +2637,13 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   assert.equal(isRetryableMinerOpenError(new Error('channel not found on-chain')), false);
   assert.equal(isRetryableMinerOpenError(new Error('enclave key mismatch')), false);
 
-  // During a 100x fee wave (> 45x auto-spend ceiling), faucet check unlocks even with 22.75 FLOP free & < 50 FLOP 24h spend
+  // During a custom-ceiling fee pause (100x > 45x override), faucet check unlocks even with 22.75 FLOP free & < 50 FLOP 24h spend
   const highFeeUnlock = shouldSkipFaucetForCurrentBatch({
     freeRaw: flopToRaw(22.75),
     nextFeeMultiplierRaw: 100n * 10n ** 18n,
     recentSettledGross24hRaw: flopToRaw(24.3),
     rollingCapFlop: 100,
+    maxAutoSpendFeeMultiplierRaw: 45n * 10n ** 18n,
   });
   assert.equal(highFeeUnlock.skip, false);
   assert.ok(highFeeUnlock.reason.includes('high-fee wave'));
@@ -2652,4 +2656,68 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
     rollingCapFlop: 100,
   });
   assert.equal(normalFeeHold.skip, true);
+
+  // 6. Adaptive dual-regime 100x spend gate & 35 FLOP low-fee dip reserve
+  assert.equal(DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW, 55n * 10n ** 18n);
+  assert.equal(DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP, 35.0);
+
+  // 6a. Normal fee regime (<= 55x): always allows tight-escrow spend down to fee buffer
+  const gateNormal = evaluateHighFeeSpendGate({
+    freeRaw: flopToRaw(20),
+    nextFeeMultiplierRaw: 20n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(60),
+    rollingCapFlop: 100,
+  });
+  assert.equal(gateNormal.allowSpend, true);
+  assert.equal(gateNormal.highFeeMode, false);
+
+  // 6b. High fee (100x) with < 50 FLOP 24h settled spend: allows spend to lock in next +100 FLOP refill!
+  const gateUnlockRefill = evaluateHighFeeSpendGate({
+    freeRaw: flopToRaw(30),
+    nextFeeMultiplierRaw: 100n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(10.3),
+    rollingCapFlop: 100,
+  });
+  assert.equal(gateUnlockRefill.allowSpend, true);
+  assert.equal(gateUnlockRefill.highFeeMode, true);
+
+  // 6c. High fee (100x) with >= 50 FLOP 24h spend & 122.75 FLOP free: spends excess above 35 FLOP dip reserve
+  const gateDeployExcess = evaluateHighFeeSpendGate({
+    freeRaw: flopToRaw(122.75),
+    nextFeeMultiplierRaw: 100n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(54),
+    rollingCapFlop: 100,
+  });
+  assert.equal(gateDeployExcess.allowSpend, true);
+  assert.equal(gateDeployExcess.highFeeMode, true);
+
+  // 6d. High fee (100x) with >= 50 FLOP 24h spend & 41.8 FLOP free (< 35 + ~10.47): holds 35 FLOP dip reserve cleanly
+  const gateHoldDip = evaluateHighFeeSpendGate({
+    freeRaw: flopToRaw(41.8),
+    nextFeeMultiplierRaw: 100n * 10n ** 18n,
+    recentSettledGross24hRaw: flopToRaw(72),
+    rollingCapFlop: 100,
+  });
+  assert.equal(gateHoldDip.allowSpend, false);
+  assert.equal(gateHoldDip.highFeeMode, true);
+  assert.ok(gateHoldDip.reason.includes('dip reserve'));
+
+  // 6e. Dual-regime escrow sizing: 100x selects 9.0 FLOP (live market settling median) while 20x stays tight at 2.6 FLOP
+  const escrow100x = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.5),
+    maxSpendableRaw: flopToRaw(10.5),
+    estimatedFeeRaw: flopToRaw(1.12),
+    walletFreeRaw: flopToRaw(122.75),
+  });
+  assert.equal(escrow100x.ok, true);
+  if (escrow100x.ok) assert.equal(escrow100x.escrowFlop, 9.0);
+
+  const escrow20x = computeOfferTightEscrowRaw({
+    offerMinEscrowRaw: flopToRaw(0.5),
+    maxSpendableRaw: flopToRaw(10.5),
+    estimatedFeeRaw: flopToRaw(0.22),
+    walletFreeRaw: flopToRaw(122.75),
+  });
+  assert.equal(escrow20x.ok, true);
+  if (escrow20x.ok) assert.equal(escrow20x.escrowFlop, 2.6);
 });

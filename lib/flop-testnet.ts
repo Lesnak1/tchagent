@@ -252,10 +252,14 @@ export const FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS = ['https://flopmesh.com'] 
 export const FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES = ['flopmesh.com'] as const;
 export const DEFAULT_MAX_USED_OFFER_NONCE_CHECKS = 150;
 // Runtime 1014049/1014057 hard-caps nextFeeMultiplier at 100x (~1.12 FLOP open fee); keep SDK ceiling at 105x
-// for explicit manual runs, while auto-spend pauses above 45x (~0.50 FLOP open fee) to preserve the 100 FLOP/24h
-// Testnet faucet budget for lower-fee multi-turn windows (overrideable via FLOP_MAX_FEE_MULTIPLIER_X).
+// and auto-spend ceiling at 102x so sustained 84x-100x fee regimes never freeze voucher earning or forfeit
+// rolling-24h +100 FLOP faucet refills (overrideable via FLOP_MAX_FEE_MULTIPLIER_X).
 export const DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW = 105n * 10n ** 18n;
-export const DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW = 45n * 10n ** 18n;
+export const DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW = 102n * 10n ** 18n;
+// Above 55x fees, once >= 50 FLOP gross 24h spend has already locked in the full +100 FLOP 2x refill,
+// retain a 35 FLOP reserve for lower-fee dips while still deploying 100% of each daily +100 FLOP grant.
+export const DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW = 55n * 10n ** 18n;
+export const DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP = 35.0;
 export const FLOP_TESTNET_AGENT_VOUCHER_ASSET_ID =
   '0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee';
 export const FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW = 20_000_000_000n; // 2e-8 FLOP / G_n (runtime 1014057)
@@ -267,9 +271,10 @@ export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
 // Running 10-14 growing-context turns of 1,024 tokens inside a tight escrow channel yields ~40x-400x more G_n per FLOP.
 export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 1024;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
-// Cap per-session auto-escrow at 6.0 FLOP under the 100 FLOP rolling-24h faucet cap: strictly miner-profitable
-// up to 45x fees (85% * 6 = 5.1 FLOP > ~2.1 FLOP settle gas) while maximizing multi-turn channels per 100 FLOP grant.
-export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 6.0;
+// Cap per-session auto-escrow at 10.5 FLOP: at low fees (<= 25x) adaptive tight-sizing still selects ~1.5-2.6 FLOP,
+// while at sustained 100x fees (~1.12 FLOP open fee) 8x fee-floor selects ~9.0 FLOP (matching live Testnet's 8.7-9.8 FLOP
+// settling median so miners earn 7.65 FLOP >> 3.43-4.63 FLOP settle gas and 32B-FP8 costs the same as 14B).
+export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 10.5;
 // Target >=8x open-fee escrow (~0.9 FLOP at 10x, ~1.8 FLOP at 20x, ~3.6 FLOP at 40x) so agent fees stay <=12.5%
 // and miner payout (85% * 8x = 6.8x) comfortably beats miner-side settlement gas (~4.14x open fee, #3701)
 // while fitting ~25% more deep multi-turn channels into the 100 FLOP rolling-24h faucet cap.
@@ -3547,6 +3552,98 @@ export function shouldSkipFaucetForCurrentBatch(input: {
 }
 
 /**
+ * Adaptive dual-regime spend gate for sustained high-fee waves (> 55x, up to runtime 100x cap):
+ * - Below/at 55x: always allow tight-escrow spending down to the normal fee buffer.
+ * - Above 55x:
+ *   1) Always allow spending until 24h settled gross spend reaches `rollingCapFlop / 2` (50 FLOP),
+ *      guaranteeing we never forfeit the rolling-24h +100 FLOP faucet refill.
+ *   2) Once >= 50 FLOP gross spend is already locked in, hold a `35 FLOP` low-fee-dip reserve
+ *      (spending only excess above `35 FLOP + estSessionCost`), so 100% of every daily +100 FLOP
+ *      inflow is still deployed while preserving ~35-45 FLOP of instant ammo for any <= 55x dip
+ *      and preventing low-balance timeout-fee stranding (#3991/#4006).
+ */
+export function evaluateHighFeeSpendGate(input: {
+  freeRaw: bigint;
+  nextFeeMultiplierRaw: bigint;
+  recentSettledGross24hRaw?: bigint;
+  rollingCapFlop?: number;
+  highFeeThresholdRaw?: bigint;
+  highFeeDipReserveFlop?: number;
+}): {
+  allowSpend: boolean;
+  highFeeMode: boolean;
+  reserveFloorRaw: bigint;
+  fullRefillGrossTargetRaw: bigint;
+  reason: string;
+} {
+  const capFlop =
+    typeof input.rollingCapFlop === 'number' &&
+    Number.isFinite(input.rollingCapFlop) &&
+    input.rollingCapFlop > 0
+      ? input.rollingCapFlop
+      : DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP;
+  const fullRefillGrossTargetRaw = flopToRaw(capFlop / 2);
+  const thresholdRaw =
+    input.highFeeThresholdRaw !== undefined && input.highFeeThresholdRaw > 0n
+      ? input.highFeeThresholdRaw
+      : DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW;
+  const dipReserveFlop =
+    typeof input.highFeeDipReserveFlop === 'number' &&
+    Number.isFinite(input.highFeeDipReserveFlop) &&
+    input.highFeeDipReserveFlop >= 0
+      ? input.highFeeDipReserveFlop
+      : DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP;
+  const dipReserveRaw = flopToRaw(dipReserveFlop);
+
+  if (input.nextFeeMultiplierRaw <= thresholdRaw) {
+    return {
+      allowSpend: true,
+      highFeeMode: false,
+      reserveFloorRaw: 0n,
+      fullRefillGrossTargetRaw,
+      reason: 'normal fee regime (<= 55x); full tight-escrow throughput enabled',
+    };
+  }
+
+  const multX = Number(input.nextFeeMultiplierRaw / 10_000_000_000_000_000n) / 100;
+  if (
+    input.recentSettledGross24hRaw === undefined ||
+    input.recentSettledGross24hRaw < fullRefillGrossTargetRaw
+  ) {
+    return {
+      allowSpend: true,
+      highFeeMode: true,
+      reserveFloorRaw: 0n,
+      fullRefillGrossTargetRaw,
+      reason: `high-fee regime (${multX.toFixed(2)}x) active: spending toward ${formatFlop(fullRefillGrossTargetRaw)} FLOP 24h target (settled=${input.recentSettledGross24hRaw !== undefined ? formatFlop(input.recentSettledGross24hRaw) : 'unknown'} FLOP) to secure full +${capFlop} FLOP refill`,
+    };
+  }
+
+  const estOpenFeeRaw = estimateOpenFeeFromMultiplierRaw(input.nextFeeMultiplierRaw);
+  const estEscrowRaw = estOpenFeeRaw * DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE;
+  const estSessionCostRaw = estEscrowRaw + estOpenFeeRaw + flopToRaw(0.35);
+  const requiredFreeRaw = dipReserveRaw + estSessionCostRaw;
+
+  if (input.freeRaw >= requiredFreeRaw) {
+    return {
+      allowSpend: true,
+      highFeeMode: true,
+      reserveFloorRaw: dipReserveRaw,
+      fullRefillGrossTargetRaw,
+      reason: `high-fee regime (${multX.toFixed(2)}x): free ${formatFlop(input.freeRaw)} FLOP exceeds ${dipReserveFlop} FLOP dip reserve + ~${formatFlop(estSessionCostRaw)} FLOP session cost; deploying excess`,
+    };
+  }
+
+  return {
+    allowSpend: false,
+    highFeeMode: true,
+    reserveFloorRaw: dipReserveRaw,
+    fullRefillGrossTargetRaw,
+    reason: `High-fee dip reserve active (${multX.toFixed(2)}x > 55x): 24h settled spend (${formatFlop(input.recentSettledGross24hRaw)} FLOP >= ${formatFlop(fullRefillGrossTargetRaw)} FLOP) already secures next +${capFlop} FLOP refill; holding ${formatFlop(input.freeRaw)} FLOP (reserve ${dipReserveFlop} FLOP + session buffer) for lower-fee windows or next grant.`,
+  };
+}
+
+/**
  * Reads the authoritative Agent Voucher balance directly from finalized on-chain `assets.account`
  * storage so cycle summaries remain accurate even when FLOPScan's Era-T reader returns HTTP 503.
  */
@@ -5429,6 +5526,29 @@ export async function runAutonomousTestnetCycle(
   const sessions: Array<Record<string, unknown>> = [];
   let faucetResult: Record<string, unknown> = { skipped: true };
   let spendResult: Record<string, unknown> = { skipped: true };
+  const cutoff24hMs = Date.now() - FAU_COOLDOWN_MS;
+  let recentSettledGross24hRaw: bigint | undefined;
+  if (channelAudit.ok) {
+    let sumGross = 0n;
+    for (const ch of channelAudit.channels) {
+      if (String(ch?.status ?? '').toLowerCase() !== 'settled') continue;
+      if (ch.miner === identity.ss58Address) continue;
+      const settledAtMs =
+        typeof ch.settlement?.timestamp === 'number' && Number.isFinite(ch.settlement.timestamp)
+          ? ch.settlement.timestamp
+          : typeof ch.updatedAt === 'number' && Number.isFinite(ch.updatedAt)
+            ? ch.updatedAt
+            : 0;
+      if (settledAtMs < cutoff24hMs) continue;
+      try {
+        const esc = BigInt(String(ch.escrow || '0').replace(/,/g, ''));
+        if (esc > 0n) sumGross += esc;
+      } catch {
+        // skip malformed escrow
+      }
+    }
+    recentSettledGross24hRaw = sumGross;
+  }
   try {
     // Phase 2: Polite faucet refill honoring official rolling-24h cap (currently 100 FLOP, read live from /limits),
     // >= 0.425 FLOP post-grant finalized minerPaid spend (no fixed address cooldown), and 2x full-cap batch discipline.
@@ -5440,29 +5560,6 @@ export async function runAutonomousTestnetCycle(
         };
       } else {
         const preFaucetBal = await readFreeBalanceRaw();
-        const cutoff24hMs = Date.now() - FAU_COOLDOWN_MS;
-        let recentSettledGross24hRaw: bigint | undefined;
-        if (channelAudit.ok) {
-          let sumGross = 0n;
-          for (const ch of channelAudit.channels) {
-            if (String(ch?.status ?? '').toLowerCase() !== 'settled') continue;
-            if (ch.miner === identity.ss58Address) continue;
-            const settledAtMs =
-              typeof ch.settlement?.timestamp === 'number' && Number.isFinite(ch.settlement.timestamp)
-                ? ch.settlement.timestamp
-                : typeof ch.updatedAt === 'number' && Number.isFinite(ch.updatedAt)
-                  ? ch.updatedAt
-                  : 0;
-            if (settledAtMs < cutoff24hMs) continue;
-            try {
-              const esc = BigInt(String(ch.escrow || '0').replace(/,/g, ''));
-              if (esc > 0n) sumGross += esc;
-            } catch {
-              // skip malformed escrow
-            }
-          }
-          recentSettledGross24hRaw = sumGross;
-        }
         const envMaxMultX = Number(process.env.FLOP_MAX_FEE_MULTIPLIER_X);
         const cycleMaxAutoMultRaw =
           Number.isFinite(envMaxMultX) && envMaxMultX > 0
@@ -5559,6 +5656,27 @@ export async function runAutonomousTestnetCycle(
           break;
         }
 
+        const highFeeGate = evaluateHighFeeSpendGate({
+          freeRaw,
+          nextFeeMultiplierRaw: balRes.nextFeeMultiplierRaw,
+          recentSettledGross24hRaw,
+          rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+        });
+        if (!highFeeGate.allowSpend) {
+          console.log(`[cycle 2/2] ${highFeeGate.reason}`);
+          if (sessions.length === 0) {
+            spendResult = {
+              skipped: true,
+              reason: highFeeGate.reason,
+              freeFlop: formatFlop(freeRaw),
+            };
+          }
+          break;
+        }
+        if (highFeeGate.highFeeMode) {
+          console.log(`[cycle 2/2] ${highFeeGate.reason}`);
+        }
+
         let sessionSettled = false;
         let openedChannelAndFailed = false;
         let lastAttemptResult: Record<string, unknown> | null = null;
@@ -5608,6 +5726,13 @@ export async function runAutonomousTestnetCycle(
             sessionSettled = true;
             sessions.push(lastAttemptResult);
             spendResult = lastAttemptResult;
+            const settledEscrowNum =
+              typeof sRes.details?.escrowFlop === 'number' && Number.isFinite(sRes.details.escrowFlop)
+                ? sRes.details.escrowFlop
+                : 0;
+            if (settledEscrowNum > 0 && recentSettledGross24hRaw !== undefined) {
+              recentSettledGross24hRaw += flopToRaw(settledEscrowNum);
+            }
             break;
           }
 
