@@ -40,12 +40,14 @@ import {
 import {
   type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
+  type MinerCapacityProfile,
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
   DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
   DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
+  DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
@@ -66,6 +68,7 @@ import {
   FLOP_TESTNET_INDEXER_URL,
   FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW,
   MIN_FAST_SETTLEMENT_CAP_GFLOPS,
+  MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS,
   MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE,
   PreflightFeeAbortError,
   buildMultiTurnFollowUpPrompt,
@@ -85,6 +88,7 @@ import {
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
   evaluateHighFeeSpendGate,
+  evaluateMinerCapacityProfile,
   evaluateRecoveryProfitability,
   evaluateRpcNodeFreshness,
   extractOfferExpiryFromOpenArgs,
@@ -94,6 +98,7 @@ import {
   isAgentFaucetReady,
   isAmbiguousSettlementError,
   isBlockingChannelRecoveryOutcome,
+  isCloseAlreadyInProgressError,
   isMinerProfitableEscrow,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
@@ -2720,4 +2725,241 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   });
   assert.equal(escrow20x.ok, true);
   if (escrow20x.ok) assert.equal(escrow20x.escrowFlop, 2.6);
+});
+
+test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, and reservation-aware per-channel cap ranking', () => {
+  // 1. Issue #3947: mid-session CalibrationSnapshotted(0) -> effectiveCapGflops === 0n MUST halt turns immediately
+  const zeroCapDecision = computeMultiTurnContinuationDecision({
+    turnsCompleted: 2,
+    maxTurns: 24,
+    nowMs: 1_000_000,
+    turnBudgetDeadlineMs: 1_600_000,
+    remainingChannelBlocks: 1_500n,
+    aggregateGn: 250_000n,
+    lastTurnGn: 125_000n,
+    escrowRaw: flopToRaw(9.0),
+    pricePerGn: 20_000_000_000n,
+    basePerTurn: 1n,
+    effectiveCapGflops: 0n,
+    elapsedAuthoredBlocks: 10n,
+    maxDurationBlocks: 1_800n,
+    nextContextChars: 8_000,
+    nextWireBodyBytes: 12_000,
+  });
+  assert.equal(zeroCapDecision.continueTurns, false);
+  assert.equal(zeroCapDecision.reason, 'calibrated_cap_dropped_to_zero');
+
+  // Absent calibration snapshot (null / undefined) must NOT falsely trip zero-cap stop
+  const nullCapDecision = computeMultiTurnContinuationDecision({
+    turnsCompleted: 2,
+    maxTurns: 24,
+    nowMs: 1_000_000,
+    turnBudgetDeadlineMs: 1_600_000,
+    remainingChannelBlocks: 1_500n,
+    aggregateGn: 250_000n,
+    lastTurnGn: 125_000n,
+    escrowRaw: flopToRaw(9.0),
+    pricePerGn: 20_000_000_000n,
+    basePerTurn: 1n,
+    effectiveCapGflops: null,
+    elapsedAuthoredBlocks: 10n,
+    maxDurationBlocks: 1_800n,
+    nextContextChars: 8_000,
+    nextWireBodyBytes: 12_000,
+  });
+  assert.equal(nullCapDecision.continueTurns, true);
+
+  // 2. HTTP 409 close-in-progress treated cleanly as async retirement accepted (never retried)
+  assert.equal(isCloseAlreadyInProgressError(new computeChannel.RetirementAccepted()), true);
+  assert.equal(
+    isCloseAlreadyInProgressError(
+      new Error('https://m8.flop.fyi/session/close -> 409 {"error":"close in progress"}')
+    ),
+    true
+  );
+  assert.equal(
+    isRetryableMinerCloseError(
+      new Error('https://m8.flop.fyi/session/close -> 409 {"error":"close in progress"}')
+    ),
+    false
+  );
+  assert.equal(
+    isCloseAlreadyInProgressError(new Error('https://m8.flop.fyi/session/close -> 503 busy')),
+    false
+  );
+
+  // 3. Issue #3960 + #3973: live on-chain reservation evaluator (reproducing #1,608,648 measurements)
+  const blockNow = 1_608_648n;
+  assert.equal(MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS, 3_000n);
+  assert.equal(DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER, 64);
+
+  // 3a. Full miner (5E4oVh671nX3: burst=122,530, rate=4,376, 28 active reservations -> 122,528/122,530 -> 0 slots)
+  const fullProfile = evaluateMinerCapacityProfile({
+    burstCap: 122_530n,
+    reservationRate: 4_376n,
+    reservations: [
+      ...Array.from({ length: 28 }, () => ({ rateGnPerSec: 4_376n, lapsesAt: blockNow + 500n })),
+      // Expired reservation must be ignored
+      { rateGnPerSec: 4_376n, lapsesAt: blockNow - 1n },
+    ],
+    currentBlock: blockNow,
+  });
+  assert.equal(fullProfile.isFull, true);
+  assert.equal(fullProfile.freeSlots, 0);
+  assert.equal(fullProfile.activeReservations, 28);
+  assert.equal(fullProfile.perChannelCap, 4_376n);
+
+  // 3b. 64-slot hard cap even if remaining burst G_n/s would allow another channel
+  const countCappedProfile = evaluateMinerCapacityProfile({
+    burstCap: 500_000n,
+    reservationRate: 5_000n,
+    reservations: Array.from({ length: 64 }, () => ({ rateGnPerSec: 5_000n, lapsesAt: blockNow + 300n })),
+    currentBlock: blockNow,
+  });
+  assert.equal(countCappedProfile.isFull, true);
+  assert.equal(countCappedProfile.freeSlots, 0);
+
+  // 3c. Last-slot race-risk miner (5DLjWsbd49: burst=86,397, rate=5,399, 15 active -> 1 slot left)
+  const oneSlotProfile = evaluateMinerCapacityProfile({
+    burstCap: 86_397n,
+    reservationRate: 5_399n,
+    reservations: Array.from({ length: 15 }, () => ({ rateGnPerSec: 5_399n, lapsesAt: blockNow + 400n })),
+    currentBlock: blockNow,
+  });
+  assert.equal(oneSlotProfile.isFull, false);
+  assert.equal(oneSlotProfile.freeSlots, 1);
+  assert.equal(oneSlotProfile.perChannelCap, 5_399n);
+
+  // 4. Offer ranking with reservation-aware per-channel caps
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const mFull = '5MinerFull14B11111111111111111111111111111111111';
+  const mChoked = '5MinerChoked14B111111111111111111111111111111111'; // burst 73k, perChannel 2,290 (<3,000)
+  const mBigBurstLowPerCh = '5MinerBigBurst14B1111111111111111111111111111111'; // burst 172k, perChannel 3,587
+  const mHighPerCh = '5MinerHighPerCh14B111111111111111111111111111111'; // burst 76k, perChannel 4,773, 6 slots
+  const mOneSlot14b = '5MinerOneSlot14B11111111111111111111111111111111'; // burst 74k, perChannel 4,664, 1 slot
+  const mOneSlot32b = '5MinerOneSlot32B11111111111111111111111111111111'; // 32B-FP8 Tier 0, perChannel 5,399, 1 slot
+
+  const profiles: Record<string, MinerCapacityProfile> = {
+    [mFull]: fullProfile,
+    [mChoked]: evaluateMinerCapacityProfile({
+      burstCap: 73_298n,
+      reservationRate: 2_290n,
+      reservations: Array.from({ length: 9 }, () => ({ rateGnPerSec: 2_290n, lapsesAt: blockNow + 500n })),
+      currentBlock: blockNow,
+    }),
+    [mBigBurstLowPerCh]: evaluateMinerCapacityProfile({
+      burstCap: 172_204n,
+      reservationRate: 3_587n,
+      reservations: Array.from({ length: 40 }, () => ({ rateGnPerSec: 3_587n, lapsesAt: blockNow + 500n })),
+      currentBlock: blockNow,
+    }),
+    [mHighPerCh]: evaluateMinerCapacityProfile({
+      burstCap: 76_376n,
+      reservationRate: 4_773n,
+      reservations: Array.from({ length: 10 }, () => ({ rateGnPerSec: 4_773n, lapsesAt: blockNow + 500n })),
+      currentBlock: blockNow,
+    }),
+    [mOneSlot14b]: evaluateMinerCapacityProfile({
+      burstCap: 74_635n,
+      reservationRate: 4_664n,
+      reservations: Array.from({ length: 15 }, () => ({ rateGnPerSec: 4_664n, lapsesAt: blockNow + 500n })),
+      currentBlock: blockNow,
+    }),
+    [mOneSlot32b]: oneSlotProfile,
+  };
+
+  const makeRow = (miner: string, model: string, escrowFlop: number): IndexerSessionOfferRow => ({
+    endpoint: `https://${miner.slice(0, 10).toLowerCase()}.flop.fyi`,
+    model_slug: model,
+    indexerUrl: 'https://flop.fyi',
+    minerSignature: '0x' + '66'.repeat(64),
+    offer: {
+      miner,
+      modelHash: '0x' + '44'.repeat(32),
+      precision: 1,
+      enclaveKey: '0x' + '55'.repeat(32),
+      minEscrow: flopToRaw(escrowFlop).toString(),
+      maxDuration: '1800',
+      maxTurns: 32,
+      expiry: (blockNow + 1_000n).toString(),
+      nonce: '1',
+      forward: false,
+    },
+  });
+
+  const offers14b = [
+    makeRow(mFull, 'qwen/qwen3-14b', 0.45),
+    makeRow(mChoked, 'qwen/qwen3-14b', 0.46),
+    makeRow(mBigBurstLowPerCh, 'qwen/qwen3-14b', 0.48),
+    makeRow(mOneSlot14b, 'qwen/qwen3-14b', 0.47),
+    makeRow(mHighPerCh, 'qwen/qwen3-14b', 0.48),
+  ];
+
+  // Rank 1: Full miner hard-skipped; high per-channel cap (4,773, 6 slots) beats higher-burst lower-perCh (3,587), 1-slot (4,664), and choked (2,290)
+  const pick1 = selectDirectSessionOffer(offers14b, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10.0),
+    minExpiryBlock: blockNow,
+    minEffectiveEscrowRaw: flopToRaw(9.0),
+    minerCapacityProfiles: profiles,
+  });
+  assert.equal(pick1?.miner, mHighPerCh);
+  assert.equal(pick1?.calibratedCap, 4_773n);
+  assert.equal(pick1?.freeSlots, 6);
+
+  // Rank 2: Without mHighPerCh, healthy 8-slot 3,587 beats 1-slot race-risk 4,664 and choked 2,290
+  const pick2 = selectDirectSessionOffer(offers14b, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10.0),
+    minExpiryBlock: blockNow,
+    minEffectiveEscrowRaw: flopToRaw(9.0),
+    excludeMiners: [mHighPerCh],
+    minerCapacityProfiles: profiles,
+  });
+  assert.equal(pick2?.miner, mBigBurstLowPerCh);
+
+  // Rank 3: Without >=2-slot healthy peers, 1-slot 4,664 still beats choked <3,000 cap (2,290)
+  const pick3 = selectDirectSessionOffer(offers14b, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10.0),
+    minExpiryBlock: blockNow,
+    minEffectiveEscrowRaw: flopToRaw(9.0),
+    excludeMiners: [mHighPerCh, mBigBurstLowPerCh],
+    minerCapacityProfiles: profiles,
+  });
+  assert.equal(pick3?.miner, mOneSlot14b);
+
+  // Rank 4: Choked 2,290 remains available as fallback; full miner is NEVER selected
+  const pick4 = selectDirectSessionOffer(offers14b, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10.0),
+    minExpiryBlock: blockNow,
+    minEffectiveEscrowRaw: flopToRaw(9.0),
+    excludeMiners: [mHighPerCh, mBigBurstLowPerCh, mOneSlot14b],
+    minerCapacityProfiles: profiles,
+  });
+  assert.equal(pick4?.miner, mChoked);
+
+  const pickFullOnly = selectDirectSessionOffer([makeRow(mFull, 'qwen/qwen3-14b', 0.45)], {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10.0),
+    minExpiryBlock: blockNow,
+    minEffectiveEscrowRaw: flopToRaw(9.0),
+    minerCapacityProfiles: profiles,
+  });
+  assert.equal(pickFullOnly, null);
+
+  // Tier 0 32B-FP8 with 1 slot (perChannel 5,399) STILL beats Tier 1 14B (never downgrades model tier)
+  const pick32b = selectDirectSessionOffer(
+    [...offers14b, makeRow(mOneSlot32b, 'qwen/qwen3-32b-fp8', 5.75)],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10.0),
+      minExpiryBlock: blockNow,
+      minEffectiveEscrowRaw: flopToRaw(9.0),
+      minerCapacityProfiles: profiles,
+    }
+  );
+  assert.equal(pick32b?.miner, mOneSlot32b);
+  assert.equal(pick32b?.freeSlots, 1);
 });

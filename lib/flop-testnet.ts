@@ -60,6 +60,7 @@ import {
   buildRichMultiTurnInitialPrompt,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
+  isCloseAlreadyInProgressError,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
@@ -85,6 +86,7 @@ export {
   buildRichMultiTurnInitialPrompt,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
+  isCloseAlreadyInProgressError,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
@@ -287,6 +289,13 @@ export const MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE = 6n;
 export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 48n;
 // Miners calibrated below 120 G_n/block require 150-300+ blocks (~8-17 min) to settle a 14B turn.
 export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
+// On runtime 1014057, `computeChannel.minerCapacityReservationRate` sets the real per-channel G_n/sec cap
+// (`benchmarkBurstCaps / reservationSlices`). Miners below 3,000 G_n/sec (e.g. 1,783-2,290) choke multi-turn
+// channels to ~133k-275k G_n inside the settlement pacing horizon, whereas >= 3,000 G_n/sec (4,060-12,281+)
+// comfortably settle 600k-2M+ G_n per channel.
+export const MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS = 3_000n;
+// On-chain `computeChannel.consts.maxCapacityReservationsPerMiner` default (verified live = 64).
+export const DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER = 64;
 // Prefer offers with maxDuration <= 1,800 blocks (~38-60 min) over 3,600-block (~2h) offers so a broken miner refunds faster.
 export const DEFAULT_PREFERRED_MAX_DURATION_BLOCKS = 1_800n;
 
@@ -858,6 +867,100 @@ function isValidDirectEndpoint(endpoint: unknown): endpoint is string {
   }
 }
 
+export interface MinerCapacityProfile {
+  /** Total miner GPU burst cap from `hwCalibration.benchmarkBurstCaps` (G_n/sec). */
+  burstCap: bigint;
+  /** Real per-channel G_n/sec cap from `computeChannel.minerCapacityReservationRate` (falls back to `burstCap` if unset). */
+  perChannelCap: bigint;
+  /** Number of unexpired entries in `computeChannel.minerCapacityReservations`. */
+  activeReservations: number;
+  /** Sum of `rateGnPerSec` across all unexpired capacity reservations. */
+  reservedRateSum: bigint;
+  /** Chain `computeChannel.consts.maxCapacityReservationsPerMiner` (default 64). */
+  maxReservations: number;
+  /** Remaining open-channel slots before `MinerCapacityFullyReserved` (`0` = full, `1` = race risk, `>=2` = comfortable). */
+  freeSlots: number;
+  /** True when opening another channel will immediately revert on-chain with `MinerCapacityFullyReserved` (#3973). */
+  isFull: boolean;
+}
+
+/**
+ * Pure evaluator for live on-chain miner capacity (`hwCalibration.benchmarkBurstCaps` +
+ * `computeChannel.minerCapacityReservationRate` + `computeChannel.minerCapacityReservations`).
+ * Verified live on Testnet runtime 1014057 (`#1,608,648`): each new channel reserves `resRate`
+ * G_n/sec until expiry; when `reservedRateSum + resRate > burstCap` or `activeReservations >= 64`,
+ * `openChannelWithOffer` fails with `MinerCapacityFullyReserved` and burns ~1.0 FLOP gas at 100x.
+ */
+export function evaluateMinerCapacityProfile(input: {
+  burstCap: bigint;
+  reservationRate: bigint;
+  reservations?: ReadonlyArray<{ rateGnPerSec: bigint | number | string; lapsesAt: bigint | number | string }>;
+  currentBlock: bigint;
+  maxReservations?: number;
+}): MinerCapacityProfile {
+  const maxReservations =
+    typeof input.maxReservations === 'number' && Number.isFinite(input.maxReservations) && input.maxReservations > 0
+      ? Math.floor(input.maxReservations)
+      : DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER;
+  const burstCap = input.burstCap > 0n ? input.burstCap : 0n;
+  const reservationRate = input.reservationRate > 0n ? input.reservationRate : 0n;
+
+  let activeReservations = 0;
+  let reservedRateSum = 0n;
+  for (const r of input.reservations ?? []) {
+    try {
+      const lapsesAt = BigInt(r.lapsesAt);
+      if (lapsesAt <= input.currentBlock) continue;
+      activeReservations++;
+      const rate = BigInt(r.rateGnPerSec);
+      if (rate > 0n) reservedRateSum += rate;
+    } catch {
+      // Ignore malformed reservation item
+    }
+  }
+
+  const perChannelCap = reservationRate > 0n ? reservationRate : burstCap;
+  const countSlots = Math.max(0, maxReservations - activeReservations);
+
+  if (burstCap > 0n && reservationRate > 0n) {
+    const remainingCap = burstCap > reservedRateSum ? burstCap - reservedRateSum : 0n;
+    const capSlotsBig = remainingCap / reservationRate;
+    const capSlots = capSlotsBig > BigInt(maxReservations) ? maxReservations : Number(capSlotsBig);
+    const freeSlots = Math.min(capSlots, countSlots);
+    return {
+      burstCap,
+      perChannelCap,
+      activeReservations,
+      reservedRateSum,
+      maxReservations,
+      freeSlots,
+      isFull: freeSlots <= 0,
+    };
+  }
+
+  if (activeReservations >= maxReservations) {
+    return {
+      burstCap,
+      perChannelCap,
+      activeReservations,
+      reservedRateSum,
+      maxReservations,
+      freeSlots: 0,
+      isFull: true,
+    };
+  }
+
+  return {
+    burstCap,
+    perChannelCap,
+    activeReservations,
+    reservedRateSum,
+    maxReservations,
+    freeSlots: Math.max(1, countSlots),
+    isFull: false,
+  };
+}
+
 export function selectDirectSessionOffer(
   offers: IndexerSessionOfferRow[],
   options: {
@@ -873,6 +976,8 @@ export function selectDirectSessionOffer(
     preferredProvenMiners?: string[];
     /** Optional on-chain `hwCalibration.benchmarkBurstCaps` map (`miner -> capGflopsPerSec`) for fast-settlement ranking. */
     minerBurstCaps?: Record<string, bigint>;
+    /** Optional reservation-aware on-chain capacity profiles (`#3960` per-channel cap + `#3973` full-slot exclusion). */
+    minerCapacityProfiles?: Record<string, MinerCapacityProfile>;
     /** Effective escrow floor (default 1.0 FLOP) so sub-floor offers tie on cost and rank by highest calibrated speed. */
     minEffectiveEscrowRaw?: bigint;
     /** Optional set of `"${miner}:${nonce}"` keys whose on-chain offer nonce is already spent (`usedOfferNonces`). */
@@ -890,11 +995,13 @@ export function selectDirectSessionOffer(
   expiryBlock: bigint;
   indexerUrl?: string;
   calibratedCap?: bigint;
+  freeSlots?: number;
 } | null {
   const avoidSet = new Set(options.avoidMiners ?? []);
   const excludeSet = new Set(options.excludeMiners ?? []);
   const provenSet = new Set(options.preferredProvenMiners ?? []);
   const burstCaps = options.minerBurstCaps ?? {};
+  const capacityProfiles = options.minerCapacityProfiles ?? {};
   const usedOfferKeys = options.usedOfferKeys;
   const deprioritizedSet = new Set(
     (options.deprioritizedIndexers ?? FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS)
@@ -921,7 +1028,9 @@ export function selectDirectSessionOffer(
     minEscrowRaw: bigint;
     effectiveEscrowRaw: bigint;
     calibratedCap: bigint;
+    freeSlots?: number;
     slowCapPenalty: number;
+    lowHeadroomPenalty: number;
     expiryBlock: bigint;
     indexerUrl?: string;
     indexerPenalty: number;
@@ -941,6 +1050,8 @@ export function selectDirectSessionOffer(
       if (typeof offer.miner !== 'string' || !offer.miner.trim()) continue;
       if (offer.miner === options.agentAddress) continue; // Strict anti-self-deal guard
       if (excludeSet.has(offer.miner)) continue; // Hard-skip miners that already failed or recently timed out
+      const capProfile = capacityProfiles[offer.miner];
+      if (capProfile?.isFull) continue; // Hard-skip full miners (#3973 MinerCapacityFullyReserved pre-flight guard)
       if (
         usedOfferKeys &&
         typeof offer.nonce === 'string' &&
@@ -987,7 +1098,8 @@ export function selectDirectSessionOffer(
       }
 
       // Rank within each active-parameter tier by exact G_n-per-FLOP value density (`P_active / effectiveEscrow`),
-      // preferring fast calibrated caps and shorter maxDuration (<= 1,800 blocks) so broken miners never lock the bot for 2h.
+      // preferring true on-chain per-channel calibrated caps (`minerCapacityReservationRate` >= 3,000 G_n/s, #3960),
+      // comfortable reservation headroom (>= 2 free slots, #3973), and shorter maxDuration (<= 1,800 blocks).
       const modelGnFactorBps = estimateModelGnFactorBps(lowerModel);
       const capacityHint =
         typeof offer.capacityHint === 'number' && Number.isFinite(offer.capacityHint) && offer.capacityHint > 0
@@ -998,9 +1110,17 @@ export function selectDirectSessionOffer(
       const gnPerFlopScore = (BigInt(modelGnFactorBps) * 10n ** 18n * 1_000n) / safeDenomRaw;
       const shortDurationPenalty =
         maxDurationBlocks <= DEFAULT_PREFERRED_MAX_DURATION_BLOCKS ? 0 : 1;
-      const calibratedCap = burstCaps[offer.miner] ?? 0n;
-      const slowCapPenalty =
-        calibratedCap > 0n && calibratedCap < MIN_FAST_SETTLEMENT_CAP_GFLOPS ? 1 : 0;
+      const rawBurstCap = capProfile?.burstCap ?? burstCaps[offer.miner] ?? 0n;
+      const calibratedCap =
+        capProfile && capProfile.perChannelCap > 0n ? capProfile.perChannelCap : rawBurstCap;
+      const slowPerChannelCap =
+        capProfile !== undefined &&
+        capProfile.perChannelCap > 0n &&
+        capProfile.perChannelCap < MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS;
+      const slowBurstCap =
+        calibratedCap > 0n && calibratedCap < MIN_FAST_SETTLEMENT_CAP_GFLOPS;
+      const slowCapPenalty = slowPerChannelCap || slowBurstCap ? 1 : 0;
+      const lowHeadroomPenalty = capProfile !== undefined && capProfile.freeSlots <= 1 ? 1 : 0;
       const normalizedIndexer =
         typeof row.indexerUrl === 'string'
           ? row.indexerUrl.trim().replace(/\/+$/, '').toLowerCase()
@@ -1028,7 +1148,9 @@ export function selectDirectSessionOffer(
         minEscrowRaw,
         effectiveEscrowRaw,
         calibratedCap,
+        ...(capProfile !== undefined ? { freeSlots: capProfile.freeSlots } : {}),
         slowCapPenalty,
+        lowHeadroomPenalty,
         expiryBlock,
         indexerUrl: row.indexerUrl,
         indexerPenalty,
@@ -1053,6 +1175,9 @@ export function selectDirectSessionOffer(
     if (a.provenRank !== b.provenRank) return a.provenRank - b.provenRank;
     if (a.slowCapPenalty !== b.slowCapPenalty) return a.slowCapPenalty - b.slowCapPenalty;
     if (a.gnPerFlopScore !== b.gnPerFlopScore) return a.gnPerFlopScore > b.gnPerFlopScore ? -1 : 1;
+    if (a.lowHeadroomPenalty !== b.lowHeadroomPenalty) {
+      return a.lowHeadroomPenalty - b.lowHeadroomPenalty;
+    }
     if (a.shortDurationPenalty !== b.shortDurationPenalty) {
       return a.shortDurationPenalty - b.shortDurationPenalty;
     }
@@ -1073,6 +1198,7 @@ export function selectDirectSessionOffer(
     expiryBlock: best.expiryBlock,
     ...(best.indexerUrl ? { indexerUrl: best.indexerUrl } : {}),
     ...(best.calibratedCap > 0n ? { calibratedCap: best.calibratedCap } : {}),
+    ...(best.freeSlots !== undefined ? { freeSlots: best.freeSlots } : {}),
   };
 }
 
@@ -2853,6 +2979,7 @@ const ESCROW_STEP_RAW = 10n ** BigInt(FLOP_DECIMALS - 1); // 0.1 FLOP increments
 
 export type PreflightFeeAbortCode =
   | 'ENDPOINT_UNHEALTHY'
+  | 'MINER_CAPACITY_FULL'
   | 'FEE_SPIKE'
   | 'INSUFFICIENT_BALANCE'
   | 'OFFER_EXPIRING'
@@ -3889,13 +4016,17 @@ async function readRpcChannelStateSafe(
   }
 }
 
-async function fetchMinerBurstCaps(
+async function fetchMinerCapacityProfiles(
   atFin: unknown,
   miners: string[],
   finalizedBlock: bigint
-): Promise<Record<string, bigint>> {
-  const result: Record<string, bigint> = {};
-  if (miners.length === 0) return result;
+): Promise<{
+  burstCaps: Record<string, bigint>;
+  profiles: Record<string, MinerCapacityProfile>;
+}> {
+  const burstCaps: Record<string, bigint> = {};
+  const profiles: Record<string, MinerCapacityProfile> = {};
+  if (miners.length === 0) return { burstCaps, profiles };
   try {
     const at = atFin as {
       query?: {
@@ -3908,44 +4039,114 @@ async function fetchMinerBurstCaps(
             };
           }>;
         };
+        computeChannel?: {
+          minerCapacityReservationRate?: (miner: string) => Promise<{
+            toJSON?: () => unknown;
+            toString?: () => string;
+          }>;
+          minerCapacityReservations?: (miner: string) => Promise<{
+            toJSON?: () => unknown;
+          }>;
+        };
       };
-      consts?: { hwCalibration?: { calibrationLeaseBlocks?: { toString(): string } } };
+      consts?: {
+        hwCalibration?: { calibrationLeaseBlocks?: { toString(): string } };
+        computeChannel?: { maxCapacityReservationsPerMiner?: { toString(): string } };
+      };
     };
-    const queryFn = at.query?.hwCalibration?.benchmarkBurstCaps;
-    if (typeof queryFn !== 'function') return result;
+    const burstQueryFn = at.query?.hwCalibration?.benchmarkBurstCaps;
+    const rateQueryFn = at.query?.computeChannel?.minerCapacityReservationRate;
+    const resQueryFn = at.query?.computeChannel?.minerCapacityReservations;
+    if (typeof burstQueryFn !== 'function' && typeof rateQueryFn !== 'function') {
+      return { burstCaps, profiles };
+    }
     const leaseRaw = at.consts?.hwCalibration?.calibrationLeaseBlocks?.toString();
     const lease = leaseRaw && /^\d+$/.test(leaseRaw) ? BigInt(leaseRaw) : 0n;
+    const maxResRaw = at.consts?.computeChannel?.maxCapacityReservationsPerMiner?.toString();
+    const maxReservations =
+      maxResRaw && /^\d+$/.test(maxResRaw)
+        ? Math.max(1, Number(maxResRaw))
+        : DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER;
     const unique = Array.from(new Set(miners)).slice(0, 45);
     await withBoundedTimeout(
       Promise.all(
         unique.map(async (miner) => {
           try {
-            const opt = await queryFn(miner);
-            if (!opt?.isSome || typeof opt.unwrap !== 'function') return;
-            const entry = opt.unwrap();
-            const capStr = entry?.capGflopsPerSec?.toString();
-            const accStr = entry?.acceptedAt?.toString();
-            if (!capStr || !/^\d+$/.test(capStr)) return;
-            const cap = BigInt(capStr);
-            if (lease > 0n && accStr && /^\d+$/.test(accStr)) {
-              const acceptedAt = BigInt(accStr);
-              if (finalizedBlock >= acceptedAt + lease) return;
+            const [burstOpt, rateRes, resListRes] = await Promise.all([
+              typeof burstQueryFn === 'function' ? burstQueryFn(miner).catch(() => null) : Promise.resolve(null),
+              typeof rateQueryFn === 'function' ? rateQueryFn(miner).catch(() => null) : Promise.resolve(null),
+              typeof resQueryFn === 'function' ? resQueryFn(miner).catch(() => null) : Promise.resolve(null),
+            ]);
+
+            let burstCap = 0n;
+            if (burstOpt?.isSome && typeof burstOpt.unwrap === 'function') {
+              const entry = burstOpt.unwrap();
+              const capStr = entry?.capGflopsPerSec?.toString();
+              const accStr = entry?.acceptedAt?.toString();
+              if (capStr && /^\d+$/.test(capStr)) {
+                const parsedCap = BigInt(capStr);
+                const expired =
+                  lease > 0n &&
+                  accStr &&
+                  /^\d+$/.test(accStr) &&
+                  finalizedBlock >= BigInt(accStr) + lease;
+                if (!expired && parsedCap > 0n) {
+                  burstCap = parsedCap;
+                  burstCaps[miner] = parsedCap;
+                }
+              }
             }
-            if (cap > 0n) {
-              result[miner] = cap;
+
+            let reservationRate = 0n;
+            if (rateRes) {
+              const jsonVal = typeof rateRes.toJSON === 'function' ? rateRes.toJSON() : rateRes.toString?.();
+              const rawStr =
+                typeof jsonVal === 'number' || typeof jsonVal === 'string' || typeof jsonVal === 'bigint'
+                  ? String(jsonVal).trim()
+                  : '';
+              if (/^\d+$/.test(rawStr)) {
+                reservationRate = BigInt(rawStr);
+              }
+            }
+
+            const rawRes =
+              resListRes && typeof resListRes.toJSON === 'function' ? resListRes.toJSON() : [];
+            const reservations: Array<{
+              rateGnPerSec: bigint | number | string;
+              lapsesAt: bigint | number | string;
+            }> = Array.isArray(rawRes)
+              ? rawRes.filter(
+                  (item): item is { rateGnPerSec: bigint | number | string; lapsesAt: bigint | number | string } =>
+                    Boolean(
+                      item &&
+                        typeof item === 'object' &&
+                        'rateGnPerSec' in item &&
+                        'lapsesAt' in item
+                    )
+                )
+              : [];
+
+            if (burstCap > 0n || reservationRate > 0n || reservations.length > 0) {
+              profiles[miner] = evaluateMinerCapacityProfile({
+                burstCap,
+                reservationRate,
+                reservations,
+                currentBlock: finalizedBlock,
+                maxReservations,
+              });
             }
           } catch {
-            // Skip individual miner calibration lookup failure
+            // Skip individual miner capacity lookup failure
           }
         })
       ),
       8_000,
-      'hwCalibration.benchmarkBurstCaps'
+      'minerCapacityProfiles'
     );
   } catch {
     // Optional fast-settlement optimization; fall back cleanly to default offer ranking
   }
-  return result;
+  return { burstCaps, profiles };
 }
 
 async function fetchUsedOfferNonceKeys(
@@ -4477,6 +4678,7 @@ export async function spendTestnetCompute(
       let targetModel = options.modelId;
       let activeIndexerUrl = indexerUrl;
       let selectedCalibratedCap: bigint | undefined;
+      let selectedFreeSlots: number | undefined;
       let offersInspectedCount: number | undefined;
 
       const recentMiners = Array.from(
@@ -4567,10 +4769,18 @@ export async function spendTestnetCompute(
             !row.offer.forward
         );
         const candidateMinersForCaps = candidateRows.map((row) => row.offer.miner);
-        const [minerBurstCaps, usedOfferKeys] = await Promise.all([
-          fetchMinerBurstCaps(atFin, candidateMinersForCaps, finalizedBlock),
+        const [capacityData, usedOfferKeys] = await Promise.all([
+          fetchMinerCapacityProfiles(atFin, candidateMinersForCaps, finalizedBlock),
           fetchUsedOfferNonceKeys(atBest, candidateRows),
         ]);
+        const minerBurstCaps = capacityData.burstCaps;
+        const minerCapacityProfiles = capacityData.profiles;
+        const fullCapacityCount = Object.values(minerCapacityProfiles).filter((p) => p.isFull).length;
+        if (fullCapacityCount > 0) {
+          console.log(
+            `[direct-channel] Filtered ${fullCapacityCount} capacity-full miner(s) on-chain (MinerCapacityFullyReserved pre-flight guard).`
+          );
+        }
         if (usedOfferKeys.size > 0) {
           console.log(
             `[direct-channel] Filtered ${usedOfferKeys.size} already-consumed offer nonce(s) on-chain before selection.`
@@ -4598,6 +4808,7 @@ export async function spendTestnetCompute(
           excludeMiners: options.excludeMiners,
           preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
           minerBurstCaps,
+          minerCapacityProfiles,
           minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
           usedOfferKeys,
         });
@@ -4622,6 +4833,7 @@ export async function spendTestnetCompute(
         targetEndpoint = selected.endpoint;
         targetModel = selected.model;
         selectedCalibratedCap = selected.calibratedCap;
+        selectedFreeSlots = selected.freeSlots;
         if (selected.indexerUrl) {
           activeIndexerUrl = selected.indexerUrl;
         }
@@ -4694,7 +4906,7 @@ export async function spendTestnetCompute(
       });
       const capLabel =
         selectedCalibratedCap !== undefined && selectedCalibratedCap > 0n
-          ? ` cap=${selectedCalibratedCap.toString()}G/s`
+          ? ` cap=${selectedCalibratedCap.toString()}G/s${selectedFreeSlots !== undefined ? ` slots=${selectedFreeSlots}` : ''}`
           : '';
       const requestedMaxTurns =
         typeof options.maxTurns === 'number' && Number.isSafeInteger(options.maxTurns) && options.maxTurns >= 1
@@ -4776,6 +4988,21 @@ export async function spendTestnetCompute(
                 `Offer nonce ${offerIdentity.nonce} for miner ${offerIdentity.miner} is already consumed on-chain (${bestUsed?.isSome ? 'best' : 'finalized'} head); aborted cleanly before submit (0 FLOP burned) to prevent OfferNonceUsed fee burn.`
               );
             }
+          }
+
+          // Issue #3973 last-millisecond capacity re-check at best head so a race for a miner's
+          // final reservation slot never burns ~1.0 FLOP open gas on `MinerCapacityFullyReserved`.
+          const liveCapCheck = await fetchMinerCapacityProfiles(
+            curAtBest,
+            [offerIdentity.miner],
+            curBestBlock
+          ).catch(() => null);
+          const liveProfile = liveCapCheck?.profiles[offerIdentity.miner];
+          if (liveProfile?.isFull) {
+            throw new PreflightFeeAbortError(
+              'MINER_CAPACITY_FULL',
+              `Miner ${offerIdentity.miner} has 0 free capacity slots at best #${curBestBlock.toString()} (active=${liveProfile.activeReservations}/${liveProfile.maxReservations}, reserved=${liveProfile.reservedRateSum.toString()}/${liveProfile.burstCap.toString()} G/s, rate=${liveProfile.perChannelCap.toString()} G/s); aborted cleanly before submit (0 FLOP burned) to prevent MinerCapacityFullyReserved.`
+            );
           }
         }
 
@@ -5739,6 +5966,7 @@ export async function runAutonomousTestnetCycle(
           if (sRes.details?.abortedBeforeSubmit === true) {
             if (
               sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY' ||
+              sRes.details?.abortCode === 'MINER_CAPACITY_FULL' ||
               sRes.details?.abortCode === 'OFFER_EXPIRING' ||
               sRes.details?.abortCode === 'OFFER_NONCE_USED'
             ) {
@@ -5748,9 +5976,11 @@ export async function runAutonomousTestnetCycle(
               const guardLabel =
                 sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY'
                   ? 'EndpointLiveness'
-                  : sRes.details?.abortCode === 'OFFER_NONCE_USED'
-                    ? 'OfferNonceUsed'
-                    : 'OfferExpired';
+                  : sRes.details?.abortCode === 'MINER_CAPACITY_FULL'
+                    ? 'MinerCapacityFull'
+                    : sRes.details?.abortCode === 'OFFER_NONCE_USED'
+                      ? 'OfferNonceUsed'
+                      : 'OfferExpired';
               console.log(
                 `[cycle 2/2] Pre-submit ${guardLabel} guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? sRes.details?.abortCode)}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this cycle.'}`
               );

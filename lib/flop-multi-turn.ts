@@ -90,18 +90,34 @@ export function isRetryableMinerOpenError(err: unknown): boolean {
 }
 
 /**
- * Classifies retryable `/session/close` delivery errors (e.g. HTTP timeout, 401 challenge rotation,
- * or 5xx blip). Strictly returns `false` for `RetirementAccepted` (miner already accepted async
- * cooperative settlement — proceed straight to finalized block scanning without re-POSTing).
+ * Identifies responses proving the miner has ALREADY accepted and started cooperative settlement
+ * (`RetirementAccepted` or HTTP `409 close in progress`), so we skip re-POSTing `/session/close`
+ * and proceed directly to scanning finalized blocks for the `computeChannel.Settled` event.
  */
-export function isRetryableMinerCloseError(err: unknown): boolean {
+export function isCloseAlreadyInProgressError(err: unknown): boolean {
   if (err instanceof RetirementAccepted) {
-    return false;
+    return true;
   }
   const msg = err instanceof Error ? err.message : String(err ?? '');
   if (/accepted retirement|awaiting finalized settlement/i.test(msg)) {
+    return true;
+  }
+  if (/\b409\b/.test(msg) && /close\s+in\s+progress|already\s+closing|settlement\s+in\s+progress/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Classifies retryable `/session/close` delivery errors (e.g. HTTP timeout, 401 challenge rotation,
+ * or 5xx blip). Strictly returns `false` for `RetirementAccepted` or HTTP `409 close in progress`
+ * (miner already accepted async cooperative settlement — proceed straight to finalized block scanning).
+ */
+export function isRetryableMinerCloseError(err: unknown): boolean {
+  if (isCloseAlreadyInProgressError(err)) {
     return false;
   }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
   if (/mismatched|invalid signature|invalid claim|channel closed|403|404/i.test(msg)) {
     return false;
   }
@@ -375,6 +391,16 @@ export function computeMultiTurnContinuationDecision(
     return {
       continueTurns: false,
       reason: `projected_tariff_near_escrow (${projectedPayable.toString()} > ${escrowCeiling.toString()})`,
+    };
+  }
+
+  // Issue #3947 guard: if on-chain `CalibrationSnapshotted(0)` + `CapacityReservationDropped`
+  // zeroes the channel's calibrated cap mid-session, any further turns are unsettleable (`cap <= 0`).
+  // Halt immediately so we never waste minutes of workflow runtime on a dead channel.
+  if (input.effectiveCapGflops === 0n) {
+    return {
+      continueTurns: false,
+      reason: 'calibrated_cap_dropped_to_zero',
     };
   }
 
@@ -1079,10 +1105,10 @@ export async function runMultiTurnDirectSession(
         break;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (err instanceof RetirementAccepted || /accepted retirement|awaiting finalized settlement/i.test(msg)) {
-          deliveryError = err;
+        if (isCloseAlreadyInProgressError(err)) {
+          deliveryError = undefined;
           console.log(
-            `[multi-turn] Miner accepted async retirement on attempt ${closeAttempt}/${maxCloseAttempts}; scanning finalized blocks for Settled event...`
+            `[multi-turn] Miner already processing cooperative settlement (RetirementAccepted / HTTP 409) on attempt ${closeAttempt}/${maxCloseAttempts}; scanning finalized blocks for Settled event...`
           );
           break;
         }
@@ -1251,6 +1277,13 @@ export async function runMultiTurnDirectSession(
     }
     if (!u8aEq(signed.offer.enclaveKey, opened.enclaveKey)) {
       throw new Error('offer enclave key mismatch');
+    }
+    // Issue #3947 birth-with-zero-cap guard: on-chain `validate_calibration_allowance` rejects
+    // any settlement when `snapshotCap === 0` or `currentCap === 0`. Abort before running turns.
+    if (opened.snapshotCap === 0n || opened.currentCap === 0n) {
+      throw new Error(
+        `finalized channel opened with zero calibrated cap (snapshotCap=${opened.snapshotCap?.toString() ?? 'null'}, currentCap=${opened.currentCap?.toString() ?? 'null'}); aborting before running unsettleable turns`
+      );
     }
 
     // Fetch authenticated miner /session/info with auto-refreshing challenge auth
