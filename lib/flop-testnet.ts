@@ -296,6 +296,11 @@ export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 export const MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS = 3_000n;
 // On-chain `computeChannel.consts.maxCapacityReservationsPerMiner` default (verified live = 64).
 export const DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER = 64;
+// Under extreme >55x fees (~98-100x), miner-side cooperative settle gas scales with the number of
+// verified TOPLOC turn proofs bundled into `utility.forceBatch`. Empirical live Testnet settlements
+// confirmed 6-7 turns (~913k-1.20M G_n) settle reliably at 99.9x, whereas 12-turn proofs (~3.25M G_n)
+// stall miner closes (`409 channel close is in progress`). Normal <=55x fees retain full 24-turn depth.
+export const DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS = 7;
 // Prefer offers with maxDuration <= 1,800 blocks (~38-60 min) over 3,600-block (~2h) offers so a broken miner refunds faster.
 export const DEFAULT_PREFERRED_MAX_DURATION_BLOCKS = 1_800n;
 
@@ -1002,6 +1007,7 @@ export function selectDirectSessionOffer(
   const provenSet = new Set(options.preferredProvenMiners ?? []);
   const burstCaps = options.minerBurstCaps ?? {};
   const capacityProfiles = options.minerCapacityProfiles ?? {};
+  const hasCapacityProfiles = Object.keys(capacityProfiles).length > 0;
   const usedOfferKeys = options.usedOfferKeys;
   const deprioritizedSet = new Set(
     (options.deprioritizedIndexers ?? FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS)
@@ -1119,7 +1125,9 @@ export function selectDirectSessionOffer(
         capProfile.perChannelCap < MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS;
       const slowBurstCap =
         calibratedCap > 0n && calibratedCap < MIN_FAST_SETTLEMENT_CAP_GFLOPS;
-      const slowCapPenalty = slowPerChannelCap || slowBurstCap ? 1 : 0;
+      const uncalibratedWhenProfilesPresent = hasCapacityProfiles && calibratedCap === 0n;
+      const slowCapPenalty =
+        slowPerChannelCap || slowBurstCap || uncalibratedWhenProfilesPresent ? 1 : 0;
       const lowHeadroomPenalty = capProfile !== undefined && capProfile.freeSlots <= 1 ? 1 : 0;
       const normalizedIndexer =
         typeof row.indexerUrl === 'string'
@@ -3733,8 +3741,13 @@ export function evaluateHighFeeSpendGate(input: {
   }
 
   const multX = Number(input.nextFeeMultiplierRaw / 10_000_000_000_000_000n) / 100;
+  const estOpenFeeRaw = estimateOpenFeeFromMultiplierRaw(input.nextFeeMultiplierRaw);
+  const estEscrowRaw = estOpenFeeRaw * DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE;
+  const estSessionCostRaw = estEscrowRaw + estOpenFeeRaw + flopToRaw(0.35);
+  const requiredFreeRaw = dipReserveRaw + estSessionCostRaw;
+
   if (
-    input.recentSettledGross24hRaw === undefined ||
+    input.recentSettledGross24hRaw !== undefined &&
     input.recentSettledGross24hRaw < fullRefillGrossTargetRaw
   ) {
     return {
@@ -3742,14 +3755,9 @@ export function evaluateHighFeeSpendGate(input: {
       highFeeMode: true,
       reserveFloorRaw: 0n,
       fullRefillGrossTargetRaw,
-      reason: `high-fee regime (${multX.toFixed(2)}x) active: spending toward ${formatFlop(fullRefillGrossTargetRaw)} FLOP 24h target (settled=${input.recentSettledGross24hRaw !== undefined ? formatFlop(input.recentSettledGross24hRaw) : 'unknown'} FLOP) to secure full +${capFlop} FLOP refill`,
+      reason: `high-fee regime (${multX.toFixed(2)}x) active: spending toward ${formatFlop(fullRefillGrossTargetRaw)} FLOP 24h target (settled=${formatFlop(input.recentSettledGross24hRaw)} FLOP) to secure full +${capFlop} FLOP refill`,
     };
   }
-
-  const estOpenFeeRaw = estimateOpenFeeFromMultiplierRaw(input.nextFeeMultiplierRaw);
-  const estEscrowRaw = estOpenFeeRaw * DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE;
-  const estSessionCostRaw = estEscrowRaw + estOpenFeeRaw + flopToRaw(0.35);
-  const requiredFreeRaw = dipReserveRaw + estSessionCostRaw;
 
   if (input.freeRaw >= requiredFreeRaw) {
     return {
@@ -3757,7 +3765,17 @@ export function evaluateHighFeeSpendGate(input: {
       highFeeMode: true,
       reserveFloorRaw: dipReserveRaw,
       fullRefillGrossTargetRaw,
-      reason: `high-fee regime (${multX.toFixed(2)}x): free ${formatFlop(input.freeRaw)} FLOP exceeds ${dipReserveFlop} FLOP dip reserve + ~${formatFlop(estSessionCostRaw)} FLOP session cost; deploying excess`,
+      reason: `high-fee regime (${multX.toFixed(2)}x): free ${formatFlop(input.freeRaw)} FLOP exceeds ${dipReserveFlop} FLOP dip reserve + ~${formatFlop(estSessionCostRaw)} FLOP session cost${input.recentSettledGross24hRaw === undefined ? ' (24h spend temporarily unknown via FLOPScan 503)' : ''}; deploying excess`,
+    };
+  }
+
+  if (input.recentSettledGross24hRaw === undefined) {
+    return {
+      allowSpend: false,
+      highFeeMode: true,
+      reserveFloorRaw: dipReserveRaw,
+      fullRefillGrossTargetRaw,
+      reason: `High-fee dip reserve fail-safe (${multX.toFixed(2)}x > 55x): 24h settled spend is temporarily unavailable (FLOPScan 503); holding ${formatFlop(input.freeRaw)} FLOP (< ${dipReserveFlop} FLOP dip reserve + ~${formatFlop(estSessionCostRaw)} FLOP buffer) until 24h spend is confirmed.`,
     };
   }
 
@@ -3768,6 +3786,29 @@ export function evaluateHighFeeSpendGate(input: {
     fullRefillGrossTargetRaw,
     reason: `High-fee dip reserve active (${multX.toFixed(2)}x > 55x): 24h settled spend (${formatFlop(input.recentSettledGross24hRaw)} FLOP >= ${formatFlop(fullRefillGrossTargetRaw)} FLOP) already secures next +${capFlop} FLOP refill; holding ${formatFlop(input.freeRaw)} FLOP (reserve ${dipReserveFlop} FLOP + session buffer) for lower-fee windows or next grant.`,
   };
+}
+
+/**
+ * Selects optimal multi-turn depth for the live fee regime:
+ * - Normal fees (<= 55x): full 24-turn depth (low miner settle gas per TOPLOC proof).
+ * - Extreme fees (> 55x): capped at 7 turns (~913k-1.20M G_n sweet spot) so miner-side
+ *   cooperative `utility.forceBatch` proof weight & settle gas never stalls closes.
+ */
+export function computeAdaptiveMaxTurnsForFee(
+  nextFeeMultiplierRaw: bigint,
+  explicitMaxTurns?: number,
+  highFeeThresholdRaw: bigint = DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW
+): number {
+  if (
+    typeof explicitMaxTurns === 'number' &&
+    Number.isSafeInteger(explicitMaxTurns) &&
+    explicitMaxTurns >= 1
+  ) {
+    return explicitMaxTurns;
+  }
+  return nextFeeMultiplierRaw > highFeeThresholdRaw
+    ? DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS
+    : DEFAULT_MULTI_TURN_MAX_TURNS;
 }
 
 /**
@@ -4067,7 +4108,7 @@ async function fetchMinerCapacityProfiles(
       maxResRaw && /^\d+$/.test(maxResRaw)
         ? Math.max(1, Number(maxResRaw))
         : DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER;
-    const unique = Array.from(new Set(miners)).slice(0, 45);
+    const unique = Array.from(new Set(miners)).slice(0, 90);
     await withBoundedTimeout(
       Promise.all(
         unique.map(async (miner) => {
@@ -4760,18 +4801,39 @@ export async function spendTestnetCompute(
         const totalOffersInspected = mergedOffers.length;
         offersInspectedCount = totalOffersInspected;
         const excludeSetForCaps = new Set(options.excludeMiners ?? []);
-        const candidateRows = mergedOffers.filter(
-          (row) =>
-            typeof row?.offer?.miner === 'string' &&
-            row.offer.miner.length > 0 &&
-            row.offer.miner !== identity.ss58Address &&
-            !excludeSetForCaps.has(row.offer.miner) &&
-            !row.offer.forward
-        );
-        const candidateMinersForCaps = candidateRows.map((row) => row.offer.miner);
+        const candidateRows = mergedOffers.filter((row) => {
+          if (
+            typeof row?.offer?.miner !== 'string' ||
+            row.offer.miner.length === 0 ||
+            row.offer.miner === identity.ss58Address ||
+            excludeSetForCaps.has(row.offer.miner) ||
+            row.offer.forward
+          ) {
+            return false;
+          }
+          try {
+            if (BigInt(row.offer.minEscrow) > maxFlopRaw) return false;
+            if (BigInt(row.offer.expiry) <= liveRefBlock + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+          return true;
+        });
+        // Prioritize highest-G_n dense models (Tier 0: 32B-FP8 / 27B / 14B) first so 100% of
+        // eligible Tier 0 miners always receive on-chain capacity & reservation profiling.
+        const prioritizedCandidateRows = [...candidateRows].sort((a, b) => {
+          const modelA = String(a.model_slug ?? a.model ?? '').toLowerCase();
+          const modelB = String(b.model_slug ?? b.model ?? '').toLowerCase();
+          const tierDiff = classifyModelGnTier(modelA) - classifyModelGnTier(modelB);
+          if (tierDiff !== 0) return tierDiff;
+          return estimateModelGnFactorBps(modelB) - estimateModelGnFactorBps(modelA);
+        });
+        const candidateMinersForCaps = prioritizedCandidateRows.map((row) => row.offer.miner);
         const [capacityData, usedOfferKeys] = await Promise.all([
           fetchMinerCapacityProfiles(atFin, candidateMinersForCaps, finalizedBlock),
-          fetchUsedOfferNonceKeys(atBest, candidateRows),
+          fetchUsedOfferNonceKeys(atBest, prioritizedCandidateRows),
         ]);
         const minerBurstCaps = capacityData.burstCaps;
         const minerCapacityProfiles = capacityData.profiles;
@@ -4908,10 +4970,10 @@ export async function spendTestnetCompute(
         selectedCalibratedCap !== undefined && selectedCalibratedCap > 0n
           ? ` cap=${selectedCalibratedCap.toString()}G/s${selectedFreeSlots !== undefined ? ` slots=${selectedFreeSlots}` : ''}`
           : '';
-      const requestedMaxTurns =
-        typeof options.maxTurns === 'number' && Number.isSafeInteger(options.maxTurns) && options.maxTurns >= 1
-          ? options.maxTurns
-          : DEFAULT_MULTI_TURN_MAX_TURNS;
+      const requestedMaxTurns = computeAdaptiveMaxTurnsForFee(
+        multRaw,
+        options.maxTurns
+      );
       const useMultiTurn = via === 'offer' && requestedMaxTurns > 1 && Boolean(activeIndexerUrl);
       console.log(
         `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens}${useMultiTurn ? ` maxTurns=${requestedMaxTurns}` : ''}${capLabel} task=${directTaskSpec.id} via=${via} indexer=${activeIndexerUrl ?? 'none'}`

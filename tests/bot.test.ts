@@ -44,6 +44,7 @@ import {
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
+  DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS,
   DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
   DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
@@ -77,6 +78,7 @@ import {
   buildTestnetIndexerCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
+  computeAdaptiveMaxTurnsForFee,
   computeDynamicFeeReserveRaw,
   computeFaucetSkipBalanceFloorRaw,
   computeMultiTurnContinuationDecision,
@@ -2778,6 +2780,18 @@ test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, an
     true
   );
   assert.equal(
+    isCloseAlreadyInProgressError(
+      new Error('https://m22-flop.quantnode.xyz/session/close → 409 {"error":"channel close is in progress"}')
+    ),
+    true
+  );
+  assert.equal(
+    isRetryableMinerCloseError(
+      new Error('https://m22-flop.quantnode.xyz/session/close → 409 {"error":"channel close is in progress"}')
+    ),
+    false
+  );
+  assert.equal(
     isRetryableMinerCloseError(
       new Error('https://m8.flop.fyi/session/close -> 409 {"error":"close in progress"}')
     ),
@@ -2962,4 +2976,47 @@ test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, an
   );
   assert.equal(pick32b?.miner, mOneSlot32b);
   assert.equal(pick32b?.freeSlots, 1);
+
+  // 5. Uncalibrated / unprofiled miner (missing from minerCapacityProfiles) must NEVER outrank calibrated healthy peers
+  const mUncalibrated = '5MinerUncalib14B11111111111111111111111111111111';
+  const pickCalibratedOverUncalib = selectDirectSessionOffer(
+    [makeRow(mUncalibrated, 'qwen/qwen3-14b', 0.4), makeRow(mHighPerCh, 'qwen/qwen3-14b', 0.48)],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10.0),
+      minExpiryBlock: blockNow,
+      minEffectiveEscrowRaw: flopToRaw(0.4),
+      minerCapacityProfiles: profiles,
+    }
+  );
+  assert.equal(pickCalibratedOverUncalib?.miner, mHighPerCh);
+
+  // 6. Adaptive turn cap: 7 turns under >55x fees (~1.2M G_n reliable sweet spot), 24 turns at <=55x
+  assert.equal(DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS, 7);
+  assert.equal(computeAdaptiveMaxTurnsForFee(100n * 10n ** 18n), 7);
+  assert.equal(computeAdaptiveMaxTurnsForFee(56n * 10n ** 18n), 7);
+  assert.equal(computeAdaptiveMaxTurnsForFee(55n * 10n ** 18n), DEFAULT_MULTI_TURN_MAX_TURNS);
+  assert.equal(computeAdaptiveMaxTurnsForFee(20n * 10n ** 18n), DEFAULT_MULTI_TURN_MAX_TURNS);
+  assert.equal(computeAdaptiveMaxTurnsForFee(100n * 10n ** 18n, 12), 12);
+
+  // 7. High-fee dip reserve FLOPScan 503 fail-safe: holds 35 FLOP reserve when settled24h is undefined,
+  //    while still deploying fresh +100 FLOP excess above the reserve.
+  const gate503Hold = evaluateHighFeeSpendGate({
+    freeRaw: flopToRaw(35.48),
+    nextFeeMultiplierRaw: 100n * 10n ** 18n,
+    recentSettledGross24hRaw: undefined,
+    rollingCapFlop: 100,
+  });
+  assert.equal(gate503Hold.allowSpend, false);
+  assert.equal(gate503Hold.highFeeMode, true);
+  assert.ok(gate503Hold.reason.includes('fail-safe'));
+
+  const gate503DeployExcess = evaluateHighFeeSpendGate({
+    freeRaw: flopToRaw(122.75),
+    nextFeeMultiplierRaw: 100n * 10n ** 18n,
+    recentSettledGross24hRaw: undefined,
+    rollingCapFlop: 100,
+  });
+  assert.equal(gate503DeployExcess.allowSpend, true);
+  assert.equal(gate503DeployExcess.highFeeMode, true);
 });

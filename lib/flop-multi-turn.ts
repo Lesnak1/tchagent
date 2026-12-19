@@ -102,7 +102,10 @@ export function isCloseAlreadyInProgressError(err: unknown): boolean {
   if (/accepted retirement|awaiting finalized settlement/i.test(msg)) {
     return true;
   }
-  if (/\b409\b/.test(msg) && /close\s+in\s+progress|already\s+closing|settlement\s+in\s+progress/i.test(msg)) {
+  if (
+    /\b409\b/.test(msg) &&
+    /close\s+(?:is\s+)?in\s+progress|already\s+closing|settlement\s+(?:is\s+)?in\s+progress/i.test(msg)
+  ) {
     return true;
   }
   return false;
