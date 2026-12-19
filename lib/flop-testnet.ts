@@ -259,9 +259,10 @@ export const DEFAULT_MAX_USED_OFFER_NONCE_CHECKS = 150;
 export const DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW = 105n * 10n ** 18n;
 export const DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW = 102n * 10n ** 18n;
 // Above 55x fees, once >= 50 FLOP gross 24h spend has already locked in the full +100 FLOP 2x refill,
-// retain a 35 FLOP reserve for lower-fee dips while still deploying 100% of each daily +100 FLOP grant.
+// retain a 12 FLOP reserve (~8.5x a 100x timeout refund fee; enough for 4-6 low-fee dip sessions) while
+// actively deploying the rest of each daily +100 FLOP grant into 12-14 turn high-G_n sessions.
 export const DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW = 55n * 10n ** 18n;
-export const DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP = 35.0;
+export const DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP = 12.0;
 export const FLOP_TESTNET_AGENT_VOUCHER_ASSET_ID =
   '0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee';
 export const FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW = 20_000_000_000n; // 2e-8 FLOP / G_n (runtime 1014057)
@@ -296,11 +297,6 @@ export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 export const MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS = 3_000n;
 // On-chain `computeChannel.consts.maxCapacityReservationsPerMiner` default (verified live = 64).
 export const DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER = 64;
-// Under extreme >55x fees (~98-100x), miner-side cooperative settle gas scales with the number of
-// verified TOPLOC turn proofs bundled into `utility.forceBatch`. Empirical live Testnet settlements
-// confirmed 6-7 turns (~913k-1.20M G_n) settle reliably at 99.9x, whereas 12-turn proofs (~3.25M G_n)
-// stall miner closes (`409 channel close is in progress`). Normal <=55x fees retain full 24-turn depth.
-export const DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS = 7;
 // Prefer offers with maxDuration <= 1,800 blocks (~38-60 min) over 3,600-block (~2h) offers so a broken miner refunds faster.
 export const DEFAULT_PREFERRED_MAX_DURATION_BLOCKS = 1_800n;
 
@@ -3088,7 +3084,7 @@ export function isAmbiguousSettlementError(
 
 export interface AmbiguousSettlementReconciliationResult {
   outcome: 'settled' | 'timedout' | 'settling' | 'open' | 'unknown';
-  via: 'flopscan_channel' | 'flopscan_voucher_and_rpc' | 'rpc_state' | 'none';
+  via: 'flopscan_channel' | 'flopscan_voucher_and_rpc' | 'rpc_voucher_delta' | 'rpc_state' | 'none';
   aggregateGn?: string;
   minerPaidRaw?: string;
   statusBlockNumber?: number;
@@ -3099,8 +3095,8 @@ export interface AmbiguousSettlementReconciliationResult {
  * Authoritatively reconciles a channel after `@flop-labs/sdk` throws `RECONCILIATION_UNKNOWN`
  * (e.g. close HTTP timeout + SDK `reading 'isSome'` bug or miner `forceBatch` settlement #3583).
  * Never false-positives: marks `settled` ONLY when FLOPScan's exact `channelId` row reports
- * `status='settled'` OR BOTH finalized RPC closure (`closed`/`absent`) and a post-open
- * exact-escrow agent voucher mint confirm settlement.
+ * `status='settled'` OR finalized RPC closure (`closed`/`absent`) is paired with either a post-open
+ * matching FLOPScan voucher mint or an exact finalized RPC `assets.account` Agent Voucher balance delta.
  */
 export async function reconcileAmbiguousChannelSettlement(input: {
   explorerUrl: string;
@@ -3109,12 +3105,14 @@ export async function reconcileAmbiguousChannelSettlement(input: {
   escrowRaw: bigint;
   openedMinBlock: bigint;
   verifiedGn?: bigint;
+  preOpenVoucherBalanceRaw?: bigint;
   maxPolls?: number;
   pollDelayMs?: number;
   sleepMs?: (ms: number) => Promise<void>;
   fetchChannels?: () => Promise<{ ok: boolean; channels: OnchainChannelSummary[]; error?: string }>;
   fetchVouchers?: () => Promise<{ ok: boolean; status: number; data?: FlopscanAccountVouchers; error?: string }>;
   readRpcChannelState?: () => Promise<'open' | 'settling' | 'pending_ack' | 'closed' | 'absent' | 'error'>;
+  readRpcVoucherBalanceRaw?: () => Promise<bigint | null>;
 }): Promise<AmbiguousSettlementReconciliationResult> {
   const targetId = input.channelIdHex.trim().toLowerCase();
   const maxPolls = Math.max(1, Math.floor(input.maxPolls ?? 3));
@@ -3211,6 +3209,29 @@ export async function reconcileAmbiguousChannelSettlement(input: {
               statusBlockNumber: matchingMint.blockNumber,
               detail: `Finalized RPC channel ${rpcState} + matching post-open agent voucher mint at block #${matchingMint.blockNumber}`,
             };
+          }
+        }
+        // FLOPScan-independent RPC fallback: when FLOPScan returns 503 during a slow 12-14 turn close,
+        // verify settlement directly from finalized on-chain `assets.account` Agent Voucher delta.
+        if (input.preOpenVoucherBalanceRaw !== undefined && input.readRpcVoucherBalanceRaw) {
+          const postVoucherRaw = await input.readRpcVoucherBalanceRaw().catch(() => null);
+          if (postVoucherRaw !== null && postVoucherRaw > input.preOpenVoucherBalanceRaw) {
+            const deltaRaw = postVoucherRaw - input.preOpenVoucherBalanceRaw;
+            const matchesEscrow = deltaRaw === input.escrowRaw;
+            const expectedBase =
+              input.verifiedGn !== undefined && input.verifiedGn > 0n
+                ? input.verifiedGn * FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW
+                : 0n;
+            const matchesGn =
+              expectedBase > 0n && deltaRaw >= expectedBase && deltaRaw <= expectedBase + 1024n;
+            if (matchesEscrow || matchesGn) {
+              return {
+                outcome: 'settled',
+                via: 'rpc_voucher_delta',
+                aggregateGn: fallbackGn,
+                detail: `Finalized RPC channel ${rpcState} + exact on-chain Agent Voucher delta (+${deltaRaw.toString()} raw)`,
+              };
+            }
           }
         }
       }
@@ -3786,29 +3807,6 @@ export function evaluateHighFeeSpendGate(input: {
     fullRefillGrossTargetRaw,
     reason: `High-fee dip reserve active (${multX.toFixed(2)}x > 55x): 24h settled spend (${formatFlop(input.recentSettledGross24hRaw)} FLOP >= ${formatFlop(fullRefillGrossTargetRaw)} FLOP) already secures next +${capFlop} FLOP refill; holding ${formatFlop(input.freeRaw)} FLOP (reserve ${dipReserveFlop} FLOP + session buffer) for lower-fee windows or next grant.`,
   };
-}
-
-/**
- * Selects optimal multi-turn depth for the live fee regime:
- * - Normal fees (<= 55x): full 24-turn depth (low miner settle gas per TOPLOC proof).
- * - Extreme fees (> 55x): capped at 7 turns (~913k-1.20M G_n sweet spot) so miner-side
- *   cooperative `utility.forceBatch` proof weight & settle gas never stalls closes.
- */
-export function computeAdaptiveMaxTurnsForFee(
-  nextFeeMultiplierRaw: bigint,
-  explicitMaxTurns?: number,
-  highFeeThresholdRaw: bigint = DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW
-): number {
-  if (
-    typeof explicitMaxTurns === 'number' &&
-    Number.isSafeInteger(explicitMaxTurns) &&
-    explicitMaxTurns >= 1
-  ) {
-    return explicitMaxTurns;
-  }
-  return nextFeeMultiplierRaw > highFeeThresholdRaw
-    ? DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS
-    : DEFAULT_MULTI_TURN_MAX_TURNS;
 }
 
 /**
@@ -4970,10 +4968,10 @@ export async function spendTestnetCompute(
         selectedCalibratedCap !== undefined && selectedCalibratedCap > 0n
           ? ` cap=${selectedCalibratedCap.toString()}G/s${selectedFreeSlots !== undefined ? ` slots=${selectedFreeSlots}` : ''}`
           : '';
-      const requestedMaxTurns = computeAdaptiveMaxTurnsForFee(
-        multRaw,
-        options.maxTurns
-      );
+      const requestedMaxTurns =
+        typeof options.maxTurns === 'number' && Number.isSafeInteger(options.maxTurns) && options.maxTurns >= 1
+          ? options.maxTurns
+          : DEFAULT_MULTI_TURN_MAX_TURNS;
       const useMultiTurn = via === 'offer' && requestedMaxTurns > 1 && Boolean(activeIndexerUrl);
       console.log(
         `[direct-channel] Opening paid session: miner=${targetMiner} endpoint=${targetEndpoint} model=${targetModel} escrow=${escrowFlop} FLOP maxTokens=${maxTokens}${useMultiTurn ? ` maxTurns=${requestedMaxTurns}` : ''}${capLabel} task=${directTaskSpec.id} via=${via} indexer=${activeIndexerUrl ?? 'none'}`
@@ -5135,6 +5133,15 @@ export async function spendTestnetCompute(
         console.log(`[direct-channel] Submitting on-chain ${method}...`);
       };
 
+      const preOpenVoucherSnap = await readOnchainAgentVoucherBalanceRpc(
+        api,
+        identity.ss58Address
+      ).catch(() => null);
+      const preOpenVoucherBalanceRaw =
+        preOpenVoucherSnap?.ok && /^\d+$/.test(preOpenVoucherSnap.agentTotalRaw)
+          ? BigInt(preOpenVoucherSnap.agentTotalRaw)
+          : undefined;
+
       try {
         if (useMultiTurn && activeIndexerUrl) {
           multiTurnResult = await runMultiTurnDirectSession({
@@ -5216,7 +5223,14 @@ export async function spendTestnetCompute(
             escrowRaw: maxFlopRaw,
             openedMinBlock: liveRefBlock + 1n,
             verifiedGn: lastVerifiedGn,
+            preOpenVoucherBalanceRaw,
+            maxPolls: 5,
+            pollDelayMs: 6_000,
             readRpcChannelState: () => readRpcChannelStateSafe(api, channelIdHex),
+            readRpcVoucherBalanceRaw: async () => {
+              const snap = await readOnchainAgentVoucherBalanceRpc(api, identity.ss58Address);
+              return snap.ok && /^\d+$/.test(snap.agentTotalRaw) ? BigInt(snap.agentTotalRaw) : null;
+            },
           });
           if (rec.outcome === 'settled') {
             const reconciledGn = rec.aggregateGn ?? (lastVerifiedGn > 0n ? lastVerifiedGn.toString() : '0');

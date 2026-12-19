@@ -44,7 +44,6 @@ import {
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
-  DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS,
   DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
   DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
@@ -78,7 +77,6 @@ import {
   buildTestnetIndexerCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
-  computeAdaptiveMaxTurnsForFee,
   computeDynamicFeeReserveRaw,
   computeFaucetSkipBalanceFloorRaw,
   computeMultiTurnContinuationDecision,
@@ -2617,8 +2615,8 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   }
   assert.equal(followUps.size, 23, 'All 23 multi-turn follow-up phases must be completely distinct');
 
-  // 5. Hardened cooperative close (180s HTTP / 7m total), /session/open 503 busy retry, and high-fee faucet unlock
-  assert.equal(DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS, 420_000);
+  // 5. Hardened cooperative close (180s HTTP / 9m total), /session/open 503 busy retry, and high-fee faucet unlock
+  assert.equal(DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS, 540_000);
   assert.equal(DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS, 180_000);
   assert.equal(DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS.length, 6);
 
@@ -2664,9 +2662,9 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   });
   assert.equal(normalFeeHold.skip, true);
 
-  // 6. Adaptive dual-regime 100x spend gate & 35 FLOP low-fee dip reserve
+  // 6. Adaptive dual-regime 100x spend gate & 12 FLOP low-fee dip reserve
   assert.equal(DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW, 55n * 10n ** 18n);
-  assert.equal(DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP, 35.0);
+  assert.equal(DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP, 12.0);
 
   // 6a. Normal fee regime (<= 55x): always allows tight-escrow spend down to fee buffer
   const gateNormal = evaluateHighFeeSpendGate({
@@ -2688,21 +2686,21 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   assert.equal(gateUnlockRefill.allowSpend, true);
   assert.equal(gateUnlockRefill.highFeeMode, true);
 
-  // 6c. High fee (100x) with >= 50 FLOP 24h spend & 122.75 FLOP free: spends excess above 35 FLOP dip reserve
+  // 6c. High fee (100x) with >= 50 FLOP 24h spend & 39.65 FLOP free: spends excess above 12 FLOP dip reserve
   const gateDeployExcess = evaluateHighFeeSpendGate({
-    freeRaw: flopToRaw(122.75),
+    freeRaw: flopToRaw(39.65),
     nextFeeMultiplierRaw: 100n * 10n ** 18n,
-    recentSettledGross24hRaw: flopToRaw(54),
+    recentSettledGross24hRaw: flopToRaw(135.5),
     rollingCapFlop: 100,
   });
   assert.equal(gateDeployExcess.allowSpend, true);
   assert.equal(gateDeployExcess.highFeeMode, true);
 
-  // 6d. High fee (100x) with >= 50 FLOP 24h spend & 41.8 FLOP free (< 35 + ~10.47): holds 35 FLOP dip reserve cleanly
+  // 6d. High fee (100x) with >= 50 FLOP 24h spend & 20.5 FLOP free (< 12 + ~10.47): holds 12 FLOP dip reserve cleanly
   const gateHoldDip = evaluateHighFeeSpendGate({
-    freeRaw: flopToRaw(41.8),
+    freeRaw: flopToRaw(20.5),
     nextFeeMultiplierRaw: 100n * 10n ** 18n,
-    recentSettledGross24hRaw: flopToRaw(72),
+    recentSettledGross24hRaw: flopToRaw(135.5),
     rollingCapFlop: 100,
   });
   assert.equal(gateHoldDip.allowSpend, false);
@@ -2729,7 +2727,7 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   if (escrow20x.ok) assert.equal(escrow20x.escrowFlop, 2.6);
 });
 
-test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, and reservation-aware per-channel cap ranking', () => {
+test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, and reservation-aware per-channel cap ranking', async () => {
   // 1. Issue #3947: mid-session CalibrationSnapshotted(0) -> effectiveCapGflops === 0n MUST halt turns immediately
   const zeroCapDecision = computeMultiTurnContinuationDecision({
     turnsCompleted: 2,
@@ -2991,18 +2989,10 @@ test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, an
   );
   assert.equal(pickCalibratedOverUncalib?.miner, mHighPerCh);
 
-  // 6. Adaptive turn cap: 7 turns under >55x fees (~1.2M G_n reliable sweet spot), 24 turns at <=55x
-  assert.equal(DEFAULT_HIGH_FEE_MULTI_TURN_MAX_TURNS, 7);
-  assert.equal(computeAdaptiveMaxTurnsForFee(100n * 10n ** 18n), 7);
-  assert.equal(computeAdaptiveMaxTurnsForFee(56n * 10n ** 18n), 7);
-  assert.equal(computeAdaptiveMaxTurnsForFee(55n * 10n ** 18n), DEFAULT_MULTI_TURN_MAX_TURNS);
-  assert.equal(computeAdaptiveMaxTurnsForFee(20n * 10n ** 18n), DEFAULT_MULTI_TURN_MAX_TURNS);
-  assert.equal(computeAdaptiveMaxTurnsForFee(100n * 10n ** 18n, 12), 12);
-
-  // 7. High-fee dip reserve FLOPScan 503 fail-safe: holds 35 FLOP reserve when settled24h is undefined,
-  //    while still deploying fresh +100 FLOP excess above the reserve.
+  // 6. High-fee dip reserve FLOPScan 503 fail-safe: holds 12 FLOP reserve when settled24h is undefined,
+  //    while still deploying excess above the reserve (e.g. 39.65 FLOP or post-grant 122.75 FLOP).
   const gate503Hold = evaluateHighFeeSpendGate({
-    freeRaw: flopToRaw(35.48),
+    freeRaw: flopToRaw(20.5),
     nextFeeMultiplierRaw: 100n * 10n ** 18n,
     recentSettledGross24hRaw: undefined,
     rollingCapFlop: 100,
@@ -3012,11 +3002,52 @@ test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, an
   assert.ok(gate503Hold.reason.includes('fail-safe'));
 
   const gate503DeployExcess = evaluateHighFeeSpendGate({
-    freeRaw: flopToRaw(122.75),
+    freeRaw: flopToRaw(39.65),
     nextFeeMultiplierRaw: 100n * 10n ** 18n,
     recentSettledGross24hRaw: undefined,
     rollingCapFlop: 100,
   });
   assert.equal(gate503DeployExcess.allowSpend, true);
   assert.equal(gate503DeployExcess.highFeeMode, true);
+
+  // 7. FLOPScan-independent RPC voucher-delta reconciliation (reproducing 0x9ff006fb88 14-turn 3.55M G_n slow close)
+  const preVoucher = flopToRaw(368.18);
+  const gn14Turns = 3_550_020n;
+  const exactDelta = gn14Turns * FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW + 14n;
+  const rpcRecSettled = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: agent,
+    channelIdHex: '0x9ff006fb8890e07e7b909e7f1750eb18d43237ab94b4cdc0b0b037bf169efe08',
+    escrowRaw: flopToRaw(9.0),
+    openedMinBlock: 1_643_651n,
+    verifiedGn: gn14Turns,
+    preOpenVoucherBalanceRaw: preVoucher,
+    maxPolls: 2,
+    pollDelayMs: 0,
+    fetchChannels: async () => ({ ok: false, channels: [], error: 'HTTP 503' }),
+    fetchVouchers: async () => ({ ok: false, status: 503, error: 'HTTP 503' }),
+    readRpcChannelState: async () => 'absent',
+    readRpcVoucherBalanceRaw: async () => preVoucher + exactDelta,
+  });
+  assert.equal(rpcRecSettled.outcome, 'settled');
+  assert.equal(rpcRecSettled.via, 'rpc_voucher_delta');
+  assert.equal(rpcRecSettled.aggregateGn, '3550020');
+
+  // Zero voucher delta when channel is absent (e.g. timed out & refunded) must NEVER false-positive as settled
+  const rpcRecRefunded = await reconcileAmbiguousChannelSettlement({
+    explorerUrl: 'https://testnet.flopscan.io',
+    address: agent,
+    channelIdHex: '0x9ff006fb8890e07e7b909e7f1750eb18d43237ab94b4cdc0b0b037bf169efe08',
+    escrowRaw: flopToRaw(9.0),
+    openedMinBlock: 1_643_651n,
+    verifiedGn: gn14Turns,
+    preOpenVoucherBalanceRaw: preVoucher,
+    maxPolls: 2,
+    pollDelayMs: 0,
+    fetchChannels: async () => ({ ok: false, channels: [], error: 'HTTP 503' }),
+    fetchVouchers: async () => ({ ok: false, status: 503, error: 'HTTP 503' }),
+    readRpcChannelState: async () => 'absent',
+    readRpcVoucherBalanceRaw: async () => preVoucher,
+  });
+  assert.equal(rpcRecRefunded.outcome, 'unknown');
 });

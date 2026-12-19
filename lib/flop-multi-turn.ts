@@ -51,7 +51,7 @@ const SHORT_INFERENCE_TIMEOUT_MS = 60_000;
 // across up to 24 deep turns (~30x-200x more G_n/FLOP than single-turn sessions).
 export const DEFAULT_MULTI_TURN_MAX_TURNS = 24;
 export const DEFAULT_MULTI_TURN_BUDGET_MS = 600_000; // 10 min turn phase so fast 32B/14B models pack maximum G_n per channel
-export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 420_000; // 7 min bounded cooperative settlement window (handles congested batched closes)
+export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 540_000; // 9 min bounded cooperative settlement window (~5.7m finalized scan headroom after 180s HTTP timeout + 409)
 export const DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS = 180_000; // 3 min HTTP timeout for /session/close so 12-turn proof + settle finality never aborts early
 export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 64_000; // ~16k tokens: fits 32k models cleanly; 8k miners reject HTTP 400 pre-serving & settle prior turns
 export const DEFAULT_MAX_MULTI_TURN_BODY_BYTES = 512 * 1024; // well under 2 MiB miner worker limit
