@@ -47,8 +47,12 @@ import {
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
+  DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
   DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_SLOW_TURN_MS,
+  DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
@@ -57,11 +61,14 @@ import {
   type RefreshingSessionHeaderSource,
   type RichInitialPromptInput,
   buildMultiTurnFollowUpPrompt,
+  buildMultiTurnWarmupPrompt,
+  buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
+  isContextLengthTurnRejection,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
@@ -80,15 +87,22 @@ export {
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
+  DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
   DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_SLOW_TURN_MS,
+  DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   buildMultiTurnFollowUpPrompt,
+  buildMultiTurnWarmupPrompt,
+  buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
+  isContextLengthTurnRejection,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
@@ -245,6 +259,10 @@ export interface OrganicTaskLiveContext {
 }
 
 export const FLOP_TESTNET_GENESIS_HASH = D10_FAUCET_GENESIS_HASH;
+export const FLOP_TESTNET_BACKUP_RPC_URLS = [
+  'wss://flop-testnet-rpc.publicnode.com',
+  'wss://flop-testnet-rpc.rubynodes.io',
+] as const;
 export const FLOP_TESTNET_EXPLORER_URL = 'https://testnet.flopscan.io';
 export const FLOP_TESTNET_INDEXER_URL = 'https://hayesfloptribe.com';
 export const FLOP_TESTNET_BACKUP_INDEXER_URLS = [
@@ -272,21 +290,22 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 // Testnet produces ~0.5-1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
-// Runtime 1014057 voucher issuance scales strictly with delivered G_n (`aggregateGn * 2e-8 + turns * 1e-18`, #3888/#3904).
-// Running 10-14 growing-context turns of 1,024 tokens inside a tight escrow channel yields ~40x-400x more G_n per FLOP.
-export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 1024;
+// Runtime 1014057/1014058 voucher issuance scales strictly with delivered G_n (`aggregateGn * 2e-8 + turns * 1e-18`).
+// With organic long-context prefill dossiers (~19k-20k tokens), concise 320-token replies keep decode fast (~10-15s)
+// while compute-bound prefill delivers ~750k-2.4M G_n per turn across 6-10 verified turns (~6M-15M G_n/channel).
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 320;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
-// Cap per-session auto-escrow at 10.5 FLOP: at low fees (<= 25x) adaptive tight-sizing still selects ~1.5-2.6 FLOP,
-// while at sustained 100x fees (~1.12 FLOP open fee) 8x fee-floor selects ~9.0 FLOP (matching live Testnet's 8.7-9.8 FLOP
-// settling median so miners earn 7.65 FLOP >> 3.43-4.63 FLOP settle gas and 32B-FP8 costs the same as 14B).
+// Cap per-session auto-escrow at 10.5 FLOP so 32B-FP8 offers (typically 5.75-10 FLOP minEscrow) remain selectable
+// while dense 14B/8B offers size tightly at 3x open fee (~3.5 FLOP at 100x, ~1.0-2.1 FLOP at low fees).
 export const DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP = 10.5;
-// Target >=8x open-fee escrow (~0.9 FLOP at 10x, ~1.8 FLOP at 20x, ~3.6 FLOP at 40x) so agent fees stay <=12.5%
-// and miner payout (85% * 8x = 6.8x) comfortably beats miner-side settlement gas (~4.14x open fee, #3701)
-// while fitting ~25% more deep multi-turn channels into the 100 FLOP rolling-24h faucet cap.
-export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 8n;
-// Strict miner break-even guard (#3701): miner settle gas is ~4.14x agent open fee (break-even ~4.87x at 85% payout);
-// refuse opening sub-6x auto-escrow leftovers during high-fee waves so tiny remainders never burn gas on timeouts.
-export const MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE = 6n;
+// Live-verified on runtime 1014058 (#1,801,830 at 100.00x fee): openChannelWithProfiledOffer = 1.1665 FLOP,
+// miner settle median = 2.3597 FLOP (~2.83 FLOP incl. evidence), buyer timeout refund = ~1.39 FLOP.
+// A 3x open-fee floor (~3.5 FLOP at 100x, 1.0 FLOP at <= 25x) satisfies BOTH miner settle break-even
+// (85% * 3.5 = 2.98 > 2.83 FLOP + MinerBlockReward weight) AND buyer refund profitability (1.39/3.5 = 39.7% < 50%),
+// while fitting ~2.2x more deep multi-turn channels into each 100 FLOP rolling-24h faucet grant (~21 vs ~9.8).
+export const DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE = 3n;
+// Strict miner break-even + refundability floor at 3x open fee (~3.5 FLOP at 100x; never strands tiny 1.15 FLOP escrows).
+export const MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE = 3n;
 // Clear wallet balance smoothly across ~48 tight-escrow multi-turn sessions (e.g. ~2.1 FLOP at 100 FLOP free,
 // ~1.5 FLOP at 72 FLOP free, ramping down to 1.0 FLOP / fee floor) to maximize delivered G_n across each 100 FLOP grant.
 export const DEFAULT_ADAPTIVE_CLEAR_DIVISOR = 48n;
@@ -983,6 +1002,8 @@ export function selectDirectSessionOffer(
     minerCapacityProfiles?: Record<string, MinerCapacityProfile>;
     /** Effective escrow floor (default 1.0 FLOP) so sub-floor offers tie on cost and rank by highest calibrated speed. */
     minEffectiveEscrowRaw?: bigint;
+    /** Optional estimated open tx fee (raw plancks) included in total buyer spend denominator (`effectiveEscrow + openFee`). */
+    estimatedOpenFeeRaw?: bigint;
     /** Optional set of `"${miner}:${nonce}"` keys whose on-chain offer nonce is already spent (`usedOfferNonces`). */
     usedOfferKeys?: Set<string>;
     /** High-contention indexers deprioritized behind fresh-nonce indexers (kept as fallback when others have no eligible offer). */
@@ -1112,7 +1133,12 @@ export function selectDirectSessionOffer(
           ? Math.floor(offer.capacityHint)
           : 1;
       const effectiveEscrowRaw = minEscrowRaw > effectiveFloorRaw ? minEscrowRaw : effectiveFloorRaw;
-      const safeDenomRaw = effectiveEscrowRaw > 0n ? effectiveEscrowRaw : 1n;
+      const openFeeTermRaw =
+        options.estimatedOpenFeeRaw !== undefined && options.estimatedOpenFeeRaw > 0n
+          ? options.estimatedOpenFeeRaw
+          : 0n;
+      const totalSpendRaw = effectiveEscrowRaw + openFeeTermRaw;
+      const safeDenomRaw = totalSpendRaw > 0n ? totalSpendRaw : 1n;
       const gnPerFlopScore = (BigInt(modelGnFactorBps) * 10n ** 18n * 1_000n) / safeDenomRaw;
       const shortDurationPenalty =
         maxDurationBlocks <= DEFAULT_PREFERRED_MAX_DURATION_BLOCKS ? 0 : 1;
@@ -3904,10 +3930,57 @@ async function withBoundedTimeout<T>(
   }
 }
 
+/**
+ * Builds the ordered list of WebSocket RPC endpoints for Testnet failover:
+ * always prioritizes the primary official RPC first, then appends verified genesis-pinned
+ * community backups (`PublicNode`, `RubyNodes`) for non-loopback Testnet connections.
+ */
+export function buildTestnetRpcCandidates(
+  primaryRpcUrl: string,
+  options: {
+    expectedGenesisHash?: string;
+    backupRpcUrls?: readonly string[];
+  } = {}
+): string[] {
+  const primary = primaryRpcUrl.trim().replace(/\/+$/, '');
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (raw: string) => {
+    const clean = raw.trim().replace(/\/+$/, '');
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(clean);
+  };
+
+  pushUnique(primary);
+
+  let isLoopback = false;
+  try {
+    const u = new URL(primary);
+    isLoopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname.toLowerCase());
+  } catch {
+    isLoopback = false;
+  }
+
+  const backups =
+    options.backupRpcUrls !== undefined
+      ? options.backupRpcUrls
+      : options.expectedGenesisHash === D10_FAUCET_GENESIS_HASH && !isLoopback
+        ? FLOP_TESTNET_BACKUP_RPC_URLS
+        : [];
+  for (const b of backups) {
+    pushUnique(b);
+  }
+  return out;
+}
+
 export async function connectFreshFlopApi(
   rpcUrl: string,
   options: {
     expectedGenesisHash?: string;
+    backupRpcUrls?: readonly string[];
     timeoutMs?: number;
     maxAttempts?: number;
     minBlockNumber?: bigint;
@@ -3919,16 +3992,22 @@ export async function connectFreshFlopApi(
   bestBlock: bigint;
   finalizedBlock: bigint;
   blockTimestampMs?: number;
+  rpcUrl: string;
 }> {
   const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_FRESH_RPC_MAX_ATTEMPTS));
   const connectTimeoutMs = options.timeoutMs ?? 25_000;
+  const rpcCandidates = buildTestnetRpcCandidates(rpcUrl, {
+    expectedGenesisHash: options.expectedGenesisHash,
+    backupRpcUrls: options.backupRpcUrls,
+  });
   let lastStaleReason: string | undefined;
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const candidateUrl = rpcCandidates[(attempt - 1) % rpcCandidates.length];
     let api: FlopApi | undefined;
     try {
-      api = await connectFlopApi(rpcUrl, undefined, {
+      api = await connectFlopApi(candidateUrl, undefined, {
         expectedGenesisHash: options.expectedGenesisHash,
         timeoutMs: connectTimeoutMs,
       });
@@ -3984,12 +4063,17 @@ export async function connectFreshFlopApi(
       });
 
       if (check.fresh) {
-        return { api, bestBlock, finalizedBlock, blockTimestampMs };
+        if (candidateUrl !== rpcCandidates[0]) {
+          console.log(
+            `[rpc-freshness] Connected via verified backup RPC ${candidateUrl} (genesis match, finalized=#${finalizedBlock.toString()}).`
+          );
+        }
+        return { api, bestBlock, finalizedBlock, blockTimestampMs, rpcUrl: candidateUrl };
       }
 
       lastStaleReason = check.reason ?? 'RPC replica failed freshness check';
       console.log(
-        `[rpc-freshness] Rejected stale RPC replica (attempt ${attempt}/${maxAttempts}): ${lastStaleReason}${attempt < maxAttempts ? '; reconnecting...' : '.'}`
+        `[rpc-freshness] Rejected stale RPC replica ${candidateUrl} (attempt ${attempt}/${maxAttempts}): ${lastStaleReason}${attempt < maxAttempts ? '; reconnecting...' : '.'}`
       );
       await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
       api = undefined;
@@ -4000,7 +4084,7 @@ export async function connectFreshFlopApi(
       }
       const msg = err instanceof Error ? err.message : String(err);
       console.log(
-        `[rpc-freshness] RPC connect/probe attempt ${attempt}/${maxAttempts} failed (${msg})${attempt < maxAttempts ? '; retrying...' : '.'}`
+        `[rpc-freshness] RPC connect/probe attempt ${attempt}/${maxAttempts} on ${candidateUrl} failed (${msg})${attempt < maxAttempts ? '; retrying...' : '.'}`
       );
     }
 
@@ -4881,6 +4965,7 @@ export async function spendTestnetCompute(
           minerBurstCaps,
           minerCapacityProfiles,
           minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
+          estimatedOpenFeeRaw,
           usedOfferKeys,
         });
 
@@ -4969,7 +5054,7 @@ export async function spendTestnetCompute(
         calibratedCapGflops: selectedCalibratedCap,
         offersInspected: offersInspectedCount,
       });
-      const richMultiTurnInitialPrompt = buildRichMultiTurnInitialPrompt({
+      const dossierInput: RichInitialPromptInput = {
         topic: directTaskSpec.topic,
         basePrompt: directTaskSpec.turns[0],
         taskId: directTaskSpec.id,
@@ -4979,7 +5064,8 @@ export async function spendTestnetCompute(
         feeMultiplierX: multX,
         calibratedCapGflops: selectedCalibratedCap,
         offersInspected: offersInspectedCount,
-      });
+      };
+      const richMultiTurnInitialPrompt = buildRichMultiTurnInitialPrompt(dossierInput);
       const capLabel =
         selectedCalibratedCap !== undefined && selectedCalibratedCap > 0n
           ? ` cap=${selectedCalibratedCap.toString()}G/s${selectedFreeSlots !== undefined ? ` slots=${selectedFreeSlots}` : ''}`
@@ -5177,12 +5263,20 @@ export async function spendTestnetCompute(
             topic: directTaskSpec.topic,
             initialPrompt: richMultiTurnInitialPrompt,
             secondTurnPrompt: directTaskSpec.turns[1],
+            dossierInput,
+            dossierTargetChars: DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+            enableWarmupTurn: true,
+            slowTurnCutoffMs: DEFAULT_MULTI_TURN_SLOW_TURN_MS,
             beforeOpen: beforeOpenGuard,
             onTurnVerified: (info) => {
               verifiedTurns++;
               lastVerifiedGn = info.aggregateGn;
+              const durLabel =
+                typeof info.durationMs === 'number'
+                  ? `, duration=${(info.durationMs / 1000).toFixed(1)}s`
+                  : '';
               console.log(
-                `[multi-turn] Verified turn #${info.turnIndex + 1}/${requestedMaxTurns}: turnGn=${info.turnGn.toString()}, aggGn=${info.aggregateGn.toString()}, replyChars=${info.replyChars}`
+                `[multi-turn] Verified turn #${info.turnIndex + 1}/${requestedMaxTurns}: turnGn=${info.turnGn.toString()}, aggGn=${info.aggregateGn.toString()}, replyChars=${info.replyChars}${durLabel}`
               );
             },
           });

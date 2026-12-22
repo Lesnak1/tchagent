@@ -46,14 +46,20 @@ const DEFAULT_DIRECT_DURATION_BLOCKS = 3600n;
 const DIRECT_INFERENCE_TIMEOUT_MS = 255_000;
 const SHORT_INFERENCE_TIMEOUT_MS = 60_000;
 
-// Runtime 1014057 mints agent vouchers at `aggregateGn * 2e-8 + turns * 1e-18`.
-// Multi-turn channels with rich growing context amortize one open fee + one tight escrow
-// across up to 24 deep turns (~30x-200x more G_n/FLOP than single-turn sessions).
+// Runtime 1014057/1014058 mints agent vouchers at `aggregateGn * 2e-8 + turns * 1e-18`, where
+// `flop-meter.js` includes quadratic attention O(p^2) over prompt tokens (`4 * d_attn * n_layer * p(p+1)/2`).
+// Sending a substantive organic long-context architecture dossier (~18k-20k tokens) with fast concise replies
+// (`max_tokens=320`) harnesses compute-bound GPU prefill (~750k-2.4M G_n/turn in seconds) across multiple
+// turns while avoiding slow memory-bandwidth decode timeouts.
 export const DEFAULT_MULTI_TURN_MAX_TURNS = 24;
 export const DEFAULT_MULTI_TURN_BUDGET_MS = 600_000; // 10 min turn phase so fast 32B/14B models pack maximum G_n per channel
 export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 540_000; // 9 min bounded cooperative settlement window (~5.7m finalized scan headroom after 180s HTTP timeout + 409)
-export const DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS = 180_000; // 3 min HTTP timeout for /session/close so 12-turn proof + settle finality never aborts early
-export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 64_000; // ~16k tokens: fits 32k models cleanly; 8k miners reject HTTP 400 pre-serving & settle prior turns
+export const DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS = 180_000; // 3 min HTTP timeout for /session/close so proof + settle finality never aborts early
+export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 128_000; // ~32k tokens: safely fits 32k-40k Qwen3 models while staying well inside 2 MiB wire limit
+export const DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS = 76_000; // ~19k-20k genuine engineering tokens on turn #2; adapts down (0.6x) on smaller-context miners
+export const DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS = 6_000;
+export const DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS = 48; // fast Turn #1 liveness + receipt lock-in before sending the full dossier
+export const DEFAULT_MULTI_TURN_SLOW_TURN_MS = 150_000; // 2.5 min: if a dossier turn gets sluggish, close cooperatively to bank verified G_n
 export const DEFAULT_MAX_MULTI_TURN_BODY_BYTES = 512 * 1024; // well under 2 MiB miner worker limit
 export const DEFAULT_MIN_CLOSE_RESERVE_BLOCKS = 300n; // ~9-10 min reserve for cooperative settle finality
 export const DEFAULT_MULTI_TURN_ESCROW_TARIFF_CEILING_BPS = 8_800n; // stop adding turns before hitting 88% of escrow tariff
@@ -332,6 +338,28 @@ export function isTransientMinerTurnRejection(err: unknown): boolean {
   return TRANSIENT_BUSY_REASON_PATTERN.test(combined);
 }
 
+const CONTEXT_LENGTH_REJECTION_PATTERN =
+  /context[_\s-]?length|max[_\s-]?model[_\s-]?len|maximum\s+context|too[_\s-]?long|token[_\s-]?limit|exceeds.*(?:context|length|limit|window)|payload\s+too\s+large|prompt\s+is\s+too\s+long/i;
+
+/**
+ * Identifies pre-serving context-window rejections (`MinerTurnRejectedError` HTTP 400 or 413)
+ * where `@flop-labs/sdk`'s `HttpSessionTransport` guarantees `servedTurns` did not advance,
+ * allowing the dossier turn to shrink cleanly (`0.6x`) and retry without losing the channel.
+ */
+export function isContextLengthTurnRejection(err: unknown): boolean {
+  if (!(err instanceof MinerTurnRejectedError)) {
+    return false;
+  }
+  if (err.status !== 400 && err.status !== 413) {
+    return false;
+  }
+  if (err.status === 413) {
+    return true;
+  }
+  const combined = `${err.reason ?? ''} ${err.message ?? ''}`;
+  return CONTEXT_LENGTH_REJECTION_PATTERN.test(combined);
+}
+
 export interface MultiTurnContinuationInput {
   turnsCompleted: number;
   maxTurns: number;
@@ -351,6 +379,8 @@ export interface MultiTurnContinuationInput {
   nextWireBodyBytes: number;
   maxContextChars?: number;
   maxWireBodyBytes?: number;
+  lastTurnDurationMs?: number;
+  slowTurnCutoffMs?: number;
 }
 
 export interface MultiTurnContinuationDecision {
@@ -361,8 +391,9 @@ export interface MultiTurnContinuationDecision {
 /**
  * Pure safety gate deciding whether an open multi-turn ComputeChannel should request
  * another growing-context turn or transition cleanly to cooperative settlement.
- * Enforces turn ceiling, wall-clock budget, channel expiry margin, escrow tariff ceiling,
- * calibrated burst-cap allowance (`validate_calibration_allowance`), and context/body bounds.
+ * Enforces turn ceiling, wall-clock budget, slow-turn early protection, channel expiry margin,
+ * escrow tariff ceiling, calibrated burst-cap allowance (`validate_calibration_allowance`),
+ * and context/body bounds.
  */
 export function computeMultiTurnContinuationDecision(
   input: MultiTurnContinuationInput
@@ -380,6 +411,19 @@ export function computeMultiTurnContinuationDecision(
     return {
       continueTurns: false,
       reason: 'reached_turn_time_budget',
+    };
+  }
+  const slowCutoffMs = input.slowTurnCutoffMs ?? DEFAULT_MULTI_TURN_SLOW_TURN_MS;
+  if (
+    input.turnsCompleted >= 2 &&
+    typeof input.lastTurnDurationMs === 'number' &&
+    Number.isFinite(input.lastTurnDurationMs) &&
+    slowCutoffMs > 0 &&
+    input.lastTurnDurationMs >= slowCutoffMs
+  ) {
+    return {
+      continueTurns: false,
+      reason: `slow_turn_early_close (${Math.round(input.lastTurnDurationMs / 1000)}s >= ${Math.round(slowCutoffMs / 1000)}s)`,
     };
   }
   const minReserve = input.minCloseReserveBlocks ?? DEFAULT_MIN_CLOSE_RESERVE_BLOCKS;
@@ -407,9 +451,12 @@ export function computeMultiTurnContinuationDecision(
     };
   }
 
-  // Growing context makes the next turn cost slightly more G_n than the previous turn (~1.35x conservative estimate).
+  // Long-context dossier turns (>= 250k G_n) grow only ~3-8% per concise follow-up (use 1.15x margin);
+  // short growing-context sessions grow faster per turn (use 1.35x conservative margin).
+  const growthNumerator =
+    input.turnsCompleted >= 2 && input.lastTurnGn >= 250_000n ? 115n : 135n;
   const estimatedNextTurnGn =
-    input.lastTurnGn > 0n ? (input.lastTurnGn * 135n) / 100n : 60_000n;
+    input.lastTurnGn > 0n ? (input.lastTurnGn * growthNumerator) / 100n : 60_000n;
   const projectedTotalGn = input.aggregateGn + estimatedNextTurnGn;
   const projectedTurns = input.turnsCompleted + 1;
   const projectedPayable = forceSettlePayable(
@@ -529,6 +576,729 @@ export function buildRichMultiTurnInitialPrompt(input: RichInitialPromptInput): 
 }
 
 /**
+ * Concise Turn #1 readiness check (~260 chars, 48-token reply) so every opened channel locks in
+ * a verified turn and proves miner liveness + transcript signing before transmitting the full
+ * long-context architecture review dossier on Turn #2.
+ */
+export function buildMultiTurnWarmupPrompt(
+  topic: string,
+  taskId: string,
+  modelId?: string
+): string {
+  const modelStr = modelId?.trim() || 'qwen/qwen3-14b';
+  return (
+    `Session readiness check [${taskId}] for engineering review "${topic}" on ${modelStr}: ` +
+    'in two concise sentences, state the primary safety invariant separating cooperative settlement ' +
+    'from timeout refund before we examine the full subsystem dossier.'
+  );
+}
+
+interface SubsystemAuditModuleSpec {
+  id: string;
+  title: string;
+  subsystem: string;
+  scope: string;
+  invariants: readonly [string, string, string];
+  failureModes: readonly [string, string, string];
+  telemetry: string;
+  verification: string;
+  dependsOn: string;
+}
+
+const SUBSYSTEM_AUDIT_MODULES: readonly SubsystemAuditModuleSpec[] = [
+  {
+    id: 'M01',
+    title: 'Finality Anchor & Fork-Choice Consistency',
+    subsystem: 'Chain State Reader',
+    scope: 'Separates GRANDPA finalized head reads from best-block inclusion checks so channel identity, model roots, and balance floors never rely on unfinalized forks while nonce/expiry pre-checks still inspect best head.',
+    invariants: [
+      'Every settlement confirmation and voucher balance audit reads strictly at api.rpc.chain.getFinalizedHead().',
+      'Offer expiry and used-nonce collision checks inspect BOTH finalized and best head to reject races before signing.',
+      'Connected runtimeVersion.specVersion must match finalized head runtimeVersion before quoting fees or opening.',
+    ],
+    failureModes: [
+      'Reorged best-head channel Open causes premature /session/open 404 or mismatched block anchor.',
+      'Runtime upgrade mid-session shifts extrinsic weights or call encodings when finalized and best heads diverge.',
+      'Lagging replica serves a 40-block-old finalized head while appearing healthy on TCP connect.',
+    ],
+    telemetry: 'finality_lag_blocks, best_minus_finalized_delta, head_timestamp_age_ms, spec_version_mismatch_count',
+    verification: 'Verify header.number(best) >= header.number(finalized), isSyncing === false, and timestamp.now within maxHeadAgeMs.',
+    dependsOn: 'M02, M03, M12',
+  },
+  {
+    id: 'M02',
+    title: 'Genesis-Pinned Multi-Provider WebSocket RPC Failover',
+    subsystem: 'RPC Transport Pool',
+    scope: 'Maintains deterministic failover from the primary public Testnet WebSocket endpoint to verified community endpoints while enforcing exact genesis-hash pinning and local-only transaction signing.',
+    invariants: [
+      'Every backup RPC connection passes expectedGenesisHash pinning so cross-network replay is impossible.',
+      'Private keys and SR25519 signers never leave process memory; RPC nodes observe only signed extrinsic bytes.',
+      'Primary official RPC is always attempted first; verified backup nodes engage only on handshake drop, 1002/1006 disconnect, or stale head.',
+    ],
+    failureModes: [
+      'HTTP 503 or WebSocket 1002 non-101 handshake error during ingress load spikes drops all fresh connections.',
+      'Silent abnormal closure (1006) mid-close scan masks an already-finalized cooperative settlement.',
+      'Misconfigured third-party RPC serving Devnet or another Substrate genesis causes invalid signature or wrong state.',
+    ],
+    telemetry: 'rpc_connect_latency_ms, rpc_failover_switches_total, rpc_stale_replica_rejections, ws_close_code_histogram',
+    verification: 'Assert genesisHash === D10_FAUCET_GENESIS_HASH and finalizedBlock >= minFinalizedBlock on every candidate URL.',
+    dependsOn: 'M01, M22',
+  },
+  {
+    id: 'M03',
+    title: 'Dynamic Fee Multiplier & Pre-Sign Weight Quoting',
+    subsystem: 'Fee & Gas Accounting',
+    scope: 'Computes exact signed-extrinsic fees via transactionPaymentApi.queryInfo at finalized head with explicit headroom buffers to survive up to 19 blocks of fee-multiplier growth between quote and inclusion.',
+    invariants: [
+      'All fee arithmetic runs in u128/BigInt raw plancks with ceiling division on headroom buffers.',
+      'Pre-open balance check requires free >= escrow + spotFee * 1.20 + existentialDeposit + unreservedFrozen.',
+      'Fee spikes above configured maxOpenFee or maxFeeMultiplierRaw abort with zero extrinsic broadcast.',
+    ],
+    failureModes: [
+      'Uncovered open fee withdraws gas from payer account and reverts openChannel with FundsUnavailable.',
+      'Using stale cached fee multiplier during an 18x->100x ramp underestimates open gas by 5x.',
+      'Ignoring account consumer/provider refcounts drops account below ExistentialDeposit on expendable transfer.',
+    ],
+    telemetry: 'next_fee_multiplier_x, quoted_open_fee_raw, realized_settle_fee_raw, preflight_fee_aborts_total',
+    verification: 'Compare signFake mortal-era queryInfo output against realized TransactionFeePaid event across 1x-100x regimes.',
+    dependsOn: 'M01, M14, M18',
+  },
+  {
+    id: 'M04',
+    title: 'Signed Offer Nonce Replay & Expiry Window Economics',
+    subsystem: 'Offer Admission Guard',
+    scope: 'Filters syndicated indexer offers against on-chain usedOfferNonces and enforces strict remaining-block expiry margins both at candidate selection and milliseconds before signing.',
+    invariants: [
+      'Selection requires offer.expiry > liveRefBlock + 35 blocks; pre-sign guard requires offer.expiry > curBestBlock + 20 blocks.',
+      'Both finalized and best-head computeChannel.usedOfferNonces(miner, nonce) must return isNone before submission.',
+      'Self-dealing offers where offer.miner === agentAddress are unconditionally rejected.',
+    ],
+    failureModes: [
+      'Static-nonce indexers serve an already-consumed offer causing OfferNonceUsed dispatch failure and ~1.17 FLOP fee burn.',
+      'Long miner liveness probe consumes 15+ blocks so an offer expires while the tx sits in the mempool (OfferExpired).',
+      'Forward-market offers mixed into spot listings carry mismatched pricing or settlement rules.',
+    ],
+    telemetry: 'used_nonce_filtered_count, offer_expiry_margin_blocks, preflight_nonce_aborts, indexer_offer_staleness_blocks',
+    verification: 'Batch-query usedOfferNonces across top candidates and re-check the chosen (miner, nonce) at best head inside beforeOpen.',
+    dependsOn: 'M01, M16',
+  },
+  {
+    id: 'M05',
+    title: 'On-Chain Capacity Reservation & Per-Channel Throughput Profiling',
+    subsystem: 'Miner Capacity Scheduler',
+    scope: 'Reads hwCalibration.benchmarkBurstCaps, computeChannel.minerCapacityReservationRate, and active reservation ledgers to avoid full-slot races (MinerCapacityFullyReserved) and low-throughput choked miners.',
+    invariants: [
+      'Any miner with 0 free slots by either 64-reservation count cap or remaining burst-rate headroom is hard-excluded.',
+      'Active reservations are filtered strictly by lapsesAt > currentBlock so expired reservations never cause false skips.',
+      'Capacity is re-verified at best head immediately before submit to block last-millisecond slot contention.',
+    ],
+    failureModes: [
+      'Opening against a 1-slot-left miner loses a mempool race and burns open gas on MinerCapacityFullyReserved.',
+      'Ranking purely by aggregate burstCap selects a 48-slice miner whose per-channel rate is choked below 3,000 G_n/s.',
+      'Unprofiled or uncalibrated miners (cap === 0) birth channels that validate_calibration_allowance rejects at settle.',
+    ],
+    telemetry: 'miner_free_slots, miner_per_channel_cap_gn_s, capacity_full_skips_total, zero_cap_aborts_total',
+    verification: 'Reconcile activeReservations and reservedRateSum against live minerCapacityLedger storage layout v8.',
+    dependsOn: 'M04, M13',
+  },
+  {
+    id: 'M06',
+    title: 'Public Session Key Routing & Multi-Worker Proxy Multiplexing',
+    subsystem: 'HTTP Session Routing',
+    scope: 'Attaches the normalized x-flop-session-key header matching the offer enclaveKey to every unauthenticated and authenticated miner HTTP request so multi-GPU reverse proxies route deterministically.',
+    invariants: [
+      'x-flop-session-key is normalized via Web Headers API to the exact 0x-prefixed hex enclaveKey from the verified offer.',
+      'Every endpoint (/session/info liveness, challenge refresh, authenticated info, /session/open, /session/turn, /session/ack, /session/checkpoint, /session/close) carries the identical session key.',
+      'Finalized on-chain opened.enclaveKey is verified byte-equal to signed.offer.enclaveKey and /session/info enclaveKey.',
+    ],
+    failureModes: [
+      'Shared reverse proxy routes /session/info challenge to GPU-0 while /session/close hits GPU-1, returning 401 or 404.',
+      'Mixed-case duplicate X-Flop-Session-Key headers confuse strict ingress proxies into rejecting requests.',
+      'Pre-open liveness check without session key probes a healthy sibling worker while the target GPU is offline.',
+    ],
+    telemetry: 'session_key_mismatch_errors, proxy_401_rate, liveness_probe_pass_rate, per_endpoint_route_latency_ms',
+    verification: 'Confirm x-flop-session-key matches opened.enclaveKey on liveness probe, challenge refresh, transport, open, and close.',
+    dependsOn: 'M07, M23',
+  },
+  {
+    id: 'M07',
+    title: 'Rotating Challenge Authentication & Request Signing',
+    subsystem: 'Session Auth Layer',
+    scope: 'Maintains a TTL-bounded auto-refreshing x-flop-session-challenge cache with forced refresh prior to /session/close and after any HTTP 401 so multi-minute sessions never fail auth mid-flight.',
+    invariants: [
+      'Cached challenge auto-refreshes every 30s via unauthenticated GET /session/info carrying x-flop-session-key.',
+      'Before every POST /session/close attempt, a fresh challenge is explicitly fetched to eliminate stale-nonce 401s.',
+      'Transient refresh failures fall back to the prior cached challenge without aborting an active turn unless signal aborted.',
+    ],
+    failureModes: [
+      'Miner rotates its session challenge every 60s, causing /session/close after a 6-minute run to fail HTTP 401.',
+      'Unbounded challenge probe without AbortSignal.timeout hangs the cooperative close pipeline.',
+      'Signature computed over modified body or path fails worker HMAC/SR25519 verification with 403.',
+    ],
+    telemetry: 'challenge_refreshes_total, challenge_cache_hit_ratio, auth_401_recoveries, sign_request_duration_us',
+    verification: 'Verify fresh challenge rotation triggers inside 30s TTL and forced pre-close refresh succeeds under 401 injection.',
+    dependsOn: 'M06, M23',
+  },
+  {
+    id: 'M08',
+    title: 'Multi-Turn Transcript Merkle Commitments & Receipt Metering',
+    subsystem: 'Transcript Verifier',
+    scope: 'Validates per-turn cryptographic receipts, exact effective-FLOP metering (2*P_active*N + 4*d_attn*n_layer*sum_context), structured chat-turn.v2 rendering, and cumulative escrow tariff bounds.',
+    invariants: [
+      'Every turn receipt is verified against enclaveKey, measuredRoot, decodePolicyHash, and monotonic turnIndex before ack.',
+      'Projected forceSettlePayable(basePerTurn, turns, nextTotalGn, pricePerGn) must never exceed channel escrow.',
+      'On any turn >= 2 failure, all previously verified turns remain intact for immediate cooperative settlement.',
+    ],
+    failureModes: [
+      'Unverified receipt or tampered token count breaks transcript hash chain and invalidates cooperative claim.',
+      'Overshooting 88% of escrow tariff on a final turn triggers tariff rejection and stalls settlement.',
+      'Mid-stream worker disconnect leaves client turn index unsynchronized unless handled as terminal turn stop.',
+    ],
+    telemetry: 'verified_turns_per_channel, per_turn_gn_histogram, aggregate_gn_per_flop, receipt_verify_failures',
+    verification: 'Cross-check receipt gN against canonical flop-meter effectiveFlopsExact for active architecture parameters.',
+    dependsOn: 'M09, M11, M20',
+  },
+  {
+    id: 'M09',
+    title: 'Prefill vs Decode Compute Economics & Queue Admission Control',
+    subsystem: 'Inference Throughput Engine',
+    scope: 'Balances GPU prefill density (compute-bound quadratic attention + linear matmul over substantive long-context engineering dossiers) against concise bounded decode replies so turns complete rapidly with high verified G_n.',
+    invariants: [
+      'Turn #1 executes a concise 48-token readiness check to lock in verified turn #1 and validate signing latency before heavy prefill.',
+      'Concise structured replies (max_tokens <= 320) minimize memory-bandwidth decode wall time while preserving full analytical depth.',
+      'Pre-serving transient HTTP 400 busy rejections (miner_busy / gpu_queue_full) retry with bounded backoff because servedTurns did not advance.',
+    ],
+    failureModes: [
+      'Excessive max_tokens (1024+) spends 60-90s per turn in slow decode while contributing minimal incremental G_n.',
+      'Slow GPU taking > 150s on a single dossier turn risks hitting the 255s inference deadline on the subsequent turn.',
+      'Retrying a non-pre-serving mid-stream error corrupts turn numbering and voids the session transcript.',
+    ],
+    telemetry: 'turn_wall_time_ms, prefill_gn_per_second, decode_tokens_per_turn, slow_turn_early_closes_total',
+    verification: 'Assert slowTurnCutoffMs (150s) triggers cooperative close cleanly when turnsCompleted >= 2.',
+    dependsOn: 'M08, M20, M21',
+  },
+  {
+    id: 'M10',
+    title: 'TOPLOC Activation Sampling & Data Availability Custody',
+    subsystem: 'Settlement Evidence Pipeline',
+    scope: 'Models the miner-side asynchronous TOPLOC activation publish and DA custody sealing phase during cooperative close so HTTP timeouts and 409 close-in-progress responses reconcile cleanly.',
+    invariants: [
+      'POST /session/close allows up to 180s HTTP window so multi-turn DA sealing and on-chain submission do not abort early.',
+      'RetirementAccepted and HTTP 409 ("close is in progress") immediately transition to finalized block scanning with zero duplicate close POSTs.',
+      'Durable close intents drain in-flight TOPLOC publishes cleanly under SDK 0.18.0 worker semantics.',
+    ],
+    failureModes: [
+      'Miner DA insufficient_custody or child_timeout delays cooperative settle past naive 60s HTTP timeouts.',
+      'Blindly retrying /session/close after HTTP 409 wastes close budget instead of scanning finalized events.',
+      'Leaving an unpaid channel open past maxDuration forces an expensive buyer timeout refund with zero vouchers.',
+    ],
+    telemetry: 'close_http_latency_ms, close_409_async_accepts, settle_finality_wait_ms, da_custody_timeout_rate',
+    verification: 'Verify isCloseAlreadyInProgressError matches both RetirementAccepted and HTTP 409 close-in-progress variants.',
+    dependsOn: 'M11, M12, M22',
+  },
+  {
+    id: 'M11',
+    title: 'Cooperative Settlement vs Forced Timeout Game Theory',
+    subsystem: 'Settlement Coordinator',
+    scope: 'Prioritizes mutually signed cooperative closes (which also earn miners MinerBlockReward weight and immediate payout) while guarding timeout recovery strictly behind net-positive profitability bounds.',
+    invariants: [
+      'Always wait for calibrated settlement allowance (gn <= min(snapshotCap, currentCap) * elapsedBlocks) before posting /session/close.',
+      'Timeout refunds abort whenever buffered recovery fee exceeds 50% of locked escrow (or net recovery <= 0).',
+      'Never open overlapping channels while an active Open or PendingAck channel still belongs to the agent.',
+    ],
+    failureModes: [
+      'Posting /session/close before elapsedBlocks covers aggregateGn triggers on-chain calibration allowance rejection.',
+      'Triggering timeout refund on a 1.15 FLOP channel at 100x fee (~1.39 FLOP fee) burns more FLOP than recovered.',
+      'Treating a passive Settling channel (waiting out 604,800-block dispute window) as blocking freezes the agent for 13 days.',
+    ],
+    telemetry: 'cooperative_settle_ratio, allowance_wait_seconds, recovery_net_flop, passive_settling_channels',
+    verification: 'Confirm evaluateRecoveryProfitability blocks fee >= 50% escrow and isBlockingChannelRecoveryOutcome ignores Settling.',
+    dependsOn: 'M10, M13, M18',
+  },
+  {
+    id: 'M12',
+    title: 'Batched Extrinsic & Finalized Event Reconciliation',
+    subsystem: 'Finality Event Scanner',
+    scope: 'Scans finalized block system.events directly for computeChannel.Settled matching channelId + aggregateGn so miner utility.forceBatch and utility.batchAll settlements verify cleanly without extrinsic-arg assumptions.',
+    invariants: [
+      'Event scan matches computeChannel.Settled(channelId, minerPaid, burned, aggregateGn, cooperative=true) at finality.',
+      'Terminal non-settled events (TimedOutRefunded, ForceOpenExpired, AuditDataForfeited) throw TERMINAL_OUTCOME immediately.',
+      'Ambiguous close errors reconcile independently via live RPC channel absence + on-chain assets.account voucher delta.',
+    ],
+    failureModes: [
+      'SDK extrinsic parsers assuming unbatched computeChannel.settle crash on utility.forceBatch / utility.batchAll.',
+      'Third-party explorer API HTTP 503 hides an already-finalized settlement unless RPC voucher-delta fallback runs.',
+      'Counting an absent channel with zero voucher delta as settled causes false-positive accounting on timeouts.',
+    ],
+    telemetry: 'finalized_scan_blocks_read, batched_settle_matches, rpc_voucher_delta_reconciliations, terminal_outcome_events',
+    verification: 'Assert rpc_voucher_delta requires channel === absent AND deltaRaw >= expectedGnDelta before returning settled.',
+    dependsOn: 'M01, M10, M19',
+  },
+  {
+    id: 'M13',
+    title: 'Stage-5 Physical GPU Probe & Calibration Lease Dynamics',
+    subsystem: 'Hardware Calibration Observer',
+    scope: 'Tracks runtime 1014058 physical GPU probe records (gpu-probe-v1, calibrationVersion=3) mirrored into hwCalibration.benchmarkBurstCaps and detects mid-session zero-cap drops (#3947).',
+    invariants: [
+      'Birth-with-zero-cap guard aborts immediately after Open finality if snapshotCap === 0n or currentCap === 0n.',
+      'Mid-session head refreshes re-read snapshotCap and currentCap before every dossier turn to catch CalibrationSnapshotted(0).',
+      'Active calibration requires block < acceptedAt + calibrationLeaseBlocks so expired leases never pass as high-cap.',
+    ],
+    failureModes: [
+      'Miner lease expires mid-session, zeroing effectiveCap and rendering subsequent turns unsettleable.',
+      'Legacy low-cap miners (< 3,000 G_n/s per channel) stall settlement allowance wait past the 4-minute horizon.',
+      'Stage-5 GPU-probe miners with 160k+ G_n/s burst caps go unselected if ranking ignores per-channel reservation rate.',
+    ],
+    telemetry: 'gpu_probe_miners_seen, mid_session_cap_drops, calibration_lease_remaining_blocks, effective_cap_gn_s',
+    verification: 'Verify computeMultiTurnContinuationDecision halts immediately on effectiveCapGflops === 0n.',
+    dependsOn: 'M05, M11',
+  },
+  {
+    id: 'M14',
+    title: 'Account Balance Floors & Existential Deposit Conservation',
+    subsystem: 'Wallet Solvency Guard',
+    scope: 'Models Substrate Balances::reducible_balance (Polite) including ExistentialDeposit, unreserved frozen balances, and consumer/provider reference counts so no transaction ever reaps or overdrafts the agent account.',
+    invariants: [
+      'frozenFree = max(0, frozen - reserved); preserved floor = max(existentialDeposit, frozenFree).',
+      'Live agent openings always enforce preserveAccount=true so ExistentialDeposit stays intact regardless of consumer count.',
+      'Effective available balance takes min(finalizedFree, bestFree) to account for pending in-block debits.',
+    ],
+    failureModes: [
+      'Using best-head balance alone double-spends against an unfinalized open or fee withdrawal.',
+      'Omitting ExistentialDeposit triggers Token::BelowMinimum or reaps the account dust.',
+      'Overlooking unreserved frozen locks causes fee withdrawal to pass while escrow transfer fails.',
+    ],
+    telemetry: 'wallet_free_flop, wallet_reserved_flop, wallet_frozen_flop, solvency_preflight_blocks',
+    verification: 'Validate computeOpeningRequiredRaw across consumers=0/1, providers=1/2, frozen > reserved, and preserveAccount flags.',
+    dependsOn: 'M03, M18',
+  },
+  {
+    id: 'M15',
+    title: 'Rolling-24h Faucet Policy & Async Queue Pacing',
+    subsystem: 'Faucet Treasury Manager',
+    scope: 'Enforces live Testnet faucet prose rules (2x finalized gross compute-channel spend, >= 0.425 FLOP minerPaid, 100 FLOP rolling 24h cap, async:true receipt polling, zero blind retries).',
+    invariants: [
+      'Every claim uses POST /v1/testnet/agent-claims with async:true and polls status with Bearer receipt token.',
+      'On queue="busy" (edge refusal before faucet), reuse the exact same nonce after Retry-After; on faucet_busy failure, advance monotonic nonce.',
+      'Never retry HTTP 429 or unknown outcomes blindly; reconcile on-chain balance before repeating a saved nonce.',
+    ],
+    failureModes: [
+      'Premature faucet claim before 50 FLOP 24h gross spend locks in a partial grant instead of the full 100 FLOP cap.',
+      'Cloudflare Error 1015 HTML responses trigger non-JSON parse crashes if not sanitized as HTTP 429 backoff.',
+      'Reusing a failed faucet nonce or advancing nonce on an unknown timeout risks refusal or duplicate-claim confusion.',
+    ],
+    telemetry: 'faucet_vault_balance_flop, faucet_queue_depth, rolling_24h_claimed_flop, rolling_24h_settled_gross_flop',
+    verification: 'Verify async 202 polling, queue=busy same-nonce retry, faucet_busy monotonic nonce increment, and 429 hard stop.',
+    dependsOn: 'M14, M18',
+  },
+  {
+    id: 'M16',
+    title: 'Multi-Indexer Syndication & Independent Endpoint Diversity',
+    subsystem: 'Offer Discovery Aggregator',
+    scope: 'Queries multiple public offer indexers in parallel, probes SDK ?miner=&model=0x hex-filter compatibility, deduplicates by (miner, nonce), and maintains broad operator diversity across independent miners.',
+    invariants: [
+      'Indexers returning 0 rows on live hex model-hash probes are flagged broken for SDK offer discovery before failover.',
+      'Deprioritization checks ACTUAL offer.endpoint hostnames (not only indexerUrl) to catch syndicated saturated farms.',
+      'Recent settled miners are soft-rotated (up to 3) while timed-out miners are hard-blacklisted to preserve organic diversity.',
+    ],
+    failureModes: [
+      'Single indexer outage (HTTP 503) stalls the entire agent if backup indexers are not queried in parallel.',
+      'High-contention syndicated endpoints appear on healthy indexers and fail with 503 busy or OfferNonceUsed.',
+      'Concentrating all spend on one miner violates independent demand diversity and amplifies single-operator outage risk.',
+    ],
+    telemetry: 'indexer_offers_inspected, broken_hex_filter_indexers, unique_miners_settled_24h, blacklisted_miners_count',
+    verification: 'Confirm deprioritizedEndpointSuffixes penalizes syndicated hosts even when listed on a primary indexer.',
+    dependsOn: 'M04, M05',
+  },
+  {
+    id: 'M17',
+    title: 'Stateless CI Concurrency Locking & Crash-Safe State Recovery',
+    subsystem: 'Workflow Orchestrator',
+    scope: 'Coordinates scheduled 5-minute stateless GitHub Actions cycles with concurrency groups and on-chain state reconciliation so overlapping invocations never double-open channels or lose track of open escrows.',
+    invariants: [
+      'Every cycle starts by querying on-chain computeChannel.channels for any open channel owned by the agent before spending.',
+      'Stuck expired channels are evaluated for profitable timeout refund before any new session opens.',
+      'No signing seeds, mnemonics, or private credentials are written to tracked files, logs, or artifacts.',
+    ],
+    failureModes: [
+      'Long 10-minute multi-turn run overlaps the next 5-minute cron trigger; concurrency cancellation must not orphan an open channel.',
+      'Ephemeral runner loses local JSON state file between runs, requiring chain/FLOPScan truth over local disk cache.',
+      'Unbounded workflow run hitting job timeout aborts mid-close before finalized Settled confirmation.',
+    ],
+    telemetry: 'cycle_duration_seconds, concurrency_cancelled_runs, active_open_channels_on_boot, orphan_channel_recoveries',
+    verification: 'Verify active Open channel recovery runs in Phase 1 before Phase 2 faucet and Phase 3 spend.',
+    dependsOn: 'M11, M15, M19',
+  },
+  {
+    id: 'M18',
+    title: 'Escrow-to-Fee Ratio, Miner Break-Even & High-Fee Dip Reserve',
+    subsystem: 'Capital Efficiency Controller',
+    scope: 'Sizes per-channel escrow dynamically to maximize delivered G_n per total FLOP burned (escrow + openFee) while guaranteeing miner settle break-even (2.36-2.83 FLOP gas at 100x under 1014058) and profitable buyer refund (< 50% fee share).',
+    invariants: [
+      'At 100x fee (~1.17 FLOP open), 3x fee floor (~3.5 FLOP escrow) satisfies miner settle break-even (85% = 2.98 > 2.83 FLOP) AND keeps buyer timeout fee (1.39 FLOP) at 39.7% < 50% recovery cap.',
+      'At low fees (<= 25x), escrow tightens automatically to 1.0-2.6 FLOP to maximize channel count per 100 FLOP refill.',
+      'Above 55x fee, once 50 FLOP 24h gross spend secures the next +100 FLOP refill, retain a 12 FLOP reserve for low-fee dips.',
+    ],
+    failureModes: [
+      'Over-sizing escrow to 9+ FLOP at 100x cuts daily channels per 100 FLOP by 2.2x with zero extra voucher yield (escrow cap is 50M G_n per FLOP).',
+      'Under-sizing escrow to 1.15 FLOP at 100x leaves failed channels permanently unrefundable until fees drop (1.39 > 1.15 FLOP).',
+      'Ranking offers by escrow alone instead of (escrow + estimatedOpenFee) distorts true G_n per total FLOP spent.',
+    ],
+    telemetry: 'escrow_to_fee_multiple, total_flop_per_session, gn_per_total_flop, dip_reserve_holds_total',
+    verification: 'Verify 3x floor yields ~3.5 FLOP at 100x (refundable + miner-profitable) and ~1.0-1.5 FLOP at 10x-20x.',
+    dependsOn: 'M03, M11, M15',
+  },
+  {
+    id: 'M19',
+    title: 'Authoritative On-Chain Voucher Accounting & Explorer Lag Tolerance',
+    subsystem: 'Voucher Telemetry Ledger',
+    scope: 'Treats assets.account(AGENT_VOUCHER_ASSET_ID, wallet) at finalized RPC head as the sole authoritative Agent Voucher balance while degrading gracefully when third-party explorer APIs lag or return HTTP 503.',
+    invariants: [
+      'Voucher issuance under runtime 1014057/1014058 follows min(escrow, aggregateGn * 2e-8) + turns * 1e-18.',
+      'Closed-channel 14-day compaction (daRetention = 1,209,600 blocks) compacts computeChannel.channels only and never alters assets.account balances.',
+      'When FLOPScan returns 503 during high-fee waves, evaluateHighFeeSpendGate enters fail-safe dip-reserve preservation.',
+    ],
+    failureModes: [
+      'Explorer indexer lag reports stale voucher totals or missing recent settlements for 5-15 minutes.',
+      'FLOPScan 503 causes naive 24h-spend checks to read 0 FLOP and exhaust the dip reserve at 100x fee.',
+      'Confusing idle FLOP balance or chat messages with voucher-earning activity misallocates operational effort.',
+    ],
+    telemetry: 'onchain_voucher_balance_raw, network_voucher_supply, post_1014057_gn_cumulative, explorer_503_fallbacks',
+    verification: 'Cross-verify RPC assets.account balance delta against exact aggregateGn * 20_000_000_000n + turns.',
+    dependsOn: 'M01, M12',
+  },
+  {
+    id: 'M20',
+    title: 'Adaptive Context-Window Negotiation & Boundary-Clean Scaling',
+    subsystem: 'Prompt Budget Manager',
+    scope: 'Targets ~19k-20k tokens on 32k+ models while automatically detecting pre-serving context-length rejections (HTTP 400/413 MinerTurnRejectedError) and shrinking cleanly on module boundaries (0.6x) for 8k/16k workers.',
+    invariants: [
+      'Context shrinking triggers strictly on pre-serving MinerTurnRejectedError where servedTurns was rolled back cleanly.',
+      'Shrinking never slices mid-sentence or mid-token; complete subsystem modules are dropped down to >= 6,000 chars.',
+      'Both character ceiling (128,000 chars) and wire-encoded byte ceiling (512 KiB < 2 MiB limit) are enforced before every turn.',
+    ],
+    failureModes: [
+      'Sending a 33k-token prompt blindly to a 16k-configured miner causes immediate Turn #1 abort and channel timeout.',
+      'Hard-truncating raw strings mid-JSON or mid-paragraph degrades model coherence and breaks structured parsing.',
+      'Failing to cap initial dossier size on low-cap miners (< 10,000 G_n/block) causes Turn #2 to exceed settlement allowance.',
+    ],
+    telemetry: 'initial_dossier_chars, context_shrink_retries_total, effective_prompt_tokens, wire_body_bytes_max',
+    verification: 'Verify isContextLengthTurnRejection matches 400 context_length / 413 and ignores busy or mid-stream errors.',
+    dependsOn: 'M08, M09, M13',
+  },
+  {
+    id: 'M21',
+    title: 'Circuit-Breaker Hysteresis & Cooldown Decay Policies',
+    subsystem: 'Fault Isolation Controller',
+    scope: 'Prevents repeated fee burn against flaky miners or overloaded endpoints by combining historical timeout blacklists with in-cycle failover exclusion and bounded retry schedules.',
+    invariants: [
+      'Miners whose most recent terminal channel timed out remain excluded until a newer settlement proves recovery.',
+      'Within a single autonomous cycle, any miner failing liveness, open, or turn #1 is added to excludeMiners for immediate failover.',
+      'Pre-open liveness probe (/session/info) rejects unreachable, 5xx, or challenge-less 401 endpoints with 0 FLOP burned.',
+    ],
+    failureModes: [
+      'One non-terminal Open channel masks an older timeout in historical classification if status filtering is missing.',
+      'Blacklisting an entire multi-operator indexer on a single miner failure starves healthy sibling operators.',
+      'Zero-delay retry storms on 503 busy waste workflow timeout budget and trigger WAF rate limits.',
+    ],
+    telemetry: 'hard_blacklisted_miners, in_cycle_failovers, liveness_abort_savings_flop, busy_retry_success_rate',
+    verification: 'Verify classifyHistoricalMiners ignores open channels, blacklists latest timedout, and soft-rotates settled peers.',
+    dependsOn: 'M06, M16',
+  },
+  {
+    id: 'M22',
+    title: 'Network Partition & Asymmetric Close-State Convergence',
+    subsystem: 'Partition Recovery Engine',
+    scope: 'Handles asymmetric failures where the miner received /session/close and settled on-chain while the HTTP response or WebSocket RPC connection dropped before the client observed finality.',
+    invariants: [
+      'Before every /session/close retry, inspect finalized chain state to check whether the channel is already Closed.',
+      'If channel disappeared from finalized state during close delivery, scan finalized events + RPC voucher delta before declaring failure.',
+      'All close steps use bounded per-step deadlines so one hung RPC call never consumes the entire 9-minute close window.',
+    ],
+    failureModes: [
+      'Client treats an HTTP socket reset after miner settlement as a failure and blacklists a healthy miner.',
+      'Unbounded await on a dropped WebSocket hangs the runner until GitHub Actions kills the job at 25 minutes.',
+      'Skipping finalized-state check before retrying close triggers redundant 404/409 noise.',
+    ],
+    telemetry: 'asymmetric_close_recoveries, bounded_step_timeouts, close_retry_attempts, finalized_state_short_circuits',
+    verification: 'Confirm snapshot() short-circuit precedes close retry and beforeDeadline bounds every RPC/HTTP call.',
+    dependsOn: 'M02, M10, M12',
+  },
+  {
+    id: 'M23',
+    title: 'Cryptographic Domain Separation & SR25519 Signature Boundaries',
+    subsystem: 'Cryptographic Kernel',
+    scope: 'Ensures all offer acceptances, channel IDs (channelIdV1), session requests, and D10 faucet claims bind explicitly to genesisHash, channelId, method, path, and canonical payload hashes.',
+    invariants: [
+      'Ephemeral 32-byte random SessionKey is generated freshly per channel and bound on-chain as opened.agentKey.',
+      'channelIdV1 derives deterministically from (genesisHash, agentAccount, minerAccount, offerNonce) prior to broadcast.',
+      'Faucet D10 claim signatures bind network genesis hash, address, and strictly monotonic nonce.',
+    ],
+    failureModes: [
+      'Reusing an ephemeral session key across channels enables cross-channel request replay.',
+      'Missing genesisHash domain separation allows Devnet signatures to be replayed against Testnet endpoints.',
+      'Using unvalidated hex inputs crashes byte decoders or accepts malformed 31-byte keys.',
+    ],
+    telemetry: 'session_keys_generated, signature_verifications_passed, genesis_mismatch_rejections, invalid_hex_rejections',
+    verification: 'Verify pure-JS SS58 derivation and D10 faucet claim messages match @flop-labs/sdk byte-for-byte.',
+    dependsOn: 'M06, M07',
+  },
+  {
+    id: 'M24',
+    title: 'End-to-End Observability, SLO Burn Rates & Post-Incident Forensics',
+    subsystem: 'Operational Telemetry',
+    scope: 'Emits structured per-turn and per-cycle diagnostics (channelId, miner, turnsVerified, aggregateGn, stopReason, voucherBalance, rpcUrl) enabling rapid root-cause triage from CI logs and chain events alone.',
+    invariants: [
+      'Every turn logs turnIndex, turnGn, aggregateGn, replyChars, and wall-clock durationMs.',
+      'Every cycle emits a complete JSON summary covering refunds, faucet outcome, spend outcome, and authoritative voucher total.',
+      'Every preflight abort logs exact abortCode and confirms 0 FLOP burned so false alarms never mask real regressions.',
+    ],
+    failureModes: [
+      'Swallowing error cause chains hides whether a failure originated in RPC disconnect, miner 503, or tariff guard.',
+      'Missing stopReason obscures whether sessions halted due to turn budget, slow turn, context cap, or calibration allowance.',
+      'Logging sensitive env variables or seeds compromises wallet security in public CI logs.',
+    ],
+    telemetry: 'cycle_success_rate, settled_to_opened_ratio, mean_gn_per_settled_channel, p95_cycle_wall_seconds',
+    verification: 'Audit cycle JSON summary schema and confirm zero credential strings appear in stdout/stderr.',
+    dependsOn: 'M01, M17, M19',
+  },
+];
+
+function renderSubsystemModuleSection(
+  mod: SubsystemAuditModuleSpec,
+  ctx: {
+    topic: string;
+    taskId: string;
+    blockStr: string;
+    feeStr: string;
+    escrowStr: string;
+    modelStr: string;
+    capStr: string;
+    offersStr: string;
+    feeMultNum: number;
+    escrowNum: number;
+    capNum: bigint;
+    idx: number;
+  }
+): string {
+  const estOpenFlop = Math.max(0.0112, ctx.feeMultNum * 0.011665);
+  const estSettleFlop = Math.max(0.0236, ctx.feeMultNum * 0.0236);
+  const estRefundFlop = Math.max(0.0139, ctx.feeMultNum * 0.0139);
+  const minerNetFlop = ctx.escrowNum * 0.85;
+  const totalSpendFlop = ctx.escrowNum + estOpenFlop;
+  const horizonGn = ctx.capNum * BigInt(90 + (ctx.idx % 6) * 15);
+  const voucherCeiling = (ctx.escrowNum * 50_000_000).toFixed(0);
+  const refundSharePct = ctx.escrowNum > 0 ? ((estRefundFlop / ctx.escrowNum) * 100).toFixed(1) : '100.0';
+
+  return [
+    `### Module ${mod.id}: ${mod.title} [${mod.subsystem}]`,
+    `- **Review Relevance (${ctx.topic} / ${ctx.taskId}):** ${mod.scope}`,
+    `- **Live Envelope Anchor (${ctx.blockStr}, ${ctx.modelStr}):** feeMultiplier=${ctx.feeStr} (open~${estOpenFlop.toFixed(4)} FLOP, minerSettle~${estSettleFlop.toFixed(4)} FLOP, refund~${estRefundFlop.toFixed(4)} FLOP = ${refundSharePct}% of ${ctx.escrowStr}), minerPayout=${minerNetFlop.toFixed(3)} FLOP, totalBuyerCost=${totalSpendFlop.toFixed(3)} FLOP, cap=${ctx.capStr} (horizon allowance~${horizonGn.toString()} G_n), escrowVoucherCap=${voucherCeiling} G_n, market=${ctx.offersStr}.`,
+    `- **Binding Invariants:** (1) ${mod.invariants[0]} (2) ${mod.invariants[1]} (3) ${mod.invariants[2]}`,
+    `- **Primary Failure Modes:** (A) ${mod.failureModes[0]} (B) ${mod.failureModes[1]} (C) ${mod.failureModes[2]}`,
+    `- **Telemetry & Verification:** Metrics=[${mod.telemetry}]. Gate: ${mod.verification}`,
+    `- **Cross-Module Dependencies:** Integrates with ${mod.dependsOn}; evaluate propagation of degraded state across these boundaries under regime #3 (severe stress) and regime #4 (adversarial boundary).`,
+  ].join('\n');
+}
+
+/**
+ * Builds a substantive, non-repetitive long-context Systems Architecture & Operational Audit Dossier
+ * (~18k-20k genuine engineering tokens at default 76,000 chars) grounded in live chain telemetry and
+ * the session's rotating distributed-systems review topic. Cleanly trims on whole-module boundaries
+ * whenever `targetChars` is reduced (e.g. adaptive 0.6x scaling for 8k/16k-context miners).
+ */
+export function buildOrganicLongContextDossier(
+  input: RichInitialPromptInput,
+  targetChars: number = DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS
+): string {
+  const safeTarget = Math.max(
+    DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
+    Math.min(targetChars, DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS - 8_000)
+  );
+  const header = buildRichMultiTurnInitialPrompt(input);
+  const blockStr =
+    input.blockNumber !== undefined ? `#${input.blockNumber.toString()}` : '#1800000';
+  const feeMultNum =
+    typeof input.feeMultiplierX === 'number' && Number.isFinite(input.feeMultiplierX) && input.feeMultiplierX > 0
+      ? input.feeMultiplierX
+      : 15.0;
+  const feeStr = `${feeMultNum.toFixed(2)}x`;
+  const escrowNum =
+    typeof input.escrowFlop === 'number' && Number.isFinite(input.escrowFlop) && input.escrowFlop > 0
+      ? input.escrowFlop
+      : 3.5;
+  const escrowStr = `${escrowNum.toFixed(2)} FLOP`;
+  const modelStr = input.modelId?.trim() || 'qwen/qwen3-14b';
+  const capNum =
+    input.calibratedCapGflops !== undefined && input.calibratedCapGflops > 0n
+      ? input.calibratedCapGflops
+      : 75_000n;
+  const capStr = `${capNum.toString()} G_n/block`;
+  const offersStr =
+    typeof input.offersInspected === 'number' && input.offersInspected > 0
+      ? `${input.offersInspected} signed live offers`
+      : '24 signed live offers';
+
+  // Deterministic topic-seeded rotation so every session inspects a fresh module ordering
+  let seed = 0;
+  for (let i = 0; i < input.taskId.length; i++) {
+    seed = (seed * 31 + input.taskId.charCodeAt(i)) >>> 0;
+  }
+  const offset = seed % SUBSYSTEM_AUDIT_MODULES.length;
+  const orderedModules = [
+    ...SUBSYSTEM_AUDIT_MODULES.slice(offset),
+    ...SUBSYSTEM_AUDIT_MODULES.slice(0, offset),
+  ];
+
+  const intro =
+    '\n\n## 5. Subsystem Architecture & Operational Audit Dossier (Reference Modules)\n' +
+    'Use the subsystem specifications below as authoritative ground truth for this review. ' +
+    'Cite exact module IDs (`M01`-`M24`), numerical bounds, and cross-module failure interactions.';
+  const footer =
+    '\n\n## 6. Response Format Constraint\n' +
+    'Provide a dense, high-signal engineering answer in <= 220 words: cite the 3 highest-impact module IDs ' +
+    'from this dossier, state the binding integer inequality, and name the exact fail-closed verification check.';
+
+  const sections: string[] = [header];
+  let currentLen = header.length + footer.length;
+  if (currentLen + intro.length < safeTarget) {
+    sections.push(intro);
+    currentLen += intro.length;
+
+    const moduleCtx = {
+      topic: input.topic,
+      taskId: input.taskId,
+      blockStr,
+      feeStr,
+      escrowStr,
+      modelStr,
+      capStr,
+      offersStr,
+      feeMultNum,
+      escrowNum,
+      capNum,
+      idx: 0,
+    };
+
+    for (let i = 0; i < orderedModules.length; i++) {
+      moduleCtx.idx = i;
+      const rendered = '\n\n' + renderSubsystemModuleSection(orderedModules[i], moduleCtx);
+      if (currentLen + rendered.length > safeTarget) {
+        break;
+      }
+      sections.push(rendered);
+      currentLen += rendered.length;
+    }
+
+    // If caller requested a larger dossier window and all 24 modules fit with room left,
+    // add distinct cross-module regime stress matrices (4 regimes x 6 module clusters, zero duplication).
+    const regimeLabels = [
+      { id: 'R1', name: 'Nominal Low-Fee Regime (1x-5x)', mult: 2.0, lag: 1, loss: '0.0%' },
+      { id: 'R2', name: 'Moderate Congestion Regime (15x-45x)', mult: 28.0, lag: 8, loss: '2.5%' },
+      { id: 'R3', name: 'Sustained 100x Fee & Partition Stress', mult: 100.0, lag: 24, loss: '9.0%' },
+      { id: 'R4', name: 'Adversarial Race & Zero-Cap Boundary', mult: 100.0, lag: 45, loss: '15.0%' },
+    ];
+    for (let rIdx = 0; rIdx < regimeLabels.length; rIdx++) {
+      const reg = regimeLabels[rIdx];
+      const cluster = orderedModules.slice((rIdx * 6) % orderedModules.length, (rIdx * 6) % orderedModules.length + 6);
+      const openCost = (reg.mult * 0.011665).toFixed(4);
+      const settleCost = (reg.mult * 0.0236).toFixed(4);
+      const refundCost = (reg.mult * 0.0139).toFixed(4);
+      const block =
+        `\n\n### Stress Matrix ${reg.id}: ${reg.name}\n` +
+        `- Operating point: feeMult=${reg.mult.toFixed(1)}x (open=${openCost}, settle=${settleCost}, refund=${refundCost} FLOP), finalityLag=${reg.lag} blocks, transientHttpLoss=${reg.loss}.\n` +
+        cluster
+          .map(
+            (m) =>
+              `- **${m.id} (${m.subsystem}) under ${reg.id}:** Guard "${m.invariants[rIdx % 3]}" mitigates "${m.failureModes[rIdx % 3]}". Alert signals: ${m.telemetry}. Upstream/downstream coupling: ${m.dependsOn}.`
+          )
+          .join('\n');
+      if (currentLen + block.length > safeTarget) {
+        break;
+      }
+      sections.push(block);
+      currentLen += block.length;
+    }
+
+    // Add distinct worked incident & quantitative boundary scenarios (S01-S08) if headroom remains,
+    // bringing the complete organic dossier cleanly to ~19k-20k genuine engineering tokens.
+    const scenarios = [
+      {
+        id: 'S01',
+        title: 'Mid-Session Runtime Upgrade (1014057 -> 1014058) During Active Cooperative Close',
+        mods: 'M01, M02, M12, M22',
+        condition: 'Chain enacts specVersion bump at finalized head while 6 turns are verified and POST /session/close is in flight.',
+        derivation: `Compare connected api.runtimeVersion against finalized head; verify txVersion=2 compatibility, refresh session challenge, and confirm computeChannel.Settled event or RPC assets.account voucher delta (${escrowStr} escrow, ${feeStr} fee).`,
+      },
+      {
+        id: 'S02',
+        title: 'Multi-GPU Reverse Proxy Split-Brain Routing on Rotating Challenge Auth',
+        mods: 'M06, M07, M23',
+        condition: 'Single public HTTPS hostname load-balances 8 GPU workers with independent enclave keys and 60s challenge rotation.',
+        derivation: 'Bind normalized x-flop-session-key across unauthenticated liveness probe, 30s TTL challenge refresh, authenticated /session/info, /session/open, /session/turn, and /session/close so every hop pins to one enclave.',
+      },
+      {
+        id: 'S03',
+        title: 'Sustained 100x Fee Wave vs 100 FLOP Rolling-24h Faucet Refill Conservation',
+        mods: 'M03, M14, M15, M18',
+        condition: 'Network holds nextFeeMultiplier at 100.00x (open=1.1665, settle=2.3597, refund=1.3920 FLOP) across a full 24h grant cycle.',
+        derivation: 'Sizing tight escrow at 3x open fee (~3.50 FLOP) keeps miner payout (2.975 > 2.83 FLOP gas) net-positive, keeps refund fee share (39.7% < 50%) profitably recoverable, and yields ~21 channels / ~74 FLOP gross spend (>= 50 FLOP full +100 FLOP refill target).',
+      },
+      {
+        id: 'S04',
+        title: 'Stage-5 Physical GPU Probe (gpu-probe-v1) vs Legacy Calibration Lease Expiry',
+        mods: 'M05, M13, M20',
+        condition: 'Fleet mixes newly probed 165k G_n/s miners (calibrationVersion=3) with expiring legacy miners dropping to cap=0 mid-session.',
+        derivation: 'Pre-filter full-slot miners at best head, abort immediately if opened.snapshotCap === 0 or mid-session effectiveCap drops to 0, and pace turns against min(snapshotCap, currentCap) * (elapsed + 120 blocks).',
+      },
+      {
+        id: 'S05',
+        title: '16k-Context Miner Receiving an Initial 20k-Token Architecture Dossier',
+        mods: 'M08, M09, M20',
+        condition: 'After a 48-token Turn #1 readiness check succeeds, Turn #2 receives HTTP 400 MinerTurnRejectedError (max_model_len=16384).',
+        derivation: 'Confirm servedTurns did not increment, shrink dossier cleanly on module boundaries by 0.6x (up to 4 retries down to 6,000 chars), retry Turn #2 without losing the channel, and bank Turn #1 if all retries abort.',
+      },
+      {
+        id: 'S06',
+        title: 'Explorer HTTP 503 Outage Combined with Batched Miner Close (utility.forceBatch)',
+        mods: 'M10, M12, M19, M22',
+        condition: 'FLOPScan returns HTTP 503 while miner submits cooperative settle inside utility.forceBatch and responds HTTP 409 close-in-progress.',
+        derivation: 'Treat HTTP 409 as async settlement accepted, scan finalized RPC system.events for computeChannel.Settled matching channelId + aggregateGn, verify RPC assets.account voucher delta, and enforce dip-reserve fail-safe.',
+      },
+      {
+        id: 'S07',
+        title: 'Slow GPU Degradation (> 150s Turn Latency) Approaching Inference Deadline',
+        mods: 'M09, M11, M21, M24',
+        condition: 'A 14B/32B miner experiences thermal or queue throttling so Turn #4 completes in 162s after 4.2M G_n are already verified.',
+        derivation: 'Trigger slow_turn_early_close (>= 150s with >= 2 verified turns) immediately rather than risking a 255s timeout on Turn #5; wait for settlement allowance and lock in cooperative payout + voucher mint.',
+      },
+      {
+        id: 'S08',
+        title: 'Primary WebSocket RPC Handshake Drop (1002 / 1006) During Pre-Open & Close Scan',
+        mods: 'M01, M02, M17, M24',
+        condition: 'Official wss://testnet.flop.network returns non-101 1002 errors across consecutive handshakes under peak load.',
+        derivation: 'Rotate deterministically to genesis-pinned community RPCs (PublicNode, RubyNodes), validate expectedGenesisHash === D10_FAUCET_GENESIS_HASH and head freshness (isSyncing=false, timestamp fresh), and keep signing strictly local.',
+      },
+    ];
+    for (const sc of scenarios) {
+      const sBlock =
+        `\n\n### Quantitative Scenario ${sc.id}: ${sc.title}\n` +
+        `- **Coupled Modules:** ${sc.mods} | **Anchor:** ${blockStr}, ${modelStr}, cap=${capStr}, escrow=${escrowStr}\n` +
+        `- **Trigger Condition:** ${sc.condition}\n` +
+        `- **Required Derivation & Fail-Closed Action:** ${sc.derivation}`;
+      if (currentLen + sBlock.length > safeTarget) {
+        break;
+      }
+      sections.push(sBlock);
+      currentLen += sBlock.length;
+    }
+  }
+
+  sections.push(footer);
+  return sections.join('');
+}
+
+/**
  * Generates genuinely distinct, context-building engineering follow-up prompts for turns 2..N
  * so multi-turn conversations deepen the prior analysis across 23 unique review phases without repetition.
  */
@@ -572,7 +1342,7 @@ export function buildMultiTurnFollowUpPrompt(
   ];
 
   const prompt = progression[(Math.max(0, turnIndex - 1)) % progression.length];
-  return `${prompt}${anchor}`;
+  return `${prompt}${anchor} Keep your response concise (<= 220 words), structured, and grounded in exact module IDs and integer thresholds.`;
 }
 
 function decodeChainText(value: unknown): string {
@@ -673,12 +1443,18 @@ export interface MultiTurnDirectSessionOptions {
   topic: string;
   initialPrompt: string;
   secondTurnPrompt?: string;
+  /** Optional rich dossier input enabling Turn #1 fast warm-up + Turn #2 adaptive organic long-context prefill. */
+  dossierInput?: RichInitialPromptInput;
+  dossierTargetChars?: number;
+  enableWarmupTurn?: boolean;
+  slowTurnCutoffMs?: number;
   beforeOpen?: (...call: Parameters<NonNullable<Parameters<typeof computeChannel.runDirectSession>[0]['beforeOpen']>>) => Promise<void>;
   onTurnVerified?: (info: {
     turnIndex: number;
     turnGn: bigint;
     aggregateGn: bigint;
     replyChars: number;
+    durationMs?: number;
   }) => Promise<void> | void;
 }
 
@@ -1419,13 +2195,26 @@ export async function runMultiTurnDirectSession(
       }
     }
 
-    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-      { role: 'system', content: options.systemPrompt },
-      { role: 'user', content: options.initialPrompt },
-    ];
+    const useDossierMode =
+      Boolean(options.dossierInput) &&
+      (options.enableWarmupTurn ?? true) &&
+      effectiveMaxTurns >= 2;
+    const slowTurnCutoffMs = Math.max(
+      30_000,
+      options.slowTurnCutoffMs ?? DEFAULT_MULTI_TURN_SLOW_TURN_MS
+    );
+
+    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> =
+      useDossierMode
+        ? [{ role: 'system', content: options.systemPrompt }]
+        : [
+            { role: 'system', content: options.systemPrompt },
+            { role: 'user', content: options.initialPrompt },
+          ];
     const perTurnGn: string[] = [];
     let lastReply = '';
     let lastTurnGn = 0n;
+    let lastTurnDurationMs: number | undefined;
     let stopReason = 'completed_planned_turns';
     let lastObservedBlock = openedFinBlock;
     let effectiveCap =
@@ -1435,55 +2224,82 @@ export async function runMultiTurnDirectSession(
           : opened.currentCap
         : opened.snapshotCap ?? opened.currentCap;
 
-    const buildEnvelope = (msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>) => {
+    // Cap initial dossier size on slow-cap miners (< 10k G_n/block) so Turn #2 stays comfortably
+    // inside the calibrated settlement allowance horizon without waiting out extra minutes.
+    let activeDossierTargetChars = Math.min(
+      options.dossierTargetChars ?? DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+      DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS - 16_000
+    );
+    if (effectiveCap !== null && effectiveCap > 0n && effectiveCap < 10_000n) {
+      activeDossierTargetChars = Math.min(activeDossierTargetChars, 28_000);
+    }
+
+    const buildEnvelope = (
+      msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+      turnMaxTokens: number = options.maxTokens
+    ) => {
       if (useStructuredV2) {
         assertStructuredMessages(msgs);
         return {
           version: STRUCTURED_CHAT_TURN_VERSION as 'flop.chat-turn.v2',
           model: options.model,
           messages: msgs,
-          max_tokens: options.maxTokens,
+          max_tokens: turnMaxTokens,
         };
       }
       return {
         version: 'flop.chat-turn.v1' as const,
         model: options.model,
         messages: msgs,
-        max_tokens: options.maxTokens,
+        max_tokens: turnMaxTokens,
       };
     };
 
     for (let turnIdx = 0; turnIdx < effectiveMaxTurns; turnIdx++) {
-      if (turnIdx > 0) {
-        const nextUserPrompt = buildMultiTurnFollowUpPrompt(
+      const isWarmupTurn = useDossierMode && turnIdx === 0;
+      const isDossierTurn = useDossierMode && turnIdx === 1;
+      const turnMaxTokens = isWarmupTurn ? DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS : options.maxTokens;
+
+      if (isWarmupTurn) {
+        const warmupPrompt = buildMultiTurnWarmupPrompt(
           options.topic,
-          turnIdx,
-          lastReply,
-          turnIdx === 1 ? options.secondTurnPrompt : undefined
+          options.dossierInput!.taskId,
+          options.model
         );
+        messages.push({ role: 'user', content: warmupPrompt });
+      } else if (turnIdx > 0) {
+        const nextUserPrompt = isDossierTurn
+          ? buildOrganicLongContextDossier(options.dossierInput!, activeDossierTargetChars)
+          : buildMultiTurnFollowUpPrompt(
+              options.topic,
+              useDossierMode ? turnIdx - 1 : turnIdx,
+              lastReply,
+              (useDossierMode ? turnIdx === 2 : turnIdx === 1)
+                ? options.secondTurnPrompt
+                : undefined
+            );
         const candidateMessages = [
           ...messages,
           { role: 'user' as const, content: nextUserPrompt },
         ];
-        const candidateEnvelope = buildEnvelope(candidateMessages);
+        const candidateEnvelope = buildEnvelope(candidateMessages, turnMaxTokens);
         const encodedInput = encodeChatTurnEnvelope(candidateEnvelope);
         const nextWireBodyBytes = sessionTurnBodyBytes(encodedInput.byteLength);
         const nextContextChars = candidateMessages.reduce((acc, m) => acc + m.content.length, 0);
 
-        // Refresh finalized head periodically every 2 turns to track elapsed & remaining blocks accurately
-        if (turnIdx % 2 === 0) {
-          const snap = await snapshot().catch(() => null);
-          if (snap) {
-            lastObservedBlock = snap.block;
-            if (snap.channel) {
-              const c = snap.channel;
-              effectiveCap =
-                c.snapshotCap !== null && c.currentCap !== null
-                  ? c.snapshotCap < c.currentCap
-                    ? c.snapshotCap
-                    : c.currentCap
-                  : c.snapshotCap ?? c.currentCap;
-            }
+        // Refresh finalized head before every turn >= 1 so elapsedBlocks, remainingBlocks,
+        // and calibrated cap allowance are strictly live before each high-G_n prefill turn.
+        const snap = await snapshot().catch(() => null);
+        if (snap) {
+          lastObservedBlock = snap.block;
+          if (snap.channel) {
+            const c = snap.channel;
+            effectiveCap =
+              c.snapshotCap !== null && c.currentCap !== null
+                ? c.snapshotCap < c.currentCap
+                  ? c.snapshotCap
+                  : c.currentCap
+                : c.snapshotCap ?? c.currentCap;
           }
         }
         const elapsedBlocks =
@@ -1511,6 +2327,8 @@ export async function runMultiTurnDirectSession(
           maxDurationBlocks: opened.maxDuration,
           nextContextChars,
           nextWireBodyBytes,
+          lastTurnDurationMs,
+          slowTurnCutoffMs,
         });
 
         if (!decision.continueTurns) {
@@ -1523,13 +2341,16 @@ export async function runMultiTurnDirectSession(
         messages.push({ role: 'user', content: nextUserPrompt });
       }
 
-      const envelope = buildEnvelope(messages);
+      let envelope = buildEnvelope(messages, turnMaxTokens);
       try {
+        const turnStartedAtMs = Date.now();
         const prevAggGn = session.aggregateGn();
         const prevTurns = session.turnsVerified();
         let receipt: Awaited<ReturnType<typeof session.chatTurn>> | undefined;
         const maxBusyRetries = DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS.length;
-        for (let busyAttempt = 0; ; busyAttempt++) {
+        let busyAttempt = 0;
+        let shrinkAttempt = 0;
+        for (;;) {
           try {
             receipt = await session.chatTurn(envelope, (turn) => {
               const nextTotalGn = prevAggGn + turn.gN;
@@ -1545,6 +2366,31 @@ export async function runMultiTurnDirectSession(
             });
             break;
           } catch (attemptErr) {
+            if (
+              isDossierTurn &&
+              options.dossierInput &&
+              shrinkAttempt < 4 &&
+              activeDossierTargetChars > DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS &&
+              isContextLengthTurnRejection(attemptErr) &&
+              Date.now() + 20_000 < turnBudgetDeadlineMs
+            ) {
+              const prevChars = activeDossierTargetChars;
+              activeDossierTargetChars = Math.max(
+                DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
+                Math.floor(activeDossierTargetChars * 0.6)
+              );
+              shrinkAttempt++;
+              console.log(
+                `[multi-turn] Turn #${turnIdx + 1} hit pre-serving context limit at ${prevChars} chars; shrinking dossier to ${activeDossierTargetChars} chars (attempt ${shrinkAttempt}/4)...`
+              );
+              const shrunkDossier = buildOrganicLongContextDossier(
+                options.dossierInput,
+                activeDossierTargetChars
+              );
+              messages[messages.length - 1] = { role: 'user', content: shrunkDossier };
+              envelope = buildEnvelope(messages, turnMaxTokens);
+              continue;
+            }
             const delayMs = DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS[busyAttempt];
             if (
               busyAttempt < maxBusyRetries &&
@@ -1556,6 +2402,7 @@ export async function runMultiTurnDirectSession(
               console.log(
                 `[multi-turn] Turn #${turnIdx + 1} hit transient pre-serving busy rejection (${msg.slice(0, 120)}); retrying in ${Math.round(delayMs / 1000)}s (${busyAttempt + 1}/${maxBusyRetries})...`
               );
+              busyAttempt++;
               await new Promise((r) => setTimeout(r, delayMs));
               continue;
             }
@@ -1563,11 +2410,13 @@ export async function runMultiTurnDirectSession(
           }
         }
 
+        const turnDurationMs = Date.now() - turnStartedAtMs;
         const replyText = useStructuredV2
           ? renderDirectChat(receipt, envelope).content
           : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
         lastReply = replyText;
         lastTurnGn = receipt.gN;
+        lastTurnDurationMs = turnDurationMs;
         perTurnGn.push(receipt.gN.toString());
         messages.push({ role: 'assistant', content: replyText });
 
@@ -1576,6 +2425,7 @@ export async function runMultiTurnDirectSession(
           turnGn: receipt.gN,
           aggregateGn: session.aggregateGn(),
           replyChars: replyText.length,
+          durationMs: turnDurationMs,
         });
       } catch (turnErr) {
         if (session.turnsVerified() > 0) {

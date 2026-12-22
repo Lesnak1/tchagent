@@ -60,10 +60,15 @@ import {
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
+  DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
+  DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
   DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_SLOW_TURN_MS,
+  DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
+  FLOP_TESTNET_BACKUP_RPC_URLS,
   FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES,
   FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
   FLOP_TESTNET_INDEXER_URL,
@@ -73,10 +78,13 @@ import {
   MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE,
   PreflightFeeAbortError,
   buildMultiTurnFollowUpPrompt,
+  buildMultiTurnWarmupPrompt,
   buildOrganicAgentTask,
+  buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
   buildTestnetIndexerCandidates,
+  buildTestnetRpcCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
   computeDynamicFeeReserveRaw,
@@ -101,6 +109,7 @@ import {
   isAmbiguousSettlementError,
   isBlockingChannelRecoveryOutcome,
   isCloseAlreadyInProgressError,
+  isContextLengthTurnRejection,
   isMinerProfitableEscrow,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
@@ -1273,7 +1282,7 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
     assert.equal(lowFee.escrowFlop, 1.0);
   }
 
-  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 1.4 FLOP (8x fee floor keeps gas <= 12.5% of escrow & miner 6.8x > 4.14x settle gas)
+  // 2. Moderate fee (14.5x = 0.1626 FLOP) + 0.45 FLOP offer -> 1.0 FLOP tight floor (3x fee = 0.49 < 1.0 floor)
   const modFee = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
     maxSpendableRaw: flopToRaw(37.3),
@@ -1281,8 +1290,8 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
   });
   assert.equal(modFee.ok, true);
   if (modFee.ok) {
-    assert.equal(modFee.escrowRaw, flopToRaw(1.4));
-    assert.equal(modFee.escrowFlop, 1.4);
+    assert.equal(modFee.escrowRaw, flopToRaw(1.0));
+    assert.equal(modFee.escrowFlop, 1.0);
   }
 
   // 3. Fractional GPUPark-style minEscrow (3.000000020000000001 FLOP) rounds up cleanly to 3.1 FLOP
@@ -1297,11 +1306,11 @@ test('G_n optimization: computeOfferTightEscrowRaw and classifyHistoricalMiners'
     assert.ok(fractional.escrowRaw >= 3_000_000_020_000_000_001n);
   }
 
-  // 4. Small remaining budget (1.2 FLOP) clamps cleanly without stranding funds
+  // 4. Small remaining budget (1.2 FLOP) clamps cleanly without stranding funds when 3x fee floor (1.5 FLOP) exceeds budget
   const clamped = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.45),
     maxSpendableRaw: flopToRaw(1.2),
-    estimatedFeeRaw: flopToRaw(0.1626),
+    estimatedFeeRaw: flopToRaw(0.5),
   });
   assert.equal(clamped.ok, true);
   if (clamped.ok) {
@@ -1708,11 +1717,11 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 1024-token 24-turn default, 10.5 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
-  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 1024);
+test('settlement throughput tuning: 320-token fast-reply 24-turn default, 128k context cap, 10.5 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
+  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 320);
   assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 24);
   assert.equal(DEFAULT_MULTI_TURN_BUDGET_MS, 600_000);
-  assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 64_000);
+  assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 128_000);
   assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 10.5);
   assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 48n);
   assert.equal(DEFAULT_PREFERRED_MAX_DURATION_BLOCKS, 1_800n);
@@ -1978,12 +1987,12 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   assert.equal(pickFallback?.miner, flopmeshProvenMiner);
   assert.equal(pickFallback?.indexerUrl, 'https://flopmesh.com');
 
-  // 4. SDK fee ceiling at 105x (105e18), auto-spend ceiling at 102x (102e18), 8x fee-to-escrow floor, and 6x miner profitability guard
+  // 4. SDK fee ceiling at 105x (105e18), auto-spend ceiling at 102x (102e18), and 3x 1014058 fee-to-escrow floor
   assert.equal(DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW, 105_000_000_000_000_000_000n);
   assert.equal(DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW, 102_000_000_000_000_000_000n);
   assert.equal(DEFAULT_MAX_USED_OFFER_NONCE_CHECKS, 150);
-  assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 8n);
-  assert.equal(MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE, 6n);
+  assert.equal(DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE, 3n);
+  assert.equal(MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE, 3n);
 
   const highFeeSizing = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(1.0),
@@ -1993,11 +2002,11 @@ test('contention hardening: fresh-nonce indexers and independent endpoints outra
   });
   assert.equal(highFeeSizing.ok, true);
   if (highFeeSizing.ok) {
-    assert.equal(highFeeSizing.escrowFlop, 8.5);
+    assert.equal(highFeeSizing.escrowFlop, 3.2);
   }
   assert.equal(isMinerProfitableEscrow(flopToRaw(15.9), flopToRaw(1.06)), true);
-  assert.equal(isMinerProfitableEscrow(flopToRaw(6.4), flopToRaw(1.06)), true);
-  assert.equal(isMinerProfitableEscrow(flopToRaw(3.4), flopToRaw(1.06)), false);
+  assert.equal(isMinerProfitableEscrow(flopToRaw(3.5), flopToRaw(1.06)), true);
+  assert.equal(isMinerProfitableEscrow(flopToRaw(1.15), flopToRaw(1.06)), false);
   assert.equal(isMinerProfitableEscrow(flopToRaw(1.0), flopToRaw(0.1626)), true);
 
   // 5. beforeOpen offer identity extraction covers SS58 string, 32-byte AccountId, bigint/0n/string nonces, and rejects forceOpen
@@ -2077,11 +2086,11 @@ test('rolling-24h faucet policy: qualifying post-grant refills have zero address
     flopToRaw(84)
   );
 
-  // 2. Fee-aware faucet skip floor prevents high-fee leftover deadlocks
+  // 2. Fee-aware faucet skip floor prevents high-fee leftover deadlocks (3x 1014058 floor + fee reserve)
   assert.equal(computeFaucetSkipBalanceFloorRaw(2_290_000_000_000_000_000n), flopToRaw(2.0));
   assert.ok(
-    computeFaucetSkipBalanceFloorRaw(100_000_000_000_000_000_000n) > flopToRaw(8.0),
-    '100x fee skip floor must exceed 6x miner-profitable threshold + fee reserve'
+    computeFaucetSkipBalanceFloorRaw(100_000_000_000_000_000_000n) > flopToRaw(4.5),
+    '100x fee skip floor must exceed 3x miner-profitable threshold + fee reserve'
   );
 
   let mockTxs: unknown[] = [];
@@ -2275,11 +2284,11 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
     false
   );
   assert.equal(
-    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 44_000 }).continueTurns,
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 65_000 }).continueTurns,
     true
   );
   assert.equal(
-    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 65_000 }).continueTurns,
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 129_000 }).continueTurns,
     false
   );
   assert.equal(
@@ -2698,9 +2707,9 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   assert.equal(gateDeployExcess.allowSpend, true);
   assert.equal(gateDeployExcess.highFeeMode, true);
 
-  // 6d. High fee (100x) with >= 50 FLOP 24h spend & 20.5 FLOP free (< 12 + ~10.47): holds 12 FLOP dip reserve cleanly
+  // 6d. High fee (100x) with >= 50 FLOP 24h spend & 15.5 FLOP free (< 12 + ~4.83): holds 12 FLOP dip reserve cleanly
   const gateHoldDip = evaluateHighFeeSpendGate({
-    freeRaw: flopToRaw(20.5),
+    freeRaw: flopToRaw(15.5),
     nextFeeMultiplierRaw: 100n * 10n ** 18n,
     recentSettledGross24hRaw: flopToRaw(135.5),
     rollingCapFlop: 100,
@@ -2709,7 +2718,7 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   assert.equal(gateHoldDip.highFeeMode, true);
   assert.ok(gateHoldDip.reason.includes('dip reserve'));
 
-  // 6e. Dual-regime escrow sizing: 100x selects 9.0 FLOP (live market settling median) while 20x stays tight at 2.6 FLOP
+  // 6e. Dual-regime 1014058 escrow sizing: 100x selects 3.4 FLOP (3x open fee, refundable + miner-profitable) while 20x stays tight at 2.6 FLOP
   const escrow100x = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.5),
     maxSpendableRaw: flopToRaw(10.5),
@@ -2717,7 +2726,7 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
     walletFreeRaw: flopToRaw(122.75),
   });
   assert.equal(escrow100x.ok, true);
-  if (escrow100x.ok) assert.equal(escrow100x.escrowFlop, 9.0);
+  if (escrow100x.ok) assert.equal(escrow100x.escrowFlop, 3.4);
 
   const escrow20x = computeOfferTightEscrowRaw({
     offerMinEscrowRaw: flopToRaw(0.5),
@@ -2992,9 +3001,9 @@ test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, an
   assert.equal(pickCalibratedOverUncalib?.miner, mHighPerCh);
 
   // 6. High-fee dip reserve FLOPScan 503 fail-safe: holds 12 FLOP reserve when settled24h is undefined,
-  //    while still deploying excess above the reserve (e.g. 39.65 FLOP or post-grant 122.75 FLOP).
+  //    while still deploying excess above the reserve (e.g. 20.5 FLOP or post-grant 122.75 FLOP).
   const gate503Hold = evaluateHighFeeSpendGate({
-    freeRaw: flopToRaw(20.5),
+    freeRaw: flopToRaw(15.5),
     nextFeeMultiplierRaw: 100n * 10n ** 18n,
     recentSettledGross24hRaw: undefined,
     rollingCapFlop: 100,
@@ -3138,4 +3147,164 @@ test('SDK 0.18.0 alignment: runtime 1014058 admission and public session key rou
     }
   );
   assert.equal(picked?.enclaveKey, offerKey);
+});
+
+test('runtime 1014058 throughput & resilience: backup RPC failover, organic long-context dossier, adaptive scaling, slow-turn guard, and total-spend ranking', () => {
+  // 1. Genesis-pinned Testnet backup RPC candidate ordering
+  assert.deepEqual(FLOP_TESTNET_BACKUP_RPC_URLS, [
+    'wss://flop-testnet-rpc.publicnode.com',
+    'wss://flop-testnet-rpc.rubynodes.io',
+  ]);
+  const testnetRpcs = buildTestnetRpcCandidates('wss://testnet.flop.network/', {
+    expectedGenesisHash: D10_FAUCET_GENESIS_HASH,
+  });
+  assert.deepEqual(testnetRpcs, [
+    'wss://testnet.flop.network',
+    'wss://flop-testnet-rpc.publicnode.com',
+    'wss://flop-testnet-rpc.rubynodes.io',
+  ]);
+  // Loopback URLs and non-Testnet genesis hashes must NOT silently append public Testnet endpoints
+  assert.deepEqual(
+    buildTestnetRpcCandidates('ws://127.0.0.1:9944', {
+      expectedGenesisHash: D10_FAUCET_GENESIS_HASH,
+    }),
+    ['ws://127.0.0.1:9944']
+  );
+  assert.deepEqual(
+    buildTestnetRpcCandidates('wss://rpc.devnet.flop.network', {
+      expectedGenesisHash: '0x' + '11'.repeat(32),
+    }),
+    ['wss://rpc.devnet.flop.network']
+  );
+
+  // 2. Organic long-context architecture dossier (~18k-20k genuine engineering tokens, clean module boundary shrink)
+  const task = buildOrganicAgentTask(7, {
+    blockNumber: 1_801_830n,
+    feeMultiplierX: 100.0,
+    escrowFlop: 3.5,
+    modelId: 'qwen/qwen3-14b',
+    calibratedCapGflops: 165_412n,
+    offersInspected: 42,
+  });
+  const dossierInput = {
+    topic: task.topic,
+    basePrompt: task.turns[0],
+    taskId: task.id,
+    modelId: 'qwen/qwen3-14b',
+    escrowFlop: 3.5,
+    blockNumber: 1_801_830n,
+    feeMultiplierX: 100.0,
+    calibratedCapGflops: 165_412n,
+    offersInspected: 42,
+  };
+  const fullDossier = buildOrganicLongContextDossier(dossierInput, DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS);
+  assert.ok(
+    fullDossier.length >= 38_000 && fullDossier.length <= DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+    `Expected substantial organic dossier (38k-${DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS} chars), got ${fullDossier.length}`
+  );
+  assert.ok(fullDossier.includes('### Module M01:') && fullDossier.includes('### Module M24:'));
+  assert.ok(fullDossier.includes('## 6. Response Format Constraint'));
+
+  // Adaptive 0.6x shrink trims cleanly on module boundaries without breaking the footer or minimum bound
+  const shrunkDossier = buildOrganicLongContextDossier(dossierInput, 18_000);
+  assert.ok(shrunkDossier.length >= DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS && shrunkDossier.length <= 18_000);
+  assert.ok(shrunkDossier.includes('## 6. Response Format Constraint'));
+
+  // Fast Turn #1 warm-up prompt
+  const warmup = buildMultiTurnWarmupPrompt(task.topic, task.id, 'qwen/qwen3-14b');
+  assert.ok(warmup.length >= 120 && warmup.length <= 420);
+  assert.equal(DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS, 48);
+
+  // 3. Pre-serving context-length rejection classifier vs transient busy rejection
+  const ctx400 = new computeChannel.MinerTurnRejectedError(
+    400,
+    'maximum context length exceeded (max_model_len=16384)'
+  );
+  const ctx413 = new computeChannel.MinerTurnRejectedError(413, 'payload too large');
+  const busy400 = new computeChannel.MinerTurnRejectedError(400, 'miner_busy: gpu_queue_full');
+  assert.equal(isContextLengthTurnRejection(ctx400), true);
+  assert.equal(isContextLengthTurnRejection(ctx413), true);
+  assert.equal(isContextLengthTurnRejection(busy400), false);
+  assert.equal(isContextLengthTurnRejection(new Error('context length exceeded')), false);
+
+  // 4. Slow-turn early cooperative close guard (>= 2.5 min after >= 2 turns banks verified G_n safely)
+  assert.equal(DEFAULT_MULTI_TURN_SLOW_TURN_MS, 150_000);
+  const slowStop = computeMultiTurnContinuationDecision({
+    turnsCompleted: 2,
+    maxTurns: 24,
+    nowMs: 1_000_000,
+    turnBudgetDeadlineMs: 1_600_000,
+    remainingChannelBlocks: 1_500n,
+    aggregateGn: 1_450_000n,
+    lastTurnGn: 1_400_000n,
+    escrowRaw: flopToRaw(3.5),
+    pricePerGn: 20_000_000_000n,
+    basePerTurn: 1n,
+    effectiveCapGflops: 165_000n,
+    elapsedAuthoredBlocks: 30n,
+    maxDurationBlocks: 1_800n,
+    nextContextChars: 80_000,
+    nextWireBodyBytes: 90_000,
+    lastTurnDurationMs: 155_000,
+  });
+  assert.equal(slowStop.continueTurns, false);
+  assert.ok(slowStop.reason.startsWith('slow_turn_early_close'));
+
+  // Fast dossier turn (22s < 150s) continues smoothly with 1.15x growth margin
+  const fastContinue = computeMultiTurnContinuationDecision({
+    turnsCompleted: 3,
+    maxTurns: 24,
+    nowMs: 1_000_000,
+    turnBudgetDeadlineMs: 1_600_000,
+    remainingChannelBlocks: 1_500n,
+    aggregateGn: 2_850_000n,
+    lastTurnGn: 1_400_000n,
+    escrowRaw: flopToRaw(3.5),
+    pricePerGn: 20_000_000_000n,
+    basePerTurn: 1n,
+    effectiveCapGflops: 165_000n,
+    elapsedAuthoredBlocks: 40n,
+    maxDurationBlocks: 1_800n,
+    nextContextChars: 82_000,
+    nextWireBodyBytes: 92_000,
+    lastTurnDurationMs: 22_000,
+  });
+  assert.equal(fastContinue.continueTurns, true);
+
+  // 5. Total-spend (escrow + openFee) G_n/FLOP ranking: at 100x (1.17 FLOP open), 32B-FP8 @ 5.75 FLOP (2250/6.92 = 325)
+  //    cleanly outranks 14B @ 3.5 FLOP (1000/4.67 = 214), whereas an overpriced 32B-FP8 @ 10.5 FLOP (2250/11.67 = 193)
+  //    yields to 14B @ 3.5 FLOP!
+  const m32Fair = '5Miner32Fair111111111111111111111111111111111111';
+  const m32Exp = '5Miner32Exp1111111111111111111111111111111111111';
+  const m14Tight = '5Miner14Tight11111111111111111111111111111111111';
+  const openFee100x = flopToRaw(1.17);
+  const pickFair32 = selectDirectSessionOffer(
+    [
+      makeOffer({ miner: m32Fair, model: 'qwen/qwen3-32b-fp8', minEscrowFlop: 5.75 }),
+      makeOffer({ miner: m14Tight, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5 }),
+    ],
+    {
+      agentAddress: '5AgentSelf11111111111111111111111111111111111111',
+      maxFlopRaw: flopToRaw(10.5),
+      minExpiryBlock: 586000n,
+      minEffectiveEscrowRaw: flopToRaw(3.5),
+      estimatedOpenFeeRaw: openFee100x,
+    }
+  );
+  assert.equal(pickFair32?.miner, m32Fair);
+
+  const pickTight14OverExp32 = selectDirectSessionOffer(
+    [
+      makeOffer({ miner: m32Exp, model: 'qwen/qwen3-32b-fp8', minEscrowFlop: 10.5 }),
+      makeOffer({ miner: m14Tight, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5 }),
+    ],
+    {
+      agentAddress: '5AgentSelf11111111111111111111111111111111111111',
+      maxFlopRaw: flopToRaw(10.5),
+      minExpiryBlock: 586000n,
+      minEffectiveEscrowRaw: flopToRaw(3.5),
+      estimatedOpenFeeRaw: openFee100x,
+    }
+  );
+  assert.equal(pickTight14OverExp32?.miner, m14Tight);
 });
