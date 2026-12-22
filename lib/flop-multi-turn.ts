@@ -135,6 +135,30 @@ export interface MinerLivenessProbeResult {
 }
 
 /**
+ * Builds session routing headers matching `@flop-labs/sdk@0.18.0` (`direct-session-chain.js`),
+ * setting `x-flop-session-key` to the miner offer's expected public enclave key so multi-worker
+ * reverse proxies route `/session/info`, `/session/open`, `/session/turn`, `/session/ack`,
+ * `/session/checkpoint`, and `/session/close` to the exact serving worker.
+ */
+export function buildSessionRouteHeaders(
+  baseHeaders: Record<string, string> | undefined,
+  enclaveKey: Uint8Array | string | undefined
+): Record<string, string> | undefined {
+  const sessionKeyHex =
+    typeof enclaveKey === 'string'
+      ? enclaveKey.trim()
+      : enclaveKey instanceof Uint8Array && enclaveKey.length > 0
+        ? u8aToHex(enclaveKey)
+        : '';
+  if (!sessionKeyHex) {
+    return baseHeaders;
+  }
+  const headers = new Headers(baseHeaders);
+  headers.set('x-flop-session-key', sessionKeyHex);
+  return Object.fromEntries(headers.entries());
+}
+
+/**
  * Zero-burn pre-open endpoint liveness probe (`GET /session/info`).
  * Healthy Testnet miners answer either HTTP 200 or HTTP 401 carrying `x-flop-session-challenge`.
  * Unreachable, timed-out, 5xx, or challenge-less 401 endpoints are rejected BEFORE locking escrow or spending open gas.
@@ -143,15 +167,18 @@ export async function probeMinerEndpointLiveness(
   endpoint: string,
   options: {
     timeoutMs?: number;
+    sessionKeyHex?: string;
     fetchImpl?: typeof fetch;
   } = {}
 ): Promise<MinerLivenessProbeResult> {
   const base = endpoint.replace(/\/+$/, '');
   const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS);
   const fetchFn = options.fetchImpl ?? fetch;
+  const routeHeaders = buildSessionRouteHeaders(undefined, options.sessionKeyHex);
   try {
     const res = await fetchFn(`${base}/session/info`, {
       method: 'GET',
+      ...(routeHeaders ? { headers: routeHeaders } : {}),
       redirect: 'error',
       credentials: 'omit',
       signal: AbortSignal.timeout(timeoutMs),
@@ -207,6 +234,7 @@ export function createRefreshingSessionHeaderSource(options: {
   endpoint: string;
   channelId: Uint8Array;
   sessionKey: ReturnType<typeof SessionKey.fromSeed>;
+  enclaveKey?: Uint8Array | string;
   ttlMs?: number;
   probeTimeoutMs?: number;
   nowMs?: () => number;
@@ -217,6 +245,7 @@ export function createRefreshingSessionHeaderSource(options: {
   const probeTimeoutMs = Math.max(1_000, options.probeTimeoutMs ?? 10_000);
   const now = options.nowMs ?? (() => Date.now());
   const fetchFn = options.fetchImpl ?? fetch;
+  const probeRouteHeaders = buildSessionRouteHeaders(undefined, options.enclaveKey);
 
   let cachedChallenge: string | undefined;
   let fetchedAtMs = 0;
@@ -236,6 +265,7 @@ export function createRefreshingSessionHeaderSource(options: {
     try {
       const probe = await fetchFn(`${base}/session/info`, {
         method: 'GET',
+        ...(probeRouteHeaders ? { headers: probeRouteHeaders } : {}),
         redirect: 'error',
         credentials: 'omit',
         signal: combinedSignal,
@@ -911,6 +941,7 @@ export async function runMultiTurnDirectSession(
   const channelIdHex = u8aToHex(channelId);
   const channelOpenedAtMs = Date.now();
   const turnBudgetDeadlineMs = channelOpenedAtMs + maxTurnBudgetMs;
+  const routeHeaders = buildSessionRouteHeaders(options.headers, signed.offer.enclaveKey);
 
   const bearer = Object.keys(options.headers ?? {}).some(
     (k) => k.toLowerCase() === 'authorization'
@@ -921,6 +952,7 @@ export async function runMultiTurnDirectSession(
         endpoint,
         channelId,
         sessionKey: key,
+        enclaveKey: signed.offer.enclaveKey,
       });
 
   const snapshot = async () => {
@@ -1087,7 +1119,7 @@ export async function runMultiTurnDirectSession(
         notifyMinerClose(
           endpoint,
           claim,
-          options.headers,
+          routeHeaders,
           AbortSignal.timeout(Math.max(5_000, stepDl - Date.now())),
           authSource
         ),
@@ -1289,16 +1321,16 @@ export async function runMultiTurnDirectSession(
       );
     }
 
-    // Fetch authenticated miner /session/info with auto-refreshing challenge auth
+    // Fetch authenticated miner /session/info with auto-refreshing challenge auth & public session key routing
     let info: Awaited<ReturnType<typeof fetchMinerSessionInfo>>;
     if (!authSource) {
-      info = await fetchMinerSessionInfo(endpoint, options.headers, AbortSignal.timeout(60_000));
+      info = await fetchMinerSessionInfo(endpoint, routeHeaders, AbortSignal.timeout(60_000));
     } else {
       const infoSig = await authSource.sign('GET', '/session/info', '');
       info = await fetchMinerSessionInfo(
         endpoint,
         {
-          ...options.headers,
+          ...routeHeaders,
           ...infoSig,
         },
         AbortSignal.timeout(60_000)
@@ -1329,7 +1361,7 @@ export async function runMultiTurnDirectSession(
     const initialRemainingBlocks = opened.openedAt + opened.maxDuration - openedFinBlock;
     const transport = new HttpSessionTransport(endpoint, 60_000, {
       inferenceTimeoutMs: computeTurnInferenceTimeoutMs(initialRemainingBlocks * blockMs),
-      headers: options.headers,
+      headers: routeHeaders,
       ...(authSource ? { requestHeaders: authSource } : {}),
     });
     transport.bind(channelId);
@@ -1360,7 +1392,7 @@ export async function runMultiTurnDirectSession(
           endpoint,
           channelId,
           key.publicKey,
-          options.headers,
+          routeHeaders,
           AbortSignal.timeout(60_000),
           authSource
         );

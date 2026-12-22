@@ -10,6 +10,7 @@ import { cryptoWaitReady } from '@polkadot/util-crypto';
 import {
   D10_FAUCET_GENESIS_HASH,
   FLOP_SS58_FORMAT,
+  SUPPORTED_SPEC_VERSIONS,
   computeChannel,
   d10AgentClaimMessage,
   flopToRaw,
@@ -74,6 +75,7 @@ import {
   buildMultiTurnFollowUpPrompt,
   buildOrganicAgentTask,
   buildRichMultiTurnInitialPrompt,
+  buildSessionRouteHeaders,
   buildTestnetIndexerCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
@@ -3050,4 +3052,90 @@ test('issues #3947, #3960, #3973: zero-cap early stop, 409 close-in-progress, an
     readRpcVoucherBalanceRaw: async () => preVoucher,
   });
   assert.equal(rpcRecRefunded.outcome, 'unknown');
+});
+
+test('SDK 0.18.0 alignment: runtime 1014058 admission and public session key routing (x-flop-session-key)', async () => {
+  // 1. Installed SDK 0.18.0 explicitly admits Testnet runtime 1014058
+  assert.equal(SUPPORTED_SPEC_VERSIONS.includes(1_014_058), true);
+
+  // 2. buildSessionRouteHeaders normalizes header casing and preserves caller headers
+  const enclaveBytes = new Uint8Array(32).fill(0xab);
+  const expectedHex = '0x' + 'ab'.repeat(32);
+  const merged = buildSessionRouteHeaders(
+    { Authorization: 'Bearer tok', 'X-Flop-Session-Key': '0xold' },
+    enclaveBytes
+  );
+  assert.deepEqual(merged, {
+    authorization: 'Bearer tok',
+    'x-flop-session-key': expectedHex,
+  });
+  assert.equal(buildSessionRouteHeaders(undefined, undefined), undefined);
+  assert.deepEqual(buildSessionRouteHeaders({ 'x-custom': '1' }, ''), { 'x-custom': '1' });
+
+  // 3. Pre-open liveness probe forwards x-flop-session-key to multi-worker miner proxies
+  let seenProbeKey: string | null = null;
+  const probeRes = await probeMinerEndpointLiveness('https://proxy.flop.fyi', {
+    sessionKeyHex: expectedHex,
+    fetchImpl: async (_input, init) => {
+      seenProbeKey = new Headers(init?.headers).get('x-flop-session-key');
+      return new Response('', {
+        status: 401,
+        headers: { 'x-flop-session-challenge': 'chal-route-1' },
+      });
+    },
+  });
+  assert.equal(probeRes.alive, true);
+  assert.equal(seenProbeKey, expectedHex);
+
+  // 4. Refreshing session header source forwards x-flop-session-key on challenge refresh probes
+  await computeChannel.ready();
+  const seenRefreshKeys: Array<string | null> = [];
+  const headerSource = createRefreshingSessionHeaderSource({
+    endpoint: 'https://proxy.flop.fyi',
+    channelId: new Uint8Array(32).fill(0x22),
+    sessionKey: computeChannel.SessionKey.fromSeed(new Uint8Array(32).fill(0x33)),
+    enclaveKey: enclaveBytes,
+    fetchImpl: async (_input, init) => {
+      seenRefreshKeys.push(new Headers(init?.headers).get('x-flop-session-key'));
+      return new Response('', {
+        status: 401,
+        headers: { 'x-flop-session-challenge': 'chal-route-2' },
+      });
+    },
+  });
+  const signedHeaders = await headerSource.sign('POST', '/session/close', '{}');
+  assert.equal(seenRefreshKeys.length, 1);
+  assert.equal(seenRefreshKeys[0], expectedHex);
+  assert.ok(Object.keys(signedHeaders).length > 0);
+
+  // 5. selectDirectSessionOffer surfaces enclaveKey for pre-open routing
+  const offerKey = '0x' + 'cd'.repeat(32);
+  const picked = selectDirectSessionOffer(
+    [
+      {
+        endpoint: 'https://proxy.flop.fyi',
+        model_slug: 'qwen/qwen3-14b',
+        indexerUrl: 'https://flop.fyi',
+        minerSignature: '0x' + '66'.repeat(64),
+        offer: {
+          miner: '5MinerProxy14B1111111111111111111111111111111111',
+          modelHash: '0x' + '44'.repeat(32),
+          precision: 1,
+          enclaveKey: offerKey,
+          minEscrow: flopToRaw(1.0).toString(),
+          maxDuration: '1800',
+          maxTurns: 24,
+          expiry: '2000000',
+          nonce: '1',
+          forward: false,
+        },
+      },
+    ],
+    {
+      agentAddress: '5AgentSelf11111111111111111111111111111111111111',
+      maxFlopRaw: flopToRaw(10.0),
+      minExpiryBlock: 1_798_630n,
+    }
+  );
+  assert.equal(picked?.enclaveKey, offerKey);
 });

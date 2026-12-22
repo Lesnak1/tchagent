@@ -58,6 +58,7 @@ import {
   type RichInitialPromptInput,
   buildMultiTurnFollowUpPrompt,
   buildRichMultiTurnInitialPrompt,
+  buildSessionRouteHeaders,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -84,6 +85,7 @@ export {
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   buildMultiTurnFollowUpPrompt,
   buildRichMultiTurnInitialPrompt,
+  buildSessionRouteHeaders,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -992,6 +994,7 @@ export function selectDirectSessionOffer(
   miner: string;
   endpoint: string;
   model: string;
+  enclaveKey?: string;
   minEscrowRaw: bigint;
   expiryBlock: bigint;
   indexerUrl?: string;
@@ -1027,6 +1030,7 @@ export function selectDirectSessionOffer(
     miner: string;
     endpoint: string;
     model: string;
+    enclaveKey?: string;
     minEscrowRaw: bigint;
     effectiveEscrowRaw: bigint;
     calibratedCap: bigint;
@@ -1145,10 +1149,15 @@ export function selectDirectSessionOffer(
         endpointDeprioritized
           ? 1
           : 0;
+      const enclaveKey =
+        typeof offer.enclaveKey === 'string' && offer.enclaveKey.trim().length > 0
+          ? offer.enclaveKey.trim()
+          : undefined;
       candidates.push({
         miner: offer.miner,
         endpoint: row.endpoint.replace(/\/+$/, ''),
         model: modelSlug,
+        ...(enclaveKey ? { enclaveKey } : {}),
         minEscrowRaw,
         effectiveEscrowRaw,
         calibratedCap,
@@ -1198,6 +1207,7 @@ export function selectDirectSessionOffer(
     miner: best.miner,
     endpoint: best.endpoint,
     model: best.model,
+    ...(best.enclaveKey ? { enclaveKey: best.enclaveKey } : {}),
     minEscrowRaw: best.minEscrowRaw,
     expiryBlock: best.expiryBlock,
     ...(best.indexerUrl ? { indexerUrl: best.indexerUrl } : {}),
@@ -4718,6 +4728,7 @@ export async function spendTestnetCompute(
       let activeIndexerUrl = indexerUrl;
       let selectedCalibratedCap: bigint | undefined;
       let selectedFreeSlots: number | undefined;
+      let targetEnclaveKey: string | undefined;
       let offersInspectedCount: number | undefined;
 
       const recentMiners = Array.from(
@@ -4892,6 +4903,7 @@ export async function spendTestnetCompute(
         targetMiner = selected.miner;
         targetEndpoint = selected.endpoint;
         targetModel = selected.model;
+        targetEnclaveKey = selected.enclaveKey;
         selectedCalibratedCap = selected.calibratedCap;
         selectedFreeSlots = selected.freeSlots;
         if (selected.indexerUrl) {
@@ -4924,7 +4936,11 @@ export async function spendTestnetCompute(
 
       // Zero-burn pre-open endpoint liveness check: verify `/session/info` answers 200 or 401+challenge
       // before signing or locking escrow so dead/502/503/timed-out miners fail over with 0 FLOP burned.
-      const liveness = await probeMinerEndpointLiveness(targetEndpoint);
+      // Pass `x-flop-session-key` (SDK 0.18.0 public session key routing) when the selected offer advertises one.
+      const liveness = await probeMinerEndpointLiveness(
+        targetEndpoint,
+        targetEnclaveKey ? { sessionKeyHex: targetEnclaveKey } : undefined
+      );
       if (!liveness.alive) {
         const reason = `Pre-open liveness probe failed for ${targetEndpoint} (${liveness.reason ?? `HTTP ${liveness.status}`}); aborted before submit (0 FLOP burned).`;
         console.log(`[direct-channel] ${reason}`);
