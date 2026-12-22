@@ -65,6 +65,7 @@ export const DEFAULT_MIN_CLOSE_RESERVE_BLOCKS = 300n; // ~9-10 min reserve for c
 export const DEFAULT_MULTI_TURN_ESCROW_TARIFF_CEILING_BPS = 8_800n; // stop adding turns before hitting 88% of escrow tariff
 export const DEFAULT_MULTI_TURN_CAP_HORIZON_BLOCKS = 120n; // ~4 min burst-cap pacing horizon
 export const DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS = [6_000, 10_000, 15_000] as const;
+export const DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS = [4_000, 6_000, 10_000, 15_000] as const;
 export const DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS = [
   10_000,
   15_000,
@@ -73,6 +74,8 @@ export const DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS = [
   30_000,
   30_000,
 ] as const;
+export const DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS = 60_000;
+export const DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS = 300_000;
 export const DEFAULT_SESSION_CHALLENGE_TTL_MS = 30_000; // auto-refresh x-flop-session-challenge before miner rotation causes 401
 export const DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS = 4_500;
 
@@ -504,6 +507,67 @@ export function computeMultiTurnContinuationDecision(
   }
 
   return { continueTurns: true, reason: 'within_all_guards' };
+}
+
+export interface AllowancePacingWaitInput {
+  projectedTotalGn: bigint;
+  effectiveCapGflops: bigint;
+  elapsedAuthoredBlocks: bigint;
+  maxDurationBlocks: bigint;
+  remainingChannelBlocks: bigint;
+  blockMs: bigint;
+  nowMs: number;
+  turnBudgetDeadlineMs: number;
+  minCloseReserveBlocks?: bigint;
+  capHorizonBlocks?: bigint;
+  maxWaitMs?: number;
+}
+
+/**
+ * Computes a bounded pacing wait (ms) when fast high-G_n dossier turns outpace the channel's
+ * current `effectiveCap * (elapsed + horizon)` allowance while plenty of turn budget and channel
+ * lifetime remain. Returns `0` if already unlocked, `2_000..maxWaitMs` if a brief wait unlocks the
+ * next turn, or `null` if waiting would exceed `maxWaitMs`, remaining turn budget, or channel lifetime.
+ */
+export function computeAllowancePacingWaitMs(input: AllowancePacingWaitInput): number | null {
+  if (
+    input.effectiveCapGflops <= 0n ||
+    input.projectedTotalGn <= 0n ||
+    input.blockMs <= 0n
+  ) {
+    return null;
+  }
+  const minReserve = input.minCloseReserveBlocks ?? DEFAULT_MIN_CLOSE_RESERVE_BLOCKS;
+  const capHorizon = input.capHorizonBlocks ?? DEFAULT_MULTI_TURN_CAP_HORIZON_BLOCKS;
+  const maxWaitMs = Math.max(
+    5_000,
+    input.maxWaitMs ?? DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS
+  );
+  const safeMaxDurBlocks = (input.maxDurationBlocks * 65n) / 100n;
+  const elapsedSafe = input.elapsedAuthoredBlocks > 0n ? input.elapsedAuthoredBlocks : 1n;
+
+  const requiredAllowedBlocks =
+    (input.projectedTotalGn + input.effectiveCapGflops - 1n) / input.effectiveCapGflops;
+  if (requiredAllowedBlocks > safeMaxDurBlocks) {
+    return null;
+  }
+  const currentAllowedBlocks = elapsedSafe + capHorizon;
+  if (requiredAllowedBlocks <= currentAllowedBlocks) {
+    return 0;
+  }
+  const extraBlocksNeeded = requiredAllowedBlocks - currentAllowedBlocks + 2n;
+  if (input.remainingChannelBlocks <= minReserve + extraBlocksNeeded + 30n) {
+    return null;
+  }
+  const waitMsBig = extraBlocksNeeded * input.blockMs;
+  if (waitMsBig > BigInt(maxWaitMs)) {
+    return null;
+  }
+  const waitMs = Number(waitMsBig);
+  if (input.nowMs + waitMs + 45_000 >= input.turnBudgetDeadlineMs) {
+    return null;
+  }
+  return Math.max(2_000, waitMs);
 }
 
 export interface RichInitialPromptInput {
@@ -1838,7 +1902,7 @@ export async function runMultiTurnDirectSession(
     sess: ReturnType<typeof ChannelSession.fromOpenChannel>
   ) => {
     const gn = sess.aggregateGn();
-    const waitDeadline = Date.now() + 240_000;
+    const waitDeadline = Date.now() + DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS;
     for (;;) {
       const { block, channel } = await snapshot();
       if (!channel || channel.state !== 'Open') {
@@ -2097,20 +2161,46 @@ export async function runMultiTurnDirectSession(
       );
     }
 
-    // Fetch authenticated miner /session/info with auto-refreshing challenge auth & public session key routing
+    // Fetch authenticated miner /session/info with auto-refreshing challenge auth, public session key
+    // routing, and bounded 401/503 retries so 2-5s miner-node finality lag never abandons a paid channel.
+    const maxInfoRetries = DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS.length;
     let info: Awaited<ReturnType<typeof fetchMinerSessionInfo>>;
-    if (!authSource) {
-      info = await fetchMinerSessionInfo(endpoint, routeHeaders, AbortSignal.timeout(60_000));
-    } else {
-      const infoSig = await authSource.sign('GET', '/session/info', '');
-      info = await fetchMinerSessionInfo(
-        endpoint,
-        {
-          ...routeHeaders,
-          ...infoSig,
-        },
-        AbortSignal.timeout(60_000)
-      );
+    for (let infoAttempt = 0; ; infoAttempt++) {
+      try {
+        if (!authSource) {
+          info = await fetchMinerSessionInfo(endpoint, routeHeaders, AbortSignal.timeout(60_000));
+        } else {
+          if (infoAttempt > 0) {
+            await authSource.refreshChallenge(true).catch(() => {});
+          }
+          const infoSig = await authSource.sign('GET', '/session/info', '');
+          info = await fetchMinerSessionInfo(
+            endpoint,
+            {
+              ...routeHeaders,
+              ...infoSig,
+            },
+            AbortSignal.timeout(60_000)
+          );
+        }
+        break;
+      } catch (infoErr) {
+        const delayMs = DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS[infoAttempt];
+        if (
+          infoAttempt < maxInfoRetries &&
+          delayMs !== undefined &&
+          isRetryableMinerOpenError(infoErr) &&
+          Date.now() + delayMs + 45_000 < turnBudgetDeadlineMs
+        ) {
+          const msg = infoErr instanceof Error ? infoErr.message : String(infoErr);
+          console.log(
+            `[multi-turn] /session/info hit transient error (${msg.slice(0, 140)}); refreshing challenge & retrying in ${Math.round(delayMs / 1000)}s (${infoAttempt + 1}/${maxInfoRetries}) so paid channel is not abandoned...`
+          );
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+        throw infoErr;
+      }
     }
 
     const advertised = info.modelIdentity;
@@ -2289,52 +2379,83 @@ export async function runMultiTurnDirectSession(
 
         // Refresh finalized head before every turn >= 1 so elapsedBlocks, remainingBlocks,
         // and calibrated cap allowance are strictly live before each high-G_n prefill turn.
-        const snap = await snapshot().catch(() => null);
-        if (snap) {
-          lastObservedBlock = snap.block;
-          if (snap.channel) {
-            const c = snap.channel;
-            effectiveCap =
-              c.snapshotCap !== null && c.currentCap !== null
-                ? c.snapshotCap < c.currentCap
-                  ? c.snapshotCap
-                  : c.currentCap
-                : c.snapshotCap ?? c.currentCap;
+        const refreshAndEvaluate = async () => {
+          const snap = await snapshot().catch(() => null);
+          if (snap) {
+            lastObservedBlock = snap.block;
+            if (snap.channel) {
+              const c = snap.channel;
+              effectiveCap =
+                c.snapshotCap !== null && c.currentCap !== null
+                  ? c.snapshotCap < c.currentCap
+                    ? c.snapshotCap
+                    : c.currentCap
+                  : c.snapshotCap ?? c.currentCap;
+            }
+          }
+          const elapsedBlocks =
+            lastObservedBlock > opened.authoredOpenedAt
+              ? lastObservedBlock - opened.authoredOpenedAt
+              : 1n;
+          const remainingBlocks =
+            opened.openedAt + opened.maxDuration > lastObservedBlock
+              ? opened.openedAt + opened.maxDuration - lastObservedBlock
+              : 0n;
+          const decision = computeMultiTurnContinuationDecision({
+            turnsCompleted: session!.turnsVerified(),
+            maxTurns: effectiveMaxTurns,
+            nowMs: Date.now(),
+            turnBudgetDeadlineMs,
+            remainingChannelBlocks: remainingBlocks,
+            aggregateGn: session!.aggregateGn(),
+            lastTurnGn,
+            escrowRaw: options.maxFlop,
+            pricePerGn: opened.pricePerGn,
+            basePerTurn,
+            effectiveCapGflops: effectiveCap,
+            elapsedAuthoredBlocks: elapsedBlocks,
+            maxDurationBlocks: opened.maxDuration,
+            nextContextChars,
+            nextWireBodyBytes,
+            lastTurnDurationMs,
+            slowTurnCutoffMs,
+          });
+          return { elapsedBlocks, remainingBlocks, decision };
+        };
+
+        let evalState = await refreshAndEvaluate();
+        if (
+          !evalState.decision.continueTurns &&
+          evalState.decision.reason.startsWith('projected_gn_near_calibrated_cap') &&
+          effectiveCap !== null &&
+          effectiveCap > 0n
+        ) {
+          const growthNum =
+            session.turnsVerified() >= 2 && lastTurnGn >= 250_000n ? 115n : 135n;
+          const estNextGn = lastTurnGn > 0n ? (lastTurnGn * growthNum) / 100n : 60_000n;
+          const waitMs = computeAllowancePacingWaitMs({
+            projectedTotalGn: session.aggregateGn() + estNextGn,
+            effectiveCapGflops: effectiveCap,
+            elapsedAuthoredBlocks: evalState.elapsedBlocks,
+            maxDurationBlocks: opened.maxDuration,
+            remainingChannelBlocks: evalState.remainingBlocks,
+            blockMs,
+            nowMs: Date.now(),
+            turnBudgetDeadlineMs,
+          });
+          if (waitMs !== null && waitMs > 0) {
+            console.log(
+              `[multi-turn] Pacing ${Math.round(waitMs / 1000)}s for calibrated cap allowance to advance before turn #${turnIdx + 1} (aggGn=${session.aggregateGn().toString()}, cap=${effectiveCap.toString()} G_n/block)...`
+            );
+            await new Promise((r) => setTimeout(r, waitMs));
+            evalState = await refreshAndEvaluate();
           }
         }
-        const elapsedBlocks =
-          lastObservedBlock > opened.authoredOpenedAt
-            ? lastObservedBlock - opened.authoredOpenedAt
-            : 1n;
-        const remainingBlocks =
-          opened.openedAt + opened.maxDuration > lastObservedBlock
-            ? opened.openedAt + opened.maxDuration - lastObservedBlock
-            : 0n;
 
-        const decision = computeMultiTurnContinuationDecision({
-          turnsCompleted: session.turnsVerified(),
-          maxTurns: effectiveMaxTurns,
-          nowMs: Date.now(),
-          turnBudgetDeadlineMs,
-          remainingChannelBlocks: remainingBlocks,
-          aggregateGn: session.aggregateGn(),
-          lastTurnGn,
-          escrowRaw: options.maxFlop,
-          pricePerGn: opened.pricePerGn,
-          basePerTurn,
-          effectiveCapGflops: effectiveCap,
-          elapsedAuthoredBlocks: elapsedBlocks,
-          maxDurationBlocks: opened.maxDuration,
-          nextContextChars,
-          nextWireBodyBytes,
-          lastTurnDurationMs,
-          slowTurnCutoffMs,
-        });
-
-        if (!decision.continueTurns) {
-          stopReason = decision.reason;
+        if (!evalState.decision.continueTurns) {
+          stopReason = evalState.decision.reason;
           console.log(
-            `[multi-turn] Stopping after ${session.turnsVerified()} verified turn(s) (aggGn=${session.aggregateGn().toString()}): ${decision.reason}`
+            `[multi-turn] Stopping after ${session.turnsVerified()} verified turn(s) (aggGn=${session.aggregateGn().toString()}): ${evalState.decision.reason}`
           );
           break;
         }

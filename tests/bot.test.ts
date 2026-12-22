@@ -57,13 +57,16 @@ import {
   DEFAULT_MAX_USED_OFFER_NONCE_CHECKS,
   DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
+  DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+  DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
   DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
   DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS,
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
@@ -87,6 +90,7 @@ import {
   buildTestnetRpcCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
+  computeAllowancePacingWaitMs,
   computeDynamicFeeReserveRaw,
   computeFaucetSkipBalanceFloorRaw,
   computeMultiTurnContinuationDecision,
@@ -3307,4 +3311,69 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
     }
   );
   assert.equal(pickTight14OverExp32?.miner, m14Tight);
+
+  // 6. Live-log fixes: /session/info retry schedule, 5m allowance wait, and bounded allowance pacing
+  assert.equal(DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS.length, 4);
+  assert.equal(DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS, 60_000);
+  assert.equal(DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS, 300_000);
+  assert.equal(isRetryableMinerOpenError(new Error('miner /session/info → 401')), true);
+
+  // Reproducing Run #51120731475 (cap=17,562, elapsed=40, projected=3,156,325, 540s budget left):
+  // waits ~44s (22 blocks @ 2s) instead of quitting early at 58s!
+  const pace44s = computeAllowancePacingWaitMs({
+    projectedTotalGn: 3_156_325n,
+    effectiveCapGflops: 17_562n,
+    elapsedAuthoredBlocks: 40n,
+    maxDurationBlocks: 1_800n,
+    remainingChannelBlocks: 1_760n,
+    blockMs: 2_000n,
+    nowMs: 1_000_000,
+    turnBudgetDeadlineMs: 1_540_000,
+  });
+  assert.equal(pace44s, 44_000);
+
+  // Already unlocked -> returns 0 (no wait)
+  assert.equal(
+    computeAllowancePacingWaitMs({
+      projectedTotalGn: 2_000_000n,
+      effectiveCapGflops: 17_562n,
+      elapsedAuthoredBlocks: 40n,
+      maxDurationBlocks: 1_800n,
+      remainingChannelBlocks: 1_760n,
+      blockMs: 2_000n,
+      nowMs: 1_000_000,
+      turnBudgetDeadlineMs: 1_540_000,
+    }),
+    0
+  );
+
+  // Slow cap needing > 60s wait -> returns null (stop cleanly and settle)
+  assert.equal(
+    computeAllowancePacingWaitMs({
+      projectedTotalGn: 3_156_325n,
+      effectiveCapGflops: 4_000n,
+      elapsedAuthoredBlocks: 40n,
+      maxDurationBlocks: 1_800n,
+      remainingChannelBlocks: 1_760n,
+      blockMs: 2_000n,
+      nowMs: 1_000_000,
+      turnBudgetDeadlineMs: 1_540_000,
+    }),
+    null
+  );
+
+  // Insufficient remaining turn budget (< wait + 45s) -> returns null
+  assert.equal(
+    computeAllowancePacingWaitMs({
+      projectedTotalGn: 3_156_325n,
+      effectiveCapGflops: 17_562n,
+      elapsedAuthoredBlocks: 40n,
+      maxDurationBlocks: 1_800n,
+      remainingChannelBlocks: 1_760n,
+      blockMs: 2_000n,
+      nowMs: 1_000_000,
+      turnBudgetDeadlineMs: 1_070_000,
+    }),
+    null
+  );
 });

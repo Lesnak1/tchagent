@@ -43,17 +43,21 @@ import {
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS,
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
+  DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+  DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
   DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
   DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS,
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
+  type AllowancePacingWaitInput,
   type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
@@ -65,6 +69,7 @@ import {
   buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
+  computeAllowancePacingWaitMs,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -83,14 +88,17 @@ export {
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS,
   DEFAULT_MIN_CLOSE_RESERVE_BLOCKS,
+  DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+  DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS,
   DEFAULT_MULTI_TURN_MAX_TURNS,
   DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
   DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS,
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
@@ -99,6 +107,7 @@ export {
   buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
+  computeAllowancePacingWaitMs,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -108,6 +117,7 @@ export {
   isTransientMinerTurnRejection,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
+  type AllowancePacingWaitInput,
   type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
@@ -4201,79 +4211,87 @@ async function fetchMinerCapacityProfiles(
         ? Math.max(1, Number(maxResRaw))
         : DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER;
     const unique = Array.from(new Set(miners)).slice(0, 90);
+    // Chunk into 10 miners (30 storage reads) per batch so community backup RPCs (e.g. PublicNode)
+    // never drop the WebSocket with `1013:: Internal Error` on a 270-query burst.
+    const minerBatchSize = 10;
     await withBoundedTimeout(
-      Promise.all(
-        unique.map(async (miner) => {
-          try {
-            const [burstOpt, rateRes, resListRes] = await Promise.all([
-              typeof burstQueryFn === 'function' ? burstQueryFn(miner).catch(() => null) : Promise.resolve(null),
-              typeof rateQueryFn === 'function' ? rateQueryFn(miner).catch(() => null) : Promise.resolve(null),
-              typeof resQueryFn === 'function' ? resQueryFn(miner).catch(() => null) : Promise.resolve(null),
-            ]);
+      (async () => {
+        for (let offset = 0; offset < unique.length; offset += minerBatchSize) {
+          const batch = unique.slice(offset, offset + minerBatchSize);
+          await Promise.all(
+            batch.map(async (miner) => {
+              try {
+                const [burstOpt, rateRes, resListRes] = await Promise.all([
+                  typeof burstQueryFn === 'function' ? burstQueryFn(miner).catch(() => null) : Promise.resolve(null),
+                  typeof rateQueryFn === 'function' ? rateQueryFn(miner).catch(() => null) : Promise.resolve(null),
+                  typeof resQueryFn === 'function' ? resQueryFn(miner).catch(() => null) : Promise.resolve(null),
+                ]);
 
-            let burstCap = 0n;
-            if (burstOpt?.isSome && typeof burstOpt.unwrap === 'function') {
-              const entry = burstOpt.unwrap();
-              const capStr = entry?.capGflopsPerSec?.toString();
-              const accStr = entry?.acceptedAt?.toString();
-              if (capStr && /^\d+$/.test(capStr)) {
-                const parsedCap = BigInt(capStr);
-                const expired =
-                  lease > 0n &&
-                  accStr &&
-                  /^\d+$/.test(accStr) &&
-                  finalizedBlock >= BigInt(accStr) + lease;
-                if (!expired && parsedCap > 0n) {
-                  burstCap = parsedCap;
-                  burstCaps[miner] = parsedCap;
+                let burstCap = 0n;
+                if (burstOpt?.isSome && typeof burstOpt.unwrap === 'function') {
+                  const entry = burstOpt.unwrap();
+                  const capStr = entry?.capGflopsPerSec?.toString();
+                  const accStr = entry?.acceptedAt?.toString();
+                  if (capStr && /^\d+$/.test(capStr)) {
+                    const parsedCap = BigInt(capStr);
+                    const expired =
+                      lease > 0n &&
+                      accStr &&
+                      /^\d+$/.test(accStr) &&
+                      finalizedBlock >= BigInt(accStr) + lease;
+                    if (!expired && parsedCap > 0n) {
+                      burstCap = parsedCap;
+                      burstCaps[miner] = parsedCap;
+                    }
+                  }
                 }
-              }
-            }
 
-            let reservationRate = 0n;
-            if (rateRes) {
-              const jsonVal = typeof rateRes.toJSON === 'function' ? rateRes.toJSON() : rateRes.toString?.();
-              const rawStr =
-                typeof jsonVal === 'number' || typeof jsonVal === 'string' || typeof jsonVal === 'bigint'
-                  ? String(jsonVal).trim()
-                  : '';
-              if (/^\d+$/.test(rawStr)) {
-                reservationRate = BigInt(rawStr);
-              }
-            }
+                let reservationRate = 0n;
+                if (rateRes) {
+                  const jsonVal = typeof rateRes.toJSON === 'function' ? rateRes.toJSON() : rateRes.toString?.();
+                  const rawStr =
+                    typeof jsonVal === 'number' || typeof jsonVal === 'string' || typeof jsonVal === 'bigint'
+                      ? String(jsonVal).trim()
+                      : '';
+                  if (/^\d+$/.test(rawStr)) {
+                    reservationRate = BigInt(rawStr);
+                  }
+                }
 
-            const rawRes =
-              resListRes && typeof resListRes.toJSON === 'function' ? resListRes.toJSON() : [];
-            const reservations: Array<{
-              rateGnPerSec: bigint | number | string;
-              lapsesAt: bigint | number | string;
-            }> = Array.isArray(rawRes)
-              ? rawRes.filter(
-                  (item): item is { rateGnPerSec: bigint | number | string; lapsesAt: bigint | number | string } =>
-                    Boolean(
-                      item &&
-                        typeof item === 'object' &&
-                        'rateGnPerSec' in item &&
-                        'lapsesAt' in item
+                const rawRes =
+                  resListRes && typeof resListRes.toJSON === 'function' ? resListRes.toJSON() : [];
+                const reservations: Array<{
+                  rateGnPerSec: bigint | number | string;
+                  lapsesAt: bigint | number | string;
+                }> = Array.isArray(rawRes)
+                  ? rawRes.filter(
+                      (item): item is { rateGnPerSec: bigint | number | string; lapsesAt: bigint | number | string } =>
+                        Boolean(
+                          item &&
+                            typeof item === 'object' &&
+                            'rateGnPerSec' in item &&
+                            'lapsesAt' in item
+                        )
                     )
-                )
-              : [];
+                  : [];
 
-            if (burstCap > 0n || reservationRate > 0n || reservations.length > 0) {
-              profiles[miner] = evaluateMinerCapacityProfile({
-                burstCap,
-                reservationRate,
-                reservations,
-                currentBlock: finalizedBlock,
-                maxReservations,
-              });
-            }
-          } catch {
-            // Skip individual miner capacity lookup failure
-          }
-        })
-      ),
-      8_000,
+                if (burstCap > 0n || reservationRate > 0n || reservations.length > 0) {
+                  profiles[miner] = evaluateMinerCapacityProfile({
+                    burstCap,
+                    reservationRate,
+                    reservations,
+                    currentBlock: finalizedBlock,
+                    maxReservations,
+                  });
+                }
+              } catch {
+                // Skip individual miner capacity lookup failure
+              }
+            })
+          );
+        }
+      })(),
+      12_000,
       'minerCapacityProfiles'
     );
   } catch {
@@ -4331,7 +4349,7 @@ async function fetchUsedOfferNonceKeys(
       if (pairs.length >= limit) break;
     }
 
-    const batchSize = 30;
+    const batchSize = 15;
     await withBoundedTimeout(
       (async () => {
         for (let offset = 0; offset < pairs.length; offset += batchSize) {
@@ -4350,7 +4368,7 @@ async function fetchUsedOfferNonceKeys(
           );
         }
       })(),
-      8_000,
+      10_000,
       'computeChannel.usedOfferNonces'
     );
   } catch {
