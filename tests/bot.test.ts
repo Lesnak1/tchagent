@@ -70,6 +70,7 @@ import {
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
+  ELITE_PER_CHANNEL_CAP_GFLOPS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_BACKUP_RPC_URLS,
   FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES,
@@ -78,7 +79,9 @@ import {
   FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW,
   MIN_FAST_SETTLEMENT_CAP_GFLOPS,
   MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS,
+  MIN_REALISTIC_FINALIZED_BLOCK_MS,
   MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE,
+  PREFERRED_FAST_PER_CHANNEL_CAP_GFLOPS,
   PreflightFeeAbortError,
   buildMultiTurnFollowUpPrompt,
   buildMultiTurnWarmupPrompt,
@@ -91,6 +94,7 @@ import {
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
   computeAllowancePacingWaitMs,
+  computeCapAdjustedDossierChars,
   computeDynamicFeeReserveRaw,
   computeFaucetSkipBalanceFloorRaw,
   computeMultiTurnContinuationDecision,
@@ -3312,25 +3316,28 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
   );
   assert.equal(pickTight14OverExp32?.miner, m14Tight);
 
-  // 6. Live-log fixes: /session/info retry schedule, 5m allowance wait, and bounded allowance pacing
+  // 6. Live-log fixes: /session/info retry schedule, 5m allowance wait, realistic 1.65s block pacing, and cap-tiered dossier sizing
   assert.equal(DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS.length, 4);
-  assert.equal(DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS, 60_000);
+  assert.equal(DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS, 75_000);
   assert.equal(DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS, 300_000);
+  assert.equal(MIN_REALISTIC_FINALIZED_BLOCK_MS, 1_650n);
+  assert.equal(PREFERRED_FAST_PER_CHANNEL_CAP_GFLOPS, 6_000n);
+  assert.equal(ELITE_PER_CHANNEL_CAP_GFLOPS, 12_000n);
   assert.equal(isRetryableMinerOpenError(new Error('miner /session/info → 401')), true);
 
-  // Reproducing Run #51120731475 (cap=17,562, elapsed=40, projected=3,156,325, 540s budget left):
-  // waits ~44s (22 blocks @ 2s) instead of quitting early at 58s!
-  const pace44s = computeAllowancePacingWaitMs({
+  // Reproducing Run #51120731475 (cap=17,562, elapsed=40, projected=3,156,325, babe.expectedBlockTime=1000ms):
+  // required=180, current=160 -> extra=20 + 5 jitter = 25 blocks @ 1.65s = 41,250ms (no 1-4 block undershoot!)
+  const paceRealistic = computeAllowancePacingWaitMs({
     projectedTotalGn: 3_156_325n,
     effectiveCapGflops: 17_562n,
     elapsedAuthoredBlocks: 40n,
     maxDurationBlocks: 1_800n,
     remainingChannelBlocks: 1_760n,
-    blockMs: 2_000n,
+    blockMs: 1_000n,
     nowMs: 1_000_000,
     turnBudgetDeadlineMs: 1_540_000,
   });
-  assert.equal(pace44s, 44_000);
+  assert.equal(paceRealistic, 41_250);
 
   // Already unlocked -> returns 0 (no wait)
   assert.equal(
@@ -3340,14 +3347,14 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
       elapsedAuthoredBlocks: 40n,
       maxDurationBlocks: 1_800n,
       remainingChannelBlocks: 1_760n,
-      blockMs: 2_000n,
+      blockMs: 1_000n,
       nowMs: 1_000_000,
       turnBudgetDeadlineMs: 1_540_000,
     }),
     0
   );
 
-  // Slow cap needing > 60s wait -> returns null (stop cleanly and settle)
+  // Slow cap needing > 75s wait -> returns null (stop cleanly and settle)
   assert.equal(
     computeAllowancePacingWaitMs({
       projectedTotalGn: 3_156_325n,
@@ -3355,7 +3362,7 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
       elapsedAuthoredBlocks: 40n,
       maxDurationBlocks: 1_800n,
       remainingChannelBlocks: 1_760n,
-      blockMs: 2_000n,
+      blockMs: 1_000n,
       nowMs: 1_000_000,
       turnBudgetDeadlineMs: 1_540_000,
     }),
@@ -3370,10 +3377,77 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
       elapsedAuthoredBlocks: 40n,
       maxDurationBlocks: 1_800n,
       remainingChannelBlocks: 1_760n,
-      blockMs: 2_000n,
+      blockMs: 1_000n,
       nowMs: 1_000_000,
       turnBudgetDeadlineMs: 1_070_000,
     }),
     null
   );
+
+  // 7. Cap-tiered dossier sizing: Stage-5 gpu-probe (>=6k) keeps full 76k target, mid (3.5k-5.9k) gets 48k, choked (<3.5k) gets 28k
+  assert.equal(computeCapAdjustedDossierChars(76_000, 17_562n), 76_000);
+  assert.equal(computeCapAdjustedDossierChars(76_000, 6_524n), 76_000);
+  assert.equal(computeCapAdjustedDossierChars(76_000, 4_705n), 48_000);
+  assert.equal(computeCapAdjustedDossierChars(76_000, 3_534n), 48_000);
+  assert.equal(computeCapAdjustedDossierChars(76_000, 2_290n), 28_000);
+
+  // 8. Cap-speed tiering beats short-duration tie: elite 17.5k G/s (3600b) & gpu-probe 6.8k G/s (3600b) outrank legacy 3.5k G/s (1800b)
+  const mElite3600 = '5MinerElite3600111111111111111111111111111111111';
+  const mProbe3600 = '5MinerProbe3600111111111111111111111111111111111';
+  const mSlow1800 = '5MinerSlow18001111111111111111111111111111111111';
+  const capBlock = 1_834_821n;
+  const speedProfiles: Record<string, MinerCapacityProfile> = {
+    [mElite3600]: evaluateMinerCapacityProfile({
+      burstCap: 351_240n,
+      reservationRate: 17_562n,
+      reservations: Array.from({ length: 3 }, () => ({ rateGnPerSec: 17_562n, lapsesAt: capBlock + 500n })),
+      currentBlock: capBlock,
+    }),
+    [mProbe3600]: evaluateMinerCapacityProfile({
+      burstCap: 165_412n,
+      reservationRate: 6_800n,
+      reservations: Array.from({ length: 4 }, () => ({ rateGnPerSec: 6_800n, lapsesAt: capBlock + 500n })),
+      currentBlock: capBlock,
+    }),
+    [mSlow1800]: evaluateMinerCapacityProfile({
+      burstCap: 56_544n,
+      reservationRate: 3_534n,
+      reservations: Array.from({ length: 4 }, () => ({ rateGnPerSec: 3_534n, lapsesAt: capBlock + 500n })),
+      currentBlock: capBlock,
+    }),
+  };
+  const speedOffers: IndexerSessionOfferRow[] = [
+    {
+      ...makeOffer({ miner: mSlow1800, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0 }),
+      offer: { ...makeOffer({ miner: mSlow1800, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0 }).offer, maxDuration: '1800', expiry: (capBlock + 1000n).toString() },
+    },
+    {
+      ...makeOffer({ miner: mProbe3600, model: 'qwen/qwen3-14b', minEscrowFlop: 1.15 }),
+      offer: { ...makeOffer({ miner: mProbe3600, model: 'qwen/qwen3-14b', minEscrowFlop: 1.15 }).offer, maxDuration: '3600', expiry: (capBlock + 1000n).toString() },
+    },
+    {
+      ...makeOffer({ miner: mElite3600, model: 'qwen/qwen3-14b', minEscrowFlop: 1.15 }),
+      offer: { ...makeOffer({ miner: mElite3600, model: 'qwen/qwen3-14b', minEscrowFlop: 1.15 }).offer, maxDuration: '3600', expiry: (capBlock + 1000n).toString() },
+    },
+  ];
+  const pickElite = selectDirectSessionOffer(speedOffers, {
+    agentAddress: '5AgentSelf11111111111111111111111111111111111111',
+    maxFlopRaw: flopToRaw(10.5),
+    minExpiryBlock: capBlock,
+    minEffectiveEscrowRaw: flopToRaw(3.4),
+    estimatedOpenFeeRaw: openFee100x,
+    minerCapacityProfiles: speedProfiles,
+  });
+  assert.equal(pickElite?.miner, mElite3600);
+
+  const pickProbe = selectDirectSessionOffer(speedOffers, {
+    agentAddress: '5AgentSelf11111111111111111111111111111111111111',
+    maxFlopRaw: flopToRaw(10.5),
+    minExpiryBlock: capBlock,
+    minEffectiveEscrowRaw: flopToRaw(3.4),
+    estimatedOpenFeeRaw: openFee100x,
+    excludeMiners: [mElite3600],
+    minerCapacityProfiles: speedProfiles,
+  });
+  assert.equal(pickProbe?.miner, mProbe3600);
 });

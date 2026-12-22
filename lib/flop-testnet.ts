@@ -57,6 +57,7 @@ import {
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
+  MIN_REALISTIC_FINALIZED_BLOCK_MS,
   type AllowancePacingWaitInput,
   type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
@@ -70,6 +71,7 @@ import {
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
   computeAllowancePacingWaitMs,
+  computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -102,12 +104,14 @@ export {
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
+  MIN_REALISTIC_FINALIZED_BLOCK_MS,
   buildMultiTurnFollowUpPrompt,
   buildMultiTurnWarmupPrompt,
   buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
   computeAllowancePacingWaitMs,
+  computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -326,6 +330,10 @@ export const MIN_FAST_SETTLEMENT_CAP_GFLOPS = 120n;
 // channels to ~133k-275k G_n inside the settlement pacing horizon, whereas >= 3,000 G_n/sec (4,060-12,281+)
 // comfortably settle 600k-2M+ G_n per channel.
 export const MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS = 3_000n;
+// Stage-5 GPU-probe miners (`6,400-7,700+ G_n/s`) and elite fast miners (`12,000+ G_n/s`) settle 3x-5x more G_n
+// per channel than `3,500 G_n/s` legacy miners and should always be prioritized ahead of short-duration ties.
+export const PREFERRED_FAST_PER_CHANNEL_CAP_GFLOPS = 6_000n;
+export const ELITE_PER_CHANNEL_CAP_GFLOPS = 12_000n;
 // On-chain `computeChannel.consts.maxCapacityReservationsPerMiner` default (verified live = 64).
 export const DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER = 64;
 // Prefer offers with maxDuration <= 1,800 blocks (~38-60 min) over 3,600-block (~2h) offers so a broken miner refunds faster.
@@ -1067,6 +1075,7 @@ export function selectDirectSessionOffer(
     calibratedCap: bigint;
     freeSlots?: number;
     slowCapPenalty: number;
+    capSpeedTier: number;
     lowHeadroomPenalty: number;
     expiryBlock: bigint;
     indexerUrl?: string;
@@ -1164,6 +1173,15 @@ export function selectDirectSessionOffer(
       const uncalibratedWhenProfilesPresent = hasCapacityProfiles && calibratedCap === 0n;
       const slowCapPenalty =
         slowPerChannelCap || slowBurstCap || uncalibratedWhenProfilesPresent ? 1 : 0;
+      const capSpeedTier = !hasCapacityProfiles
+        ? 0
+        : calibratedCap >= ELITE_PER_CHANNEL_CAP_GFLOPS
+          ? 0
+          : calibratedCap >= PREFERRED_FAST_PER_CHANNEL_CAP_GFLOPS
+            ? 1
+            : calibratedCap >= MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS
+              ? 2
+              : 3;
       const lowHeadroomPenalty = capProfile !== undefined && capProfile.freeSlots <= 1 ? 1 : 0;
       const normalizedIndexer =
         typeof row.indexerUrl === 'string'
@@ -1199,6 +1217,7 @@ export function selectDirectSessionOffer(
         calibratedCap,
         ...(capProfile !== undefined ? { freeSlots: capProfile.freeSlots } : {}),
         slowCapPenalty,
+        capSpeedTier,
         lowHeadroomPenalty,
         expiryBlock,
         indexerUrl: row.indexerUrl,
@@ -1227,6 +1246,7 @@ export function selectDirectSessionOffer(
     if (a.lowHeadroomPenalty !== b.lowHeadroomPenalty) {
       return a.lowHeadroomPenalty - b.lowHeadroomPenalty;
     }
+    if (a.capSpeedTier !== b.capSpeedTier) return a.capSpeedTier - b.capSpeedTier;
     if (a.shortDurationPenalty !== b.shortDurationPenalty) {
       return a.shortDurationPenalty - b.shortDurationPenalty;
     }

@@ -74,8 +74,9 @@ export const DEFAULT_MULTI_TURN_OPEN_BUSY_RETRY_DELAYS_MS = [
   30_000,
   30_000,
 ] as const;
-export const DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS = 60_000;
+export const DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS = 75_000;
 export const DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS = 300_000;
+export const MIN_REALISTIC_FINALIZED_BLOCK_MS = 1_650n; // Testnet babe.expectedBlockTime=1000ms while real finalized head averages ~1.5-1.6s/block
 export const DEFAULT_SESSION_CHALLENGE_TTL_MS = 30_000; // auto-refresh x-flop-session-challenge before miner rotation causes 401
 export const DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS = 4_500;
 
@@ -555,11 +556,17 @@ export function computeAllowancePacingWaitMs(input: AllowancePacingWaitInput): n
   if (requiredAllowedBlocks <= currentAllowedBlocks) {
     return 0;
   }
-  const extraBlocksNeeded = requiredAllowedBlocks - currentAllowedBlocks + 2n;
+  // Account for GRANDPA finality jitter (+5 blocks) and real ~1.65s/block Testnet cadence
+  // (babe.expectedBlockTime reports 1000ms, causing 1-4 block undershoots if used raw).
+  const extraBlocksNeeded = requiredAllowedBlocks - currentAllowedBlocks + 5n;
   if (input.remainingChannelBlocks <= minReserve + extraBlocksNeeded + 30n) {
     return null;
   }
-  const waitMsBig = extraBlocksNeeded * input.blockMs;
+  const effectiveBlockMs =
+    input.blockMs > MIN_REALISTIC_FINALIZED_BLOCK_MS
+      ? input.blockMs
+      : MIN_REALISTIC_FINALIZED_BLOCK_MS;
+  const waitMsBig = extraBlocksNeeded * effectiveBlockMs;
   if (waitMsBig > BigInt(maxWaitMs)) {
     return null;
   }
@@ -567,7 +574,33 @@ export function computeAllowancePacingWaitMs(input: AllowancePacingWaitInput): n
   if (input.nowMs + waitMs + 45_000 >= input.turnBudgetDeadlineMs) {
     return null;
   }
-  return Math.max(2_000, waitMs);
+  return Math.max(3_000, waitMs);
+}
+
+/**
+ * Scales the initial organic dossier character target to match the channel's calibrated per-channel
+ * throughput cap so Stage-5 GPU-probe miners (`>= 6,000 G_n/block`) keep the full 67.8k+ dossier,
+ * mid-cap miners (`3,500-5,999`) run a rich 48k dossier (~460k G_n/turn), and only choked miners
+ * (`< 3,500`) drop to 28k.
+ */
+export function computeCapAdjustedDossierChars(
+  targetChars: number,
+  effectiveCapGflops?: bigint | null
+): number {
+  const clampedTarget = Math.max(
+    DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
+    Math.min(targetChars, DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS - 16_000)
+  );
+  if (effectiveCapGflops === undefined || effectiveCapGflops === null || effectiveCapGflops <= 0n) {
+    return clampedTarget;
+  }
+  if (effectiveCapGflops >= 6_000n) {
+    return clampedTarget;
+  }
+  if (effectiveCapGflops >= 3_500n) {
+    return Math.min(clampedTarget, 48_000);
+  }
+  return Math.min(clampedTarget, 28_000);
 }
 
 export interface RichInitialPromptInput {
@@ -2314,15 +2347,12 @@ export async function runMultiTurnDirectSession(
           : opened.currentCap
         : opened.snapshotCap ?? opened.currentCap;
 
-    // Cap initial dossier size on slow-cap miners (< 10k G_n/block) so Turn #2 stays comfortably
-    // inside the calibrated settlement allowance horizon without waiting out extra minutes.
-    let activeDossierTargetChars = Math.min(
+    // Scale initial dossier size by calibrated per-channel cap so >= 6,000 G_n/block miners
+    // (including Stage-5 gpu-probe-v1) run the full 67.8k+ dossier, 3.5k-5.9k run 48k, and < 3.5k run 28k.
+    let activeDossierTargetChars = computeCapAdjustedDossierChars(
       options.dossierTargetChars ?? DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
-      DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS - 16_000
+      effectiveCap
     );
-    if (effectiveCap !== null && effectiveCap > 0n && effectiveCap < 10_000n) {
-      activeDossierTargetChars = Math.min(activeDossierTargetChars, 28_000);
-    }
 
     const buildEnvelope = (
       msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
@@ -2424,12 +2454,20 @@ export async function runMultiTurnDirectSession(
         };
 
         let evalState = await refreshAndEvaluate();
-        if (
-          !evalState.decision.continueTurns &&
-          evalState.decision.reason.startsWith('projected_gn_near_calibrated_cap') &&
-          effectiveCap !== null &&
-          effectiveCap > 0n
-        ) {
+        let totalPacedMs = 0;
+        for (let paceStep = 1; paceStep <= 2; paceStep++) {
+          if (
+            evalState.decision.continueTurns ||
+            !evalState.decision.reason.startsWith('projected_gn_near_calibrated_cap') ||
+            effectiveCap === null ||
+            effectiveCap <= 0n
+          ) {
+            break;
+          }
+          const remainingPaceBudgetMs = DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS - totalPacedMs;
+          if (remainingPaceBudgetMs < 5_000) {
+            break;
+          }
           const growthNum =
             session.turnsVerified() >= 2 && lastTurnGn >= 250_000n ? 115n : 135n;
           const estNextGn = lastTurnGn > 0n ? (lastTurnGn * growthNum) / 100n : 60_000n;
@@ -2442,14 +2480,17 @@ export async function runMultiTurnDirectSession(
             blockMs,
             nowMs: Date.now(),
             turnBudgetDeadlineMs,
+            maxWaitMs: remainingPaceBudgetMs,
           });
-          if (waitMs !== null && waitMs > 0) {
-            console.log(
-              `[multi-turn] Pacing ${Math.round(waitMs / 1000)}s for calibrated cap allowance to advance before turn #${turnIdx + 1} (aggGn=${session.aggregateGn().toString()}, cap=${effectiveCap.toString()} G_n/block)...`
-            );
-            await new Promise((r) => setTimeout(r, waitMs));
-            evalState = await refreshAndEvaluate();
+          if (waitMs === null || waitMs <= 0) {
+            break;
           }
+          console.log(
+            `[multi-turn] Pacing ${Math.round(waitMs / 1000)}s (step ${paceStep}/2) for calibrated cap allowance to advance before turn #${turnIdx + 1} (aggGn=${session.aggregateGn().toString()}, cap=${effectiveCap.toString()} G_n/block)...`
+          );
+          await new Promise((r) => setTimeout(r, waitMs));
+          totalPacedMs += waitMs;
+          evalState = await refreshAndEvaluate();
         }
 
         if (!evalState.decision.continueTurns) {
