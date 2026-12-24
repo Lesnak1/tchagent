@@ -58,6 +58,12 @@ import {
   DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS,
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
+  DEFAULT_OPEN_ERA_LAG_BLOCKS,
+  DEFAULT_OPEN_ERA_PERIOD,
+  DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP,
+  DEFAULT_OPEN_TX_MAX_TIP_FLOP,
+  DEFAULT_PRIORITY_SATURATION_MARGIN_BPS,
+  DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   MIN_REALISTIC_FINALIZED_BLOCK_MS,
   type AllowancePacingWaitInput,
@@ -75,6 +81,7 @@ import {
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
+  computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
   isContextLengthTurnRejection,
@@ -108,6 +115,12 @@ export {
   DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS,
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
+  DEFAULT_OPEN_ERA_LAG_BLOCKS,
+  DEFAULT_OPEN_ERA_PERIOD,
+  DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP,
+  DEFAULT_OPEN_TX_MAX_TIP_FLOP,
+  DEFAULT_PRIORITY_SATURATION_MARGIN_BPS,
+  DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   MIN_REALISTIC_FINALIZED_BLOCK_MS,
   buildMultiTurnFollowUpPrompt,
@@ -118,6 +131,7 @@ export {
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
+  computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
   isContextLengthTurnRejection,
@@ -2798,6 +2812,7 @@ type SignAndSendExtraOptions = {
 
 type SubmittableFinalizedExtrinsic = {
   hash: { toHex(): string };
+  paymentInfo?(sender: string): Promise<{ weight?: { refTime?: { toString(): string } } }>;
   signAndSend(
     pair: KeyringPair,
     cb: (res: FinalizedExtrinsicResult) => void
@@ -2855,8 +2870,42 @@ export async function submitFinalizedExtrinsic(
     resolveEra?: (lagBlocks: number, period: number) => Promise<ResolvedMortalEraOptions | undefined>;
   } = {}
 ): Promise<string> {
-  const initialTipRaw = options.tipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP);
+  let initialTipRaw = options.tipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP);
   const bumpTipRaw = options.bumpTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP);
+  if (options.tipRaw === undefined && options.api) {
+    try {
+      const multRaw = await readLiveFeeMultiplierRaw(options.api);
+      if (multRaw < DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW) {
+        initialTipRaw = 0n;
+      } else {
+        let txRefTime = 0n;
+        let blockMaxRefTime = 0n;
+        try {
+          if (typeof tx.paymentInfo === 'function' && pair?.address) {
+            const pinfo = await tx.paymentInfo(pair.address);
+            txRefTime = BigInt(pinfo?.weight?.refTime?.toString() ?? '0');
+          }
+          blockMaxRefTime = BigInt(
+            (
+              options.api.consts.system?.blockWeights as unknown as {
+                maxBlock?: { refTime?: { toString(): string } };
+              }
+            )?.maxBlock?.refTime?.toString() ?? '0'
+          );
+        } catch {
+          // Fall back to calibrated DEFAULT_RECOVERY_TX_TIP_FLOP
+        }
+        initialTipRaw = computeU64MaxSaturationTipRaw({
+          txRefTime,
+          blockMaxRefTime,
+          maxCapRaw: flopToRaw(DEFAULT_RECOVERY_TX_MAX_TIP_FLOP),
+          fallbackTipRaw: flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP),
+        });
+      }
+    } catch {
+      // Retain calibrated DEFAULT_RECOVERY_TX_TIP_FLOP fallback
+    }
+  }
   const initialLagBlocks = options.eraLagBlocks ?? DEFAULT_RECOVERY_ERA_LAG_BLOCKS;
   const retryLagBlocks = options.retryEraLagBlocks ?? DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS;
   const eraPeriod = options.eraPeriod ?? DEFAULT_RECOVERY_ERA_PERIOD;
@@ -3219,8 +3268,9 @@ export async function refundExpiredChannel(
 // while still strictly blocking destructive 500x-842x (~5.6-9.4 FLOP) spikes with zero fee burns.
 export const DEFAULT_MAX_OPEN_FEE_FLOP = 5.0;
 export const DEFAULT_RECOVERY_FEE_HEADROOM_BPS = 1_000n; // +10% next-block multiplier headroom
-export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.02; // priority tip defeating zero-tip mempool starvation (flop-labs/network#4361)
-export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.06; // automatic replacement tip when `1014: Priority is too low` hits
+export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.085; // fallback recovery tip saturating u64::MAX for timeout (> 0.0686 FLOP, flop-labs/network#4361)
+export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.11; // bump tip on 1014 (saturates even normal-class 562.5B weight > 0.0913 FLOP)
+export const DEFAULT_RECOVERY_TX_MAX_TIP_FLOP = 0.15; // hard ceiling on dynamic recovery priority tip
 export const DEFAULT_RECOVERY_ERA_LAG_BLOCKS = 16; // anchor mortal era 16 blocks behind finalized so load-balanced RPC replicas never reject ancient birth block
 export const DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS = 48; // fallback anchor lag if a replica lags >16 blocks behind finalized
 export const DEFAULT_RECOVERY_ERA_PERIOD = 256; // ~6.5 min mortal window (256 - 48 = 208 blocks headroom)

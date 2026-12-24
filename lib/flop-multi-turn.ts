@@ -5,6 +5,9 @@ import {
   FinalizedTransactionError,
   type TransactionSigner,
   computeChannel,
+  flopToRaw,
+  formatFlop,
+  isExternalSigner,
   listDirectSessionOffers,
 } from '@flop-labs/sdk';
 
@@ -81,6 +84,46 @@ export const DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS = 300_000;
 export const MIN_REALISTIC_FINALIZED_BLOCK_MS = 1_650n; // Testnet babe.expectedBlockTime=1000ms while real finalized head averages ~1.5-1.6s/block
 export const DEFAULT_SESSION_CHALLENGE_TTL_MS = 30_000; // auto-refresh x-flop-session-challenge before miner rotation causes 401
 export const DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS = 4_500;
+export const DEFAULT_PRIORITY_SATURATION_MARGIN_BPS = 12_000n; // +20% above exact u64::MAX saturation tip (flop-labs/network#4361)
+export const DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW = 10n * 10n ** 18n; // >= 10x congestion activates u64::MAX priority tipping
+export const DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP = 0.07; // > 0.0575 FLOP live openChannelWithProfiledOffer saturation
+export const DEFAULT_OPEN_TX_MAX_TIP_FLOP = 0.12; // hard ceiling on dynamic open priority tip
+export const DEFAULT_OPEN_ERA_LAG_BLOCKS = 16; // anchor open mortal era 16 blocks behind finalized across load-balanced RPCs
+export const DEFAULT_OPEN_ERA_PERIOD = 256;
+
+const U64_MAX = (1n << 64n) - 1n;
+
+/**
+ * Computes the exact Substrate `pallet-transaction-payment` tip needed to saturate `u64::MAX`
+ * transaction pool priority (`priority = tip * floor(blockMaxRefTime / txRefTime) + base`),
+ * plus a configurable safety margin (default +20%) and hard cap.
+ *
+ * Verified live on FLOP Testnet runtime `1014058` (#1,897,100–#1,897,123, 3,239/3,239 mined txs tipped):
+ * - `computeChannel.timeout` (`refTime = 2.783B`, `269/block`) -> exact `0.0686 FLOP`, `+20%` = `0.0823 FLOP`
+ * - `computeChannel.openChannelWithProfiledOffer` (`refTime = 2.332B`, `321/block`) -> exact `0.0575 FLOP`, `+20%` = `0.0690 FLOP`
+ */
+export function computeU64MaxSaturationTipRaw(input: {
+  txRefTime: bigint;
+  blockMaxRefTime: bigint;
+  marginBps?: bigint;
+  maxCapRaw?: bigint;
+  fallbackTipRaw?: bigint;
+}): bigint {
+  const { txRefTime, blockMaxRefTime } = input;
+  const maxCapRaw = input.maxCapRaw ?? 150_000_000_000_000_000n; // 0.15 FLOP
+  const fallback = input.fallbackTipRaw ?? 85_000_000_000_000_000n; // 0.085 FLOP
+  if (txRefTime <= 0n || blockMaxRefTime <= 0n) {
+    return fallback > maxCapRaw ? maxCapRaw : fallback;
+  }
+  const maxTxPerBlock = blockMaxRefTime / txRefTime;
+  if (maxTxPerBlock <= 0n) {
+    return maxCapRaw;
+  }
+  const exactSatRaw = U64_MAX / maxTxPerBlock + 1n;
+  const marginBps = input.marginBps ?? DEFAULT_PRIORITY_SATURATION_MARGIN_BPS;
+  const bufferedRaw = (exactSatRaw * marginBps + 9_999n) / 10_000n;
+  return bufferedRaw > maxCapRaw ? maxCapRaw : bufferedRaw;
+}
 
 const RETRYABLE_OPEN_ERROR_PATTERN =
   /\b(?:502|503|504|429|401)\b|busy|overloaded|queue[_\s-]?full|temporarily[_\s-]?unavailable|unauthorized|timed?\s*out|aborted|fetch failed|econnreset|socket/i;
@@ -1684,7 +1727,82 @@ export async function runMultiTurnDirectSession(
   await ready();
 
   const genesisHash = api.genesisHash.toU8a();
-  const chain = new ComputeChannelChainClient(new FlopChainSubmitter(api, options.signer, true));
+  const prepareSignedOpen = async (
+    tx: Parameters<NonNullable<ConstructorParameters<typeof FlopChainSubmitter>[3]>>[0]
+  ) => {
+    let tipRaw = 0n;
+    let multRaw = 0n;
+    try {
+      const multCodec = await api.query.transactionPayment?.nextFeeMultiplier?.();
+      multRaw = multCodec ? BigInt(multCodec.toString()) : 0n;
+    } catch {
+      multRaw = 0n;
+    }
+    if (multRaw >= DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW) {
+      let txRefTime = 0n;
+      let blockMaxRefTime = 0n;
+      try {
+        const pinfo = await tx.paymentInfo(options.signer.address);
+        txRefTime = BigInt(pinfo?.weight?.refTime?.toString() ?? '0');
+        blockMaxRefTime = BigInt(
+          (
+            api.consts.system?.blockWeights as unknown as {
+              maxBlock?: { refTime?: { toString(): string } };
+            }
+          )?.maxBlock?.refTime?.toString() ?? '0'
+        );
+      } catch {
+        // Fall through to calibrated fallback open tip
+      }
+      tipRaw = computeU64MaxSaturationTipRaw({
+        txRefTime,
+        blockMaxRefTime,
+        maxCapRaw: flopToRaw(DEFAULT_OPEN_TX_MAX_TIP_FLOP),
+        fallbackTipRaw: flopToRaw(DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP),
+      });
+    }
+
+    const signOpts: Record<string, unknown> = {};
+    if (tipRaw > 0n) {
+      signOpts.tip = tipRaw.toString();
+    }
+    let birthBlockLog = '';
+    try {
+      const finHead = await api.rpc.chain.getFinalizedHead();
+      const finNum = Number((await api.rpc.chain.getHeader(finHead)).number.toString());
+      if (Number.isSafeInteger(finNum) && finNum > 0) {
+        const birthBlock = Math.max(0, finNum - DEFAULT_OPEN_ERA_LAG_BLOCKS);
+        const birthHash =
+          birthBlock === finNum ? finHead : await api.rpc.chain.getBlockHash(birthBlock);
+        signOpts.blockHash = birthHash.toHex();
+        signOpts.era = api.registry.createType('ExtrinsicEra', {
+          current: birthBlock,
+          period: DEFAULT_OPEN_ERA_PERIOD,
+        });
+        birthBlockLog = ` (era birth=#${birthBlock}, period=${DEFAULT_OPEN_ERA_PERIOD})`;
+      }
+    } catch {
+      // Let Polkadot.js derive default era if header lookup fails
+    }
+
+    if (tipRaw > 0n) {
+      console.log(
+        `[multi-turn] Signing channel open with u64::MAX saturation tip=${formatFlop(tipRaw)} FLOP${birthBlockLog}...`
+      );
+    }
+    if (isExternalSigner(options.signer)) {
+      await tx.signAsync(options.signer.address, {
+        ...signOpts,
+        signer: options.signer.signer,
+      });
+    } else {
+      await tx.signAsync(options.signer, signOpts);
+    }
+    return tx;
+  };
+  const chain = new ComputeChannelChainClient(
+    new FlopChainSubmitter(api, options.signer, true, prepareSignedOpen)
+  );
 
   const view = async () => {
     const hash = await api.rpc.chain.getFinalizedHead();

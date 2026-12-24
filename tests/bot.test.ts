@@ -71,11 +71,16 @@ import {
   DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS,
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
+  DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP,
+  DEFAULT_OPEN_TX_MAX_TIP_FLOP,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
+  DEFAULT_PRIORITY_SATURATION_MARGIN_BPS,
+  DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW,
   DEFAULT_RECOVERY_ERA_LAG_BLOCKS,
   DEFAULT_RECOVERY_ERA_PERIOD,
   DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS,
   DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP,
+  DEFAULT_RECOVERY_TX_MAX_TIP_FLOP,
   DEFAULT_RECOVERY_TX_TIP_FLOP,
   ELITE_PER_CHANNEL_CAP_GFLOPS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
@@ -108,6 +113,7 @@ import {
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
+  computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
   estimateModelGnFactorBps,
   estimateOpenFeeFromMultiplierRaw,
@@ -3467,9 +3473,50 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
 test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS close scan recovery, and 409 retirement race retry', async () => {
   // 1. SDK 0.19.0 admits runtime 1014058 and exposes structured MinerHttpError (.status, .body)
   assert.ok(SUPPORTED_SPEC_VERSIONS.includes(1_014_058));
-  assert.equal(DEFAULT_RECOVERY_TX_TIP_FLOP, 0.02);
-  assert.equal(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP, 0.06);
+  assert.equal(DEFAULT_RECOVERY_TX_TIP_FLOP, 0.085);
+  assert.equal(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP, 0.11);
+  assert.equal(DEFAULT_RECOVERY_TX_MAX_TIP_FLOP, 0.15);
+  assert.equal(DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP, 0.07);
+  assert.equal(DEFAULT_OPEN_TX_MAX_TIP_FLOP, 0.12);
+  assert.equal(DEFAULT_PRIORITY_SATURATION_MARGIN_BPS, 12_000n);
+  assert.equal(DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW, 10n * 10n ** 18n);
   assert.equal(DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS, 15_000);
+
+  // 1b. Dynamic u64::MAX saturation tip math matches live runtime 1014058 block telemetry
+  // computeChannel.timeout: refTime=2,783,095,000, maxBlock=750,000,000,000 -> 269/block -> 0.068575 FLOP * 1.2 = 0.08229 FLOP
+  const timeoutSatTip = computeU64MaxSaturationTipRaw({
+    txRefTime: 2_783_095_000n,
+    blockMaxRefTime: 750_000_000_000n,
+    maxCapRaw: flopToRaw(DEFAULT_RECOVERY_TX_MAX_TIP_FLOP),
+  });
+  assert.ok(
+    timeoutSatTip > flopToRaw(0.082) && timeoutSatTip < flopToRaw(0.083),
+    `Expected ~0.0823 FLOP timeout saturation tip, got ${timeoutSatTip.toString()}`
+  );
+  // Verify timeoutSatTip * 269 saturates u64::MAX
+  assert.ok(timeoutSatTip * 269n >= (1n << 64n) - 1n);
+
+  // computeChannel.openChannelWithProfiledOffer: refTime=2,332,029,000 -> 321/block -> 0.057466 FLOP * 1.2 = 0.06896 FLOP
+  const openSatTip = computeU64MaxSaturationTipRaw({
+    txRefTime: 2_332_029_000n,
+    blockMaxRefTime: 750_000_000_000n,
+    maxCapRaw: flopToRaw(DEFAULT_OPEN_TX_MAX_TIP_FLOP),
+  });
+  assert.ok(
+    openSatTip > flopToRaw(0.0685) && openSatTip < flopToRaw(0.0695),
+    `Expected ~0.0690 FLOP open saturation tip, got ${openSatTip.toString()}`
+  );
+  assert.ok(openSatTip * 321n >= (1n << 64n) - 1n);
+
+  // Hard cap prevents runaway tips if weight is anomalously large
+  assert.equal(
+    computeU64MaxSaturationTipRaw({
+      txRefTime: 500_000_000_000n,
+      blockMaxRefTime: 750_000_000_000n,
+      maxCapRaw: flopToRaw(0.12),
+    }),
+    flopToRaw(0.12)
+  );
 
   // 2. Mempool priority error classifier (Issue #4361: 1014: Priority is too low: (269 vs 269))
   assert.equal(
