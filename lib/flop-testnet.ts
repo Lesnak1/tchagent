@@ -22,6 +22,7 @@ import {
   requestFaucetFunding,
   runDirectSession,
 } from '@flop-labs/sdk';
+import type { SignerOptions } from '@polkadot/api/types';
 import { Keyring } from '@polkadot/keyring';
 import type { KeyringPair } from '@polkadot/keyring/types';
 import { cryptoWaitReady, encodeAddress } from '@polkadot/util-crypto';
@@ -2742,6 +2743,8 @@ function formatErrorCauseChain(err: unknown, depth = 0): string[] {
 const LOW_PRIORITY_POOL_ERROR_PATTERN =
   /\b1014\b|priority\s+is\s+too\s+low|temporarily\s+banned/i;
 
+const ANCIENT_BIRTH_BLOCK_ERROR_PATTERN = /ancient\s+birth\s+block/i;
+
 /**
  * Detects Substrate RPC transaction pool rejection `1014: Priority is too low` (or `1012` banned
  * duplicate) when a lower-tip or zero-tip transaction at the same nonce is still sitting in the
@@ -2758,6 +2761,22 @@ export function isLowPriorityPoolError(err: unknown): boolean {
   return LOW_PRIORITY_POOL_ERROR_PATTERN.test(parts.join(' | '));
 }
 
+/**
+ * Detects Substrate `CheckMortality` rejection `1010: Invalid Transaction: Transaction has an ancient birth block`,
+ * which occurs on load-balanced RPC pools when Polkadot.js anchors an extrinsic at a replica's newest `best`
+ * block that a slightly lagging peer replica does not yet hold in `System::BlockHash`.
+ */
+export function isAncientBirthBlockError(err: unknown): boolean {
+  const parts: string[] = [];
+  if (err instanceof Error) {
+    parts.push(err.message);
+  } else if (err !== undefined && err !== null) {
+    parts.push(String(err));
+  }
+  parts.push(...formatErrorCauseChain(err));
+  return ANCIENT_BIRTH_BLOCK_ERROR_PATTERN.test(parts.join(' | '));
+}
+
 type FinalizedExtrinsicResult = {
   dispatchError?: { toString(): string };
   isError?: boolean;
@@ -2771,6 +2790,12 @@ type FinalizedExtrinsicResult = {
   };
 };
 
+type SignAndSendExtraOptions = {
+  tip?: string | bigint;
+  blockHash?: string | Uint8Array;
+  era?: SignerOptions['era'];
+};
+
 type SubmittableFinalizedExtrinsic = {
   hash: { toHex(): string };
   signAndSend(
@@ -2779,10 +2804,41 @@ type SubmittableFinalizedExtrinsic = {
   ): Promise<() => void>;
   signAndSend(
     pair: KeyringPair,
-    options: { tip?: string | bigint },
+    options: SignAndSendExtraOptions,
     cb: (res: FinalizedExtrinsicResult) => void
   ): Promise<() => void>;
 };
+
+export interface ResolvedMortalEraOptions {
+  blockHash: string | Uint8Array;
+  era: SignerOptions['era'];
+  birthBlock: number;
+}
+
+async function resolveSafeMortalEraOptions(
+  api: FlopApi,
+  lagBlocks = DEFAULT_RECOVERY_ERA_LAG_BLOCKS,
+  period = DEFAULT_RECOVERY_ERA_PERIOD
+): Promise<ResolvedMortalEraOptions | undefined> {
+  try {
+    const finHead = await api.rpc.chain.getFinalizedHead();
+    const finHeader = await api.rpc.chain.getHeader(finHead);
+    const finNum = Number(finHeader.number.toString());
+    if (!Number.isSafeInteger(finNum) || finNum <= 0) {
+      return undefined;
+    }
+    const birthBlock = Math.max(0, finNum - Math.max(0, lagBlocks));
+    const birthHash =
+      birthBlock === finNum ? finHead : await api.rpc.chain.getBlockHash(birthBlock);
+    const era = api.registry.createType('ExtrinsicEra', {
+      current: birthBlock,
+      period,
+    }) as unknown as SignerOptions['era'];
+    return { blockHash: birthHash.toHex(), era, birthBlock };
+  } catch {
+    return undefined;
+  }
+}
 
 export async function submitFinalizedExtrinsic(
   tx: SubmittableFinalizedExtrinsic,
@@ -2790,14 +2846,30 @@ export async function submitFinalizedExtrinsic(
   label: string,
   timeoutMs = 120_000,
   options: {
+    api?: FlopApi;
     tipRaw?: bigint;
     bumpTipRaw?: bigint;
+    eraLagBlocks?: number;
+    retryEraLagBlocks?: number;
+    eraPeriod?: number;
+    resolveEra?: (lagBlocks: number, period: number) => Promise<ResolvedMortalEraOptions | undefined>;
   } = {}
 ): Promise<string> {
   const initialTipRaw = options.tipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP);
   const bumpTipRaw = options.bumpTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP);
+  const initialLagBlocks = options.eraLagBlocks ?? DEFAULT_RECOVERY_ERA_LAG_BLOCKS;
+  const retryLagBlocks = options.retryEraLagBlocks ?? DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS;
+  const eraPeriod = options.eraPeriod ?? DEFAULT_RECOVERY_ERA_PERIOD;
+  const eraResolver =
+    options.resolveEra ??
+    (options.api
+      ? (lag: number, period: number) => resolveSafeMortalEraOptions(options.api!, lag, period)
+      : undefined);
 
-  const sendOnce = (activeTipRaw: bigint): Promise<string> =>
+  const sendOnce = (
+    activeTipRaw: bigint,
+    eraOpts: ResolvedMortalEraOptions | undefined
+  ): Promise<string> =>
     new Promise<string>((resolve, reject) => {
       let unsub: (() => void) | undefined;
       let settled = false;
@@ -2837,15 +2909,24 @@ export async function submitFinalizedExtrinsic(
         }
       };
 
+      const signOpts: SignAndSendExtraOptions = {};
       if (activeTipRaw > 0n) {
+        signOpts.tip = activeTipRaw.toString();
+      }
+      if (eraOpts) {
+        signOpts.blockHash = eraOpts.blockHash;
+        signOpts.era = eraOpts.era;
+      }
+
+      if (activeTipRaw > 0n || eraOpts) {
         console.log(
-          `[recovery] Submitting ${label} with mempool priority tip=${formatFlop(activeTipRaw)} FLOP...`
+          `[recovery] Submitting ${label} with mempool priority tip=${formatFlop(activeTipRaw)} FLOP${eraOpts ? ` (era birth=#${eraOpts.birthBlock}, period=${eraPeriod})` : ''}...`
         );
       }
 
       const sendPromise =
-        activeTipRaw > 0n
-          ? tx.signAndSend(pair, { tip: activeTipRaw.toString() }, statusCb)
+        Object.keys(signOpts).length > 0
+          ? tx.signAndSend(pair, signOpts, statusCb)
           : tx.signAndSend(pair, statusCb);
 
       sendPromise
@@ -2865,18 +2946,33 @@ export async function submitFinalizedExtrinsic(
         });
     });
 
-  try {
-    return await sendOnce(initialTipRaw);
-  } catch (err) {
-    if (isLowPriorityPoolError(err) && bumpTipRaw > initialTipRaw) {
+  let activeTipRaw = initialTipRaw;
+  let activeLagBlocks = initialLagBlocks;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const eraOpts = eraResolver ? await eraResolver(activeLagBlocks, eraPeriod) : undefined;
+    try {
+      return await sendOnce(activeTipRaw, eraOpts);
+    } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.log(
-        `[recovery] ${label} hit mempool priority rejection (${msg.slice(0, 140)}) at tip=${formatFlop(initialTipRaw)} FLOP; replacing stuck mempool tx with bumped tip=${formatFlop(bumpTipRaw)} FLOP...`
-      );
-      return await sendOnce(bumpTipRaw);
+      if (attempt < 3 && isLowPriorityPoolError(err) && bumpTipRaw > activeTipRaw) {
+        console.log(
+          `[recovery] ${label} hit mempool priority rejection (${msg.slice(0, 140)}) at tip=${formatFlop(activeTipRaw)} FLOP; replacing stuck mempool tx with bumped tip=${formatFlop(bumpTipRaw)} FLOP...`
+        );
+        activeTipRaw = bumpTipRaw;
+        continue;
+      }
+      if (attempt < 3 && isAncientBirthBlockError(err) && eraResolver && retryLagBlocks > activeLagBlocks) {
+        console.log(
+          `[recovery] ${label} hit ancient birth block across load-balanced RPC (${msg.slice(0, 140)}); re-anchoring mortal era ${retryLagBlocks} blocks behind finalized...`
+        );
+        activeLagBlocks = retryLagBlocks;
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
+  throw new Error(`${label} failed after recovery submission retries`);
 }
 
 function extractBigIntField(obj: unknown, keys: string[]): bigint | null {
@@ -3000,7 +3096,13 @@ export async function refundExpiredChannel(
         escrowRaw,
         DEFAULT_MAX_REFUND_FEE_SHARE_BPS
       );
-      const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.timeout');
+      const txHash = await submitFinalizedExtrinsic(
+        tx,
+        identity.pair,
+        'computeChannel.timeout',
+        120_000,
+        { api }
+      );
       return {
         refunded: true,
         action: 'timeout',
@@ -3040,7 +3142,9 @@ export async function refundExpiredChannel(
       const txHash = await submitFinalizedExtrinsic(
         tx,
         identity.pair,
-        'computeChannel.expireForceOpen'
+        'computeChannel.expireForceOpen',
+        120_000,
+        { api }
       );
       return {
         refunded: true,
@@ -3078,7 +3182,13 @@ export async function refundExpiredChannel(
         escrowRaw,
         DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS
       );
-      const txHash = await submitFinalizedExtrinsic(tx, identity.pair, 'computeChannel.finalize');
+      const txHash = await submitFinalizedExtrinsic(
+        tx,
+        identity.pair,
+        'computeChannel.finalize',
+        120_000,
+        { api }
+      );
       return {
         refunded: true,
         action: 'finalize',
@@ -3111,6 +3221,9 @@ export const DEFAULT_MAX_OPEN_FEE_FLOP = 5.0;
 export const DEFAULT_RECOVERY_FEE_HEADROOM_BPS = 1_000n; // +10% next-block multiplier headroom
 export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.02; // priority tip defeating zero-tip mempool starvation (flop-labs/network#4361)
 export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.06; // automatic replacement tip when `1014: Priority is too low` hits
+export const DEFAULT_RECOVERY_ERA_LAG_BLOCKS = 16; // anchor mortal era 16 blocks behind finalized so load-balanced RPC replicas never reject ancient birth block
+export const DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS = 48; // fallback anchor lag if a replica lags >16 blocks behind finalized
+export const DEFAULT_RECOVERY_ERA_PERIOD = 256; // ~6.5 min mortal window (256 - 48 = 208 blocks headroom)
 export const DEFAULT_MAX_REFUND_FEE_SHARE_BPS = 5_000n; // max 50% of escrow for pure timeout/expire refunds
 export const DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS = 7_500n; // max 75% of escrow for voucher-minting finalize
 const ONE_FLOP_MULTIPLIER_RAW = 10n ** 18n;

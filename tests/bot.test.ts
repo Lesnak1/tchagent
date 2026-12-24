@@ -42,6 +42,7 @@ import {
   type FlopTestnetEnvConfig,
   type IndexerSessionOfferRow,
   type MinerCapacityProfile,
+  type ResolvedMortalEraOptions,
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
@@ -71,6 +72,9 @@ import {
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
+  DEFAULT_RECOVERY_ERA_LAG_BLOCKS,
+  DEFAULT_RECOVERY_ERA_PERIOD,
+  DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS,
   DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP,
   DEFAULT_RECOVERY_TX_TIP_FLOP,
   ELITE_PER_CHANNEL_CAP_GFLOPS,
@@ -118,6 +122,7 @@ import {
   floorFlopToStepRaw,
   isAgentFaucetReady,
   isAmbiguousSettlementError,
+  isAncientBirthBlockError,
   isBlockingChannelRecoveryOutcome,
   isCloseAlreadyInProgressError,
   isContextLengthTurnRejection,
@@ -3548,6 +3553,63 @@ test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS clos
     /ChannelNotExpired/
   );
   assert.equal(nonPoolAttempts, 1);
+
+  // 3b. Ancient birth block on load-balanced RPC re-anchors mortal era 48 blocks behind finalized and succeeds
+  assert.equal(DEFAULT_RECOVERY_ERA_LAG_BLOCKS, 16);
+  assert.equal(DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS, 48);
+  assert.equal(DEFAULT_RECOVERY_ERA_PERIOD, 256);
+  assert.equal(
+    isAncientBirthBlockError(new Error('1010: Invalid Transaction: Transaction has an ancient birth block')),
+    true
+  );
+  assert.equal(isAncientBirthBlockError(new Error('1014: Priority is too low')), false);
+  const eraLagsSeen: number[] = [];
+  const birthHashesSeen: unknown[] = [];
+  let ancientAttempts = 0;
+  const txWithAncient = {
+    hash: { toHex: () => '0x' + 'dd'.repeat(32) },
+    signAndSend: async (
+      _pair: Parameters<typeof submitFinalizedExtrinsic>[1],
+      optOrCb:
+        | { tip?: string | bigint; blockHash?: unknown; era?: unknown }
+        | ((res: { status: { isFinalized?: boolean }; txHash?: { toHex(): string } }) => void),
+      maybeCb?: (res: { status: { isFinalized?: boolean }; txHash?: { toHex(): string } }) => void
+    ) => {
+      ancientAttempts += 1;
+      const opts = typeof optOrCb === 'function' ? undefined : optOrCb;
+      const cb = typeof optOrCb === 'function' ? optOrCb : maybeCb!;
+      birthHashesSeen.push(opts?.blockHash);
+      if (ancientAttempts === 1) {
+        throw new Error('1010: Invalid Transaction: Transaction has an ancient birth block');
+      }
+      queueMicrotask(() => {
+        cb({
+          status: { isFinalized: true },
+          txHash: { toHex: () => '0x' + 'ee'.repeat(32) },
+        });
+      });
+      return () => {};
+    },
+  };
+  const ancientHash = await submitFinalizedExtrinsic(
+    txWithAncient as Parameters<typeof submitFinalizedExtrinsic>[0],
+    dummyPair,
+    'computeChannel.timeout',
+    5_000,
+    {
+      resolveEra: async (lag, period) => {
+        eraLagsSeen.push(lag);
+        return {
+          blockHash: `0xhash_lag_${lag}`,
+          era: { current: 1_896_800 - lag, period } as unknown as ResolvedMortalEraOptions['era'],
+          birthBlock: 1_896_800 - lag,
+        };
+      },
+    }
+  );
+  assert.equal(ancientHash, '0x' + 'ee'.repeat(32));
+  assert.deepEqual(eraLagsSeen, [16, 48]);
+  assert.deepEqual(birthHashesSeen, ['0xhash_lag_16', '0xhash_lag_48']);
 
   // 4. Issue #4290 / sdk@0.19.0 HTTP 409 retirement race MUST retry (NOT be mistaken for already-in-progress)
   const err409Changed = new computeChannel.MinerHttpError(
