@@ -59,6 +59,7 @@ import {
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
+  DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
@@ -70,6 +71,8 @@ import {
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
+  DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP,
+  DEFAULT_RECOVERY_TX_TIP_FLOP,
   ELITE_PER_CHANNEL_CAP_GFLOPS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_BACKUP_RPC_URLS,
@@ -118,17 +121,21 @@ import {
   isBlockingChannelRecoveryOutcome,
   isCloseAlreadyInProgressError,
   isContextLengthTurnRejection,
+  isLowPriorityPoolError,
   isMinerProfitableEscrow,
+  isRetirementConflictCloseError,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
   isSdkFeeMultiplierExceededError,
   isTransientMinerTurnRejection,
+  isTransientRpcCloseScanError,
   probeIndexerSdkModelHashFilter,
   probeMinerEndpointLiveness,
   reconcileAmbiguousChannelSettlement,
   sanitizeFaucetError,
   selectDirectSessionOffer,
   shouldSkipFaucetForCurrentBatch,
+  submitFinalizedExtrinsic,
 } from '../lib/flop-testnet';
 import { buildTclkOffer } from '../lib/tclk';
 
@@ -3450,4 +3457,154 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
     minerCapacityProfiles: speedProfiles,
   });
   assert.equal(pickProbe?.miner, mProbe3600);
+});
+
+test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS close scan recovery, and 409 retirement race retry', async () => {
+  // 1. SDK 0.19.0 admits runtime 1014058 and exposes structured MinerHttpError (.status, .body)
+  assert.ok(SUPPORTED_SPEC_VERSIONS.includes(1_014_058));
+  assert.equal(DEFAULT_RECOVERY_TX_TIP_FLOP, 0.02);
+  assert.equal(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP, 0.06);
+  assert.equal(DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS, 15_000);
+
+  // 2. Mempool priority error classifier (Issue #4361: 1014: Priority is too low: (269 vs 269))
+  assert.equal(
+    isLowPriorityPoolError(new Error('1014: Priority is too low: (269 vs 269)')),
+    true
+  );
+  assert.equal(
+    isLowPriorityPoolError(
+      new Error('RPC submit failed', {
+        cause: new Error('1012: Transaction is temporarily banned'),
+      })
+    ),
+    true
+  );
+  assert.equal(isLowPriorityPoolError(new Error('computeChannel.timeout dispatchError: BadOrigin')), false);
+
+  // 3. submitFinalizedExtrinsic attaches default 0.02 FLOP tip and auto-bumps to 0.06 FLOP on 1014
+  const dummyPair = {} as Parameters<typeof submitFinalizedExtrinsic>[1];
+  const recordedTips: Array<string | bigint | undefined> = [];
+  let attempts = 0;
+  const txWith1014 = {
+    hash: { toHex: () => '0x' + 'aa'.repeat(32) },
+    signAndSend: async (
+      _pair: Parameters<typeof submitFinalizedExtrinsic>[1],
+      optOrCb: { tip?: string | bigint } | ((res: { status: { isFinalized?: boolean }; txHash?: { toHex(): string } }) => void),
+      maybeCb?: (res: { status: { isFinalized?: boolean }; txHash?: { toHex(): string } }) => void
+    ) => {
+      attempts += 1;
+      const opts = typeof optOrCb === 'function' ? undefined : optOrCb;
+      const cb = typeof optOrCb === 'function' ? optOrCb : maybeCb!;
+      recordedTips.push(opts?.tip);
+      if (attempts === 1) {
+        throw new Error('1014: Priority is too low: (269 vs 269)');
+      }
+      queueMicrotask(() => {
+        cb({
+          status: { isFinalized: true },
+          txHash: { toHex: () => '0x' + 'bb'.repeat(32) },
+        });
+      });
+      return () => {};
+    },
+  };
+  const finalizedHash = await submitFinalizedExtrinsic(
+    txWith1014 as Parameters<typeof submitFinalizedExtrinsic>[0],
+    dummyPair,
+    'computeChannel.timeout',
+    5_000
+  );
+  assert.equal(finalizedHash, '0x' + 'bb'.repeat(32));
+  assert.equal(attempts, 2);
+  assert.deepEqual(recordedTips, [
+    flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP).toString(),
+    flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP).toString(),
+  ]);
+
+  // Non-1014 dispatch error fails immediately without unnecessary tip bump
+  let nonPoolAttempts = 0;
+  const txDispatchFail = {
+    hash: { toHex: () => '0x' + 'cc'.repeat(32) },
+    signAndSend: async (
+      _pair: Parameters<typeof submitFinalizedExtrinsic>[1],
+      optOrCb: { tip?: string | bigint } | ((res: { dispatchError?: { toString(): string }; status: { isFinalized?: boolean } }) => void),
+      maybeCb?: (res: { dispatchError?: { toString(): string }; status: { isFinalized?: boolean } }) => void
+    ) => {
+      nonPoolAttempts += 1;
+      const cb = typeof optOrCb === 'function' ? optOrCb : maybeCb!;
+      queueMicrotask(() => {
+        cb({ dispatchError: { toString: () => 'ChannelNotExpired' }, status: {} });
+      });
+      return () => {};
+    },
+  };
+  await assert.rejects(
+    submitFinalizedExtrinsic(
+      txDispatchFail as Parameters<typeof submitFinalizedExtrinsic>[0],
+      dummyPair,
+      'computeChannel.timeout',
+      5_000
+    ),
+    /ChannelNotExpired/
+  );
+  assert.equal(nonPoolAttempts, 1);
+
+  // 4. Issue #4290 / sdk@0.19.0 HTTP 409 retirement race MUST retry (NOT be mistaken for already-in-progress)
+  const err409Changed = new computeChannel.MinerHttpError(
+    'https://m.example/session/close',
+    409,
+    '{"error":"channel changed during retirement"}'
+  );
+  const err409Stopping = new computeChannel.MinerHttpError(
+    'https://m.example/session/close',
+    409,
+    '{"error":"turn is still stopping"}'
+  );
+  const err409Evidence = new computeChannel.MinerHttpError(
+    'https://m.example/session/close',
+    409,
+    '{"error":"evidence is not ready"}'
+  );
+  const err409InProgress = new computeChannel.MinerHttpError(
+    'https://m.example/session/close',
+    409,
+    '{"error":"channel close is in progress"}'
+  );
+  const err404 = new computeChannel.MinerHttpError(
+    'https://m.example/session/close',
+    404,
+    '{"error":"channel not found"}'
+  );
+
+  for (const raceErr of [err409Changed, err409Stopping, err409Evidence]) {
+    assert.equal(isCloseAlreadyInProgressError(raceErr), false);
+    assert.equal(isRetirementConflictCloseError(raceErr), true);
+    assert.equal(isRetryableMinerCloseError(raceErr), true);
+  }
+  assert.equal(isCloseAlreadyInProgressError(err409InProgress), true);
+  assert.equal(isRetirementConflictCloseError(err409InProgress), false);
+  assert.equal(isRetryableMinerCloseError(err409InProgress), false);
+  assert.equal(isCloseAlreadyInProgressError(err404), false);
+  assert.equal(isRetirementConflictCloseError(err404), false);
+  assert.equal(isRetryableMinerCloseError(err404), false);
+
+  // 5. Transient WebSocket / RPC close-scan error classifier (Run #51457543399)
+  assert.equal(
+    isTransientRpcCloseScanError(new Error('WebSocket is not connected (chain_getFinalizedHead)')),
+    true
+  );
+  assert.equal(
+    isTransientRpcCloseScanError(new Error('disconnected from wss://testnet.flop.network: 1006:: Abnormal Closure')),
+    true
+  );
+  assert.equal(isTransientRpcCloseScanError(new Error('1013:: Internal Error')), true);
+  assert.equal(isTransientRpcCloseScanError(new Error('closeScan.events deadline exceeded')), true);
+  assert.equal(
+    isTransientRpcCloseScanError(
+      new Error('wrapped', { cause: new Error('WebSocket is not connected') })
+    ),
+    true
+  );
+  assert.equal(isTransientRpcCloseScanError(new Error('finalized settlement mismatch')), false);
+  assert.equal(isTransientRpcCloseScanError(new Error('channel terminal outcome: TimedOutRefunded')), false);
 });

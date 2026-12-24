@@ -15,6 +15,7 @@ const {
   FlopChainSubmitter,
   HttpSessionTransport,
   MAX_SESSION_TURN_BODY_BYTES,
+  MinerHttpError,
   MinerTurnRejectedError,
   RetirementAccepted,
   STRUCTURED_CHAT_TURN_VERSION,
@@ -55,6 +56,7 @@ export const DEFAULT_MULTI_TURN_MAX_TURNS = 24;
 export const DEFAULT_MULTI_TURN_BUDGET_MS = 600_000; // 10 min turn phase so fast 32B/14B models pack maximum G_n per channel
 export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 540_000; // 9 min bounded cooperative settlement window (~5.7m finalized scan headroom after 180s HTTP timeout + 409)
 export const DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS = 180_000; // 3 min HTTP timeout for /session/close so proof + settle finality never aborts early
+export const DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS = 15_000; // 15s backoff when miner answers HTTP 409 retirement race (Issue #4290 / sdk@0.19.0)
 export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 128_000; // ~32k tokens: safely fits 32k-40k Qwen3 models while staying well inside 2 MiB wire limit
 export const DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS = 76_000; // ~19k-20k genuine engineering tokens on turn #2; adapts down (0.6x) on smaller-context miners
 export const DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS = 6_000;
@@ -86,6 +88,25 @@ const RETRYABLE_OPEN_ERROR_PATTERN =
 const RETRYABLE_CLOSE_ERROR_PATTERN =
   /\b(?:401|408|429|500|502|503|504)\b|unauthorized|busy|overloaded|temporarily[_\s-]?unavailable|deadline exceeded|timed?\s*out|aborted|fetch failed|econnreset|socket/i;
 
+const RETIREMENT_CONFLICT_409_BODY_PATTERN =
+  /channel\s+changed\s+during\s+retirement|turn\s+(?:is\s+)?still\s+(?:stopping|running|unwinding)|evidence\s+(?:is\s+)?not\s+ready/i;
+
+const TRANSIENT_RPC_CLOSE_SCAN_ERROR_PATTERN =
+  /websocket\s+is\s+not\s+connected|disconnected\s+from|abnormal\s+closure|\b1006\b|\b1013\b|no\s+response\s+received\s+from\s+rpc|socket\s+hang\s+up|econnreset|etimedout|closeScan\.\w+\s+deadline\s+exceeded/i;
+
+function collectErrorTextChain(err: unknown, depth = 0): string {
+  if (err === undefined || err === null || depth > 3) return '';
+  if (err instanceof Error) {
+    const parts = [err.message];
+    if ('cause' in err && err.cause !== undefined) {
+      const nested = collectErrorTextChain(err.cause, depth + 1);
+      if (nested) parts.push(nested);
+    }
+    return parts.join(' | ');
+  }
+  return String(err);
+}
+
 /**
  * Classifies transient `/session/open` failures (notably HTTP `503 {"error":"busy"}` on active
  * 32B/14B GPUs) AFTER the channel is already open on-chain, so we wait briefly for the slot to
@@ -108,13 +129,17 @@ export function isCloseAlreadyInProgressError(err: unknown): boolean {
   if (err instanceof RetirementAccepted) {
     return true;
   }
+  const status = err instanceof MinerHttpError ? err.status : undefined;
+  const body = err instanceof MinerHttpError ? err.body : '';
   const msg = err instanceof Error ? err.message : String(err ?? '');
   if (/accepted retirement|awaiting finalized settlement/i.test(msg)) {
     return true;
   }
   if (
-    /\b409\b/.test(msg) &&
-    /close\s+(?:is\s+)?in\s+progress|already\s+closing|settlement\s+(?:is\s+)?in\s+progress/i.test(msg)
+    (status === 409 || /\b409\b/.test(msg)) &&
+    /close\s+(?:is\s+)?in\s+progress|already\s+closing|settlement\s+(?:is\s+)?in\s+progress/i.test(
+      body || msg
+    )
   ) {
     return true;
   }
@@ -122,19 +147,52 @@ export function isCloseAlreadyInProgressError(err: unknown): boolean {
 }
 
 /**
+ * Identifies Issue #4290 / `@flop-labs/sdk@0.19.0` HTTP `409` retirement races where the miner
+ * rejected `/session/close` because a turn was still unwinding or evidence was not yet published
+ * (e.g. `409 {"error":"channel changed during retirement"}`). Unlike `409 close in progress`, the
+ * miner did NOT accept the close and the exact same signed claim must be re-POSTed after backoff.
+ */
+export function isRetirementConflictCloseError(err: unknown): boolean {
+  if (isCloseAlreadyInProgressError(err)) {
+    return false;
+  }
+  const status = err instanceof MinerHttpError ? err.status : undefined;
+  const body = err instanceof MinerHttpError ? err.body : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const is409 = status === 409 || /\b409\b/.test(msg);
+  if (!is409) {
+    return false;
+  }
+  return RETIREMENT_CONFLICT_409_BODY_PATTERN.test(body || msg);
+}
+
+/**
  * Classifies retryable `/session/close` delivery errors (e.g. HTTP timeout, 401 challenge rotation,
- * or 5xx blip). Strictly returns `false` for `RetirementAccepted` or HTTP `409 close in progress`
- * (miner already accepted async cooperative settlement — proceed straight to finalized block scanning).
+ * Issue #4290 HTTP `409 channel changed during retirement`, or 5xx blip). Strictly returns `false`
+ * for `RetirementAccepted` or HTTP `409 close in progress` (miner already accepted async cooperative
+ * settlement — proceed straight to finalized block scanning).
  */
 export function isRetryableMinerCloseError(err: unknown): boolean {
   if (isCloseAlreadyInProgressError(err)) {
     return false;
+  }
+  if (isRetirementConflictCloseError(err)) {
+    return true;
   }
   const msg = err instanceof Error ? err.message : String(err ?? '');
   if (/mismatched|invalid signature|invalid claim|channel closed|403|404/i.test(msg)) {
     return false;
   }
   return RETRYABLE_CLOSE_ERROR_PATTERN.test(msg);
+}
+
+/**
+ * Classifies transient WebSocket / RPC disconnects during finalized settlement scanning or open/allowance
+ * polling (e.g. `WebSocket is not connected (chain_getFinalizedHead)`, code 1006/1013 drops) so the
+ * loop waits briefly for Polkadot `WsProvider` auto-reconnect instead of aborting settlement early.
+ */
+export function isTransientRpcCloseScanError(err: unknown): boolean {
+  return TRANSIENT_RPC_CLOSE_SCAN_ERROR_PATTERN.test(collectErrorTextChain(err));
 }
 
 export interface MinerLivenessProbeResult {
@@ -1913,8 +1971,29 @@ export async function runMultiTurnDirectSession(
 
   const waitForFinalizedOpen = async () => {
     const waitDeadline = Date.now() + 90_000;
+    let transientErrors = 0;
     for (;;) {
-      const { block, channel } = await snapshot();
+      let snap: Awaited<ReturnType<typeof snapshot>>;
+      try {
+        snap = await snapshot();
+        transientErrors = 0;
+      } catch (err) {
+        if (
+          isTransientRpcCloseScanError(err) &&
+          transientErrors < 8 &&
+          Date.now() + 3_000 < waitDeadline
+        ) {
+          transientErrors += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          console.log(
+            `[multi-turn] Transient RPC/WS disconnect waiting for finalized Open (${transientErrors}/8): ${msg.slice(0, 140)}; retrying in 2.5s...`
+          );
+          await new Promise((r) => setTimeout(r, 2_500));
+          continue;
+        }
+        throw err;
+      }
+      const { block, channel } = snap;
       if (!channel) {
         throw new Error('opened channel missing from finalized state');
       }
@@ -1936,8 +2015,29 @@ export async function runMultiTurnDirectSession(
   ) => {
     const gn = sess.aggregateGn();
     const waitDeadline = Date.now() + DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS;
+    let transientErrors = 0;
     for (;;) {
-      const { block, channel } = await snapshot();
+      let snap: Awaited<ReturnType<typeof snapshot>>;
+      try {
+        snap = await snapshot();
+        transientErrors = 0;
+      } catch (err) {
+        if (
+          isTransientRpcCloseScanError(err) &&
+          transientErrors < 10 &&
+          Date.now() + 3_000 < waitDeadline
+        ) {
+          transientErrors += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          console.log(
+            `[multi-turn] Transient RPC/WS disconnect waiting for settlement allowance (${transientErrors}/10): ${msg.slice(0, 140)}; retrying in 3s...`
+          );
+          await new Promise((r) => setTimeout(r, 3_000));
+          continue;
+        }
+        throw err;
+      }
+      const { block, channel } = snap;
       if (!channel || channel.state !== 'Open') {
         throw new Error('cannot settle without a finalized Open channel');
       }
@@ -1973,7 +2073,7 @@ export async function runMultiTurnDirectSession(
     const boundedStepDeadline = () => Math.min(deadlineMs, Date.now() + 60_000);
     let deliveryResult: Awaited<ReturnType<typeof notifyMinerClose>> | undefined;
     let deliveryError: unknown;
-    const maxCloseAttempts = 3;
+    const maxCloseAttempts = 4;
 
     const postCloseOnce = async () => {
       // Allow up to 180s per /session/close HTTP request so 12-turn proof prep + on-chain settle
@@ -2034,15 +2134,19 @@ export async function runMultiTurnDirectSession(
           break;
         }
 
+        const isRetirementRace = isRetirementConflictCloseError(err);
+        const retryDelayMs = isRetirementRace
+          ? DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS
+          : 5_000;
         if (
           closeAttempt < maxCloseAttempts &&
           isRetryableMinerCloseError(err) &&
-          Date.now() + 25_000 < deadlineMs
+          Date.now() + retryDelayMs + 20_000 < deadlineMs
         ) {
           console.log(
-            `[multi-turn] Retrying /session/close in 5s with fresh auth challenge (${closeAttempt + 1}/${maxCloseAttempts})...`
+            `[multi-turn] Retrying /session/close in ${Math.round(retryDelayMs / 1000)}s${isRetirementRace ? ' (HTTP 409 retirement race)' : ''} with fresh auth challenge (${closeAttempt + 1}/${maxCloseAttempts})...`
           );
-          await new Promise((r) => setTimeout(r, 5_000));
+          await new Promise((r) => setTimeout(r, retryDelayMs));
           continue;
         }
         break;
@@ -2055,92 +2159,124 @@ export async function runMultiTurnDirectSession(
 
     // Scan finalized blocks directly for `computeChannel.Settled` matching our exact channelId.
     // Supports BOTH direct `computeChannel.settle` AND miner `utility.forceBatch` / `batchAll`
-    // extrinsics cleanly (avoiding SDK 0.17.2's `call.args[5].isSome` TypeError on batched closes).
+    // extrinsics cleanly (avoiding SDK 0.17.2's `call.args[5].isSome` TypeError on batched closes),
+    // and tolerates transient WsProvider disconnects without skipping any block height.
     let nextBlock = fromBlock;
+    let consecutiveTransientScanErrors = 0;
     try {
       while (Date.now() + 2_000 < deadlineMs) {
-        const { block } = await beforeDeadline(view(), boundedStepDeadline(), 'closeScan.view');
-        while (nextBlock <= block && Date.now() + 2_000 < deadlineMs) {
-          const heights: bigint[] = [];
-          while (heights.length < 6 && nextBlock <= block) {
-            heights.push(nextBlock++);
-          }
-          const pages = await beforeDeadline(
-            Promise.all(
-              heights.map(async (height) => {
-                const hash = await api.rpc.chain.getBlockHash(height);
-                const at = await api.at(hash);
-                const events = (await at.query.system.events()) as unknown as Array<{
-                  event: { section: string; method: string; data: unknown[] };
-                  phase: { isApplyExtrinsic?: boolean; asApplyExtrinsic?: { toNumber(): number } };
-                }>;
-                return { hash, height, events };
-              })
-            ),
-            boundedStepDeadline(),
-            'closeScan.events'
-          );
+        try {
+          const { block } = await beforeDeadline(view(), boundedStepDeadline(), 'closeScan.view');
+          while (nextBlock <= block && Date.now() + 2_000 < deadlineMs) {
+            const heights: bigint[] = [];
+            let cursor = nextBlock;
+            while (heights.length < 6 && cursor <= block) {
+              heights.push(cursor++);
+            }
+            const pages = await beforeDeadline(
+              Promise.all(
+                heights.map(async (height) => {
+                  const hash = await api.rpc.chain.getBlockHash(height);
+                  const at = await api.at(hash);
+                  const events = (await at.query.system.events()) as unknown as Array<{
+                    event: { section: string; method: string; data: unknown[] };
+                    phase: { isApplyExtrinsic?: boolean; asApplyExtrinsic?: { toNumber(): number } };
+                  }>;
+                  return { hash, height, events };
+                })
+              ),
+              boundedStepDeadline(),
+              'closeScan.events'
+            );
+            nextBlock = cursor;
 
-          for (const page of pages) {
-            for (const { event, phase } of page.events) {
-              if (
-                event.section !== 'computeChannel' ||
-                !['Settled', 'TimedOutRefunded', 'ForceOpenExpired', 'AuditDataForfeited'].includes(
-                  event.method
-                )
-              ) {
-                continue;
-              }
-              if (!u8aEq(toBytes(event.data[0]), claim.channelId)) continue;
-
-              let txHash = '0x';
-              try {
-                if (phase?.isApplyExtrinsic && phase.asApplyExtrinsic) {
-                  const signedBlock = await beforeDeadline(
-                    api.rpc.chain.getBlock(page.hash),
-                    boundedStepDeadline(),
-                    'closeScan.block'
-                  );
-                  const ext = signedBlock.block.extrinsics[phase.asApplyExtrinsic.toNumber()];
-                  txHash = ext?.hash?.toHex?.() ?? '0x';
+            for (const page of pages) {
+              for (const { event, phase } of page.events) {
+                if (
+                  event.section !== 'computeChannel' ||
+                  !['Settled', 'TimedOutRefunded', 'ForceOpenExpired', 'AuditDataForfeited'].includes(
+                    event.method
+                  )
+                ) {
+                  continue;
                 }
-              } catch {
-                // txHash is informational once finalized Settled event matches channelId + aggregateGn
-              }
+                if (!u8aEq(toBytes(event.data[0]), claim.channelId)) continue;
 
-              if (event.method !== 'Settled') {
-                throw Object.assign(
-                  new Error(`channel terminal outcome: ${event.method} (tx ${txHash})`, {
-                    cause: deliveryError,
-                  }),
-                  { code: 'TERMINAL_OUTCOME' }
-                );
-              }
+                let txHash = '0x';
+                try {
+                  if (phase?.isApplyExtrinsic && phase.asApplyExtrinsic) {
+                    const signedBlock = await beforeDeadline(
+                      api.rpc.chain.getBlock(page.hash),
+                      boundedStepDeadline(),
+                      'closeScan.block'
+                    );
+                    const ext = signedBlock.block.extrinsics[phase.asApplyExtrinsic.toNumber()];
+                    txHash = ext?.hash?.toHex?.() ?? '0x';
+                  }
+                } catch {
+                  // txHash is informational once finalized Settled event matches channelId + aggregateGn
+                }
 
-              const minerPaid = BigInt(String(event.data[1]));
-              const burned = BigInt(String(event.data[2]));
-              const aggregateGn = BigInt(String(event.data[3]));
-              const cooperative = Boolean(
-                (event.data[4] as { isTrue?: boolean } | boolean) === true ||
-                  (event.data[4] as { isTrue?: boolean })?.isTrue === true
-              );
-              if (aggregateGn !== claim.aggregateGn || !cooperative) {
-                throw new Error(
-                  `finalized settlement mismatch (got aggregateGn=${aggregateGn.toString()}, cooperative=${String(cooperative)})`
+                if (event.method !== 'Settled') {
+                  throw Object.assign(
+                    new Error(`channel terminal outcome: ${event.method} (tx ${txHash})`, {
+                      cause: deliveryError,
+                    }),
+                    { code: 'TERMINAL_OUTCOME' }
+                  );
+                }
+
+                const minerPaid = BigInt(String(event.data[1]));
+                const burned = BigInt(String(event.data[2]));
+                const aggregateGn = BigInt(String(event.data[3]));
+                const cooperative = Boolean(
+                  (event.data[4] as { isTrue?: boolean } | boolean) === true ||
+                    (event.data[4] as { isTrue?: boolean })?.isTrue === true
                 );
+                if (aggregateGn !== claim.aggregateGn || !cooperative) {
+                  throw new Error(
+                    `finalized settlement mismatch (got aggregateGn=${aggregateGn.toString()}, cooperative=${String(cooperative)})`
+                  );
+                }
+                return {
+                  channelId: claim.channelId,
+                  minerPaid,
+                  burned,
+                  aggregateGn,
+                  cooperative: true,
+                  txHash,
+                };
               }
-              return {
-                channelId: claim.channelId,
-                minerPaid,
-                burned,
-                aggregateGn,
-                cooperative: true,
-                txHash,
-              };
             }
           }
+          consecutiveTransientScanErrors = 0;
+          await new Promise((r) => setTimeout(r, Math.min(1_200, Math.max(100, deadlineMs - Date.now()))));
+        } catch (iterErr) {
+          if (
+            iterErr &&
+            typeof iterErr === 'object' &&
+            'code' in iterErr &&
+            (iterErr as { code?: unknown }).code === 'TERMINAL_OUTCOME'
+          ) {
+            throw iterErr;
+          }
+          if (
+            isTransientRpcCloseScanError(iterErr) &&
+            consecutiveTransientScanErrors < 12 &&
+            Date.now() + 5_000 < deadlineMs
+          ) {
+            consecutiveTransientScanErrors += 1;
+            const msg = iterErr instanceof Error ? iterErr.message : String(iterErr);
+            console.log(
+              `[multi-turn] Transient RPC/WS disconnect during finalized settlement scan (${consecutiveTransientScanErrors}/12): ${msg.slice(0, 160)}; waiting 3s for WsProvider reconnect (nextBlock=#${nextBlock.toString()})...`
+            );
+            await new Promise((r) =>
+              setTimeout(r, Math.min(3_000, Math.max(500, deadlineMs - Date.now() - 2_000)))
+            );
+            continue;
+          }
+          throw iterErr;
         }
-        await new Promise((r) => setTimeout(r, Math.min(1_200, Math.max(100, deadlineMs - Date.now()))));
       }
     } catch (scanErr) {
       if (

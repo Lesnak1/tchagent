@@ -46,6 +46,7 @@ import {
   DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
@@ -76,9 +77,11 @@ import {
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
   isContextLengthTurnRejection,
+  isRetirementConflictCloseError,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
+  isTransientRpcCloseScanError,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
 } from './flop-multi-turn';
@@ -93,6 +96,7 @@ export {
   DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
   DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS,
+  DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS,
   DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS,
   DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
@@ -116,9 +120,11 @@ export {
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
   isContextLengthTurnRejection,
+  isRetirementConflictCloseError,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
+  isTransientRpcCloseScanError,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
   type AllowancePacingWaitInput,
@@ -2733,81 +2739,144 @@ function formatErrorCauseChain(err: unknown, depth = 0): string[] {
   return out;
 }
 
-async function submitFinalizedExtrinsic(
-  tx: {
-    hash: { toHex(): string };
-    signAndSend(
-      pair: KeyringPair,
-      cb: (res: {
-        dispatchError?: { toString(): string };
-        isError?: boolean;
-        status: {
-          isFinalized?: boolean;
-          isDropped?: boolean;
-          isInvalid?: boolean;
-          isUsurped?: boolean;
-          type?: string;
-        };
-      }) => void
-    ): Promise<() => void>;
-  },
+const LOW_PRIORITY_POOL_ERROR_PATTERN =
+  /\b1014\b|priority\s+is\s+too\s+low|temporarily\s+banned/i;
+
+/**
+ * Detects Substrate RPC transaction pool rejection `1014: Priority is too low` (or `1012` banned
+ * duplicate) when a lower-tip or zero-tip transaction at the same nonce is still sitting in the
+ * node mempool and requires a higher-tip replacement extrinsic (flop-labs/network#4361).
+ */
+export function isLowPriorityPoolError(err: unknown): boolean {
+  const parts: string[] = [];
+  if (err instanceof Error) {
+    parts.push(err.message);
+  } else if (err !== undefined && err !== null) {
+    parts.push(String(err));
+  }
+  parts.push(...formatErrorCauseChain(err));
+  return LOW_PRIORITY_POOL_ERROR_PATTERN.test(parts.join(' | '));
+}
+
+type FinalizedExtrinsicResult = {
+  dispatchError?: { toString(): string };
+  isError?: boolean;
+  txHash?: { toHex(): string };
+  status: {
+    isFinalized?: boolean;
+    isDropped?: boolean;
+    isInvalid?: boolean;
+    isUsurped?: boolean;
+    type?: string;
+  };
+};
+
+type SubmittableFinalizedExtrinsic = {
+  hash: { toHex(): string };
+  signAndSend(
+    pair: KeyringPair,
+    cb: (res: FinalizedExtrinsicResult) => void
+  ): Promise<() => void>;
+  signAndSend(
+    pair: KeyringPair,
+    options: { tip?: string | bigint },
+    cb: (res: FinalizedExtrinsicResult) => void
+  ): Promise<() => void>;
+};
+
+export async function submitFinalizedExtrinsic(
+  tx: SubmittableFinalizedExtrinsic,
   pair: KeyringPair,
   label: string,
-  timeoutMs = 120_000
+  timeoutMs = 120_000,
+  options: {
+    tipRaw?: bigint;
+    bumpTipRaw?: bigint;
+  } = {}
 ): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    let unsub: (() => void) | undefined;
-    let settled = false;
-    const finish = (err: Error | null, hash?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        unsub?.();
-      } catch {
-        // Ignore unsubscribe cleanup error
-      }
-      if (err) reject(err);
-      else resolve(hash ?? tx.hash.toHex());
-    };
-    const timer = setTimeout(
-      () => finish(new Error(`${label} timed out after ${timeoutMs}ms waiting for finality`)),
-      timeoutMs
-    );
+  const initialTipRaw = options.tipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP);
+  const bumpTipRaw = options.bumpTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP);
 
-    tx.signAndSend(pair, (res) => {
-      if (res.dispatchError) {
-        finish(new Error(`${label} dispatchError: ${res.dispatchError.toString()}`));
-        return;
-      }
-      if (
-        res.isError ||
-        res.status.isDropped ||
-        res.status.isInvalid ||
-        res.status.isUsurped
-      ) {
-        finish(new Error(`${label} transaction failed (${res.status.type ?? 'error'})`));
-        return;
-      }
-      if (res.status.isFinalized) {
-        finish(null, tx.hash.toHex());
-      }
-    })
-      .then((u) => {
-        if (settled) {
-          try {
-            u();
-          } catch {
-            // Already settled
-          }
-        } else {
-          unsub = u;
+  const sendOnce = (activeTipRaw: bigint): Promise<string> =>
+    new Promise<string>((resolve, reject) => {
+      let unsub: (() => void) | undefined;
+      let settled = false;
+      const finish = (err: Error | null, hash?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          unsub?.();
+        } catch {
+          // Ignore unsubscribe cleanup error
         }
-      })
-      .catch((err: unknown) => {
-        finish(err instanceof Error ? err : new Error(String(err)));
-      });
-  });
+        if (err) reject(err);
+        else resolve(hash ?? tx.hash.toHex());
+      };
+      const timer = setTimeout(
+        () => finish(new Error(`${label} timed out after ${timeoutMs}ms waiting for finality`)),
+        timeoutMs
+      );
+
+      const statusCb = (res: FinalizedExtrinsicResult) => {
+        if (res.dispatchError) {
+          finish(new Error(`${label} dispatchError: ${res.dispatchError.toString()}`));
+          return;
+        }
+        if (
+          res.isError ||
+          res.status.isDropped ||
+          res.status.isInvalid ||
+          res.status.isUsurped
+        ) {
+          finish(new Error(`${label} transaction failed (${res.status.type ?? 'error'})`));
+          return;
+        }
+        if (res.status.isFinalized) {
+          finish(null, res.txHash?.toHex?.() ?? tx.hash.toHex());
+        }
+      };
+
+      if (activeTipRaw > 0n) {
+        console.log(
+          `[recovery] Submitting ${label} with mempool priority tip=${formatFlop(activeTipRaw)} FLOP...`
+        );
+      }
+
+      const sendPromise =
+        activeTipRaw > 0n
+          ? tx.signAndSend(pair, { tip: activeTipRaw.toString() }, statusCb)
+          : tx.signAndSend(pair, statusCb);
+
+      sendPromise
+        .then((u) => {
+          if (settled) {
+            try {
+              u();
+            } catch {
+              // Already settled
+            }
+          } else {
+            unsub = u;
+          }
+        })
+        .catch((err: unknown) => {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        });
+    });
+
+  try {
+    return await sendOnce(initialTipRaw);
+  } catch (err) {
+    if (isLowPriorityPoolError(err) && bumpTipRaw > initialTipRaw) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.log(
+        `[recovery] ${label} hit mempool priority rejection (${msg.slice(0, 140)}) at tip=${formatFlop(initialTipRaw)} FLOP; replacing stuck mempool tx with bumped tip=${formatFlop(bumpTipRaw)} FLOP...`
+      );
+      return await sendOnce(bumpTipRaw);
+    }
+    throw err;
+  }
 }
 
 function extractBigIntField(obj: unknown, keys: string[]): bigint | null {
@@ -3040,6 +3109,8 @@ export async function refundExpiredChannel(
 // while still strictly blocking destructive 500x-842x (~5.6-9.4 FLOP) spikes with zero fee burns.
 export const DEFAULT_MAX_OPEN_FEE_FLOP = 5.0;
 export const DEFAULT_RECOVERY_FEE_HEADROOM_BPS = 1_000n; // +10% next-block multiplier headroom
+export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.02; // priority tip defeating zero-tip mempool starvation (flop-labs/network#4361)
+export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.06; // automatic replacement tip when `1014: Priority is too low` hits
 export const DEFAULT_MAX_REFUND_FEE_SHARE_BPS = 5_000n; // max 50% of escrow for pure timeout/expire refunds
 export const DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS = 7_500n; // max 75% of escrow for voucher-minting finalize
 const ONE_FLOP_MULTIPLIER_RAW = 10n ** 18n;
@@ -4539,7 +4610,8 @@ async function assertRecoveryTxAffordable(
   address: string,
   label: string,
   escrowRaw: bigint,
-  maxFeeShareBps: bigint = DEFAULT_MAX_REFUND_FEE_SHARE_BPS
+  maxFeeShareBps: bigint = DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
+  tipReserveRaw: bigint = flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP)
 ): Promise<void> {
   const [finHead, bestHead] = await Promise.all([
     api.rpc.chain.getFinalizedHead(),
@@ -4583,15 +4655,16 @@ async function assertRecoveryTxAffordable(
       `Recovery ${label} aborted before submit: unable to determine transaction fee safely.`
     );
   }
+  const totalFeeWithTipRaw = effectiveFeeRaw + (tipReserveRaw > 0n ? tipReserveRaw : 0n);
   const profitability = evaluateRecoveryProfitability({
     escrowRaw,
-    feeRaw: effectiveFeeRaw,
+    feeRaw: totalFeeWithTipRaw,
     headroomBps: DEFAULT_RECOVERY_FEE_HEADROOM_BPS,
     maxFeeShareBps,
   });
   const requiredRaw = computeOpeningRequiredRaw({
     maxFlopRaw: 0n,
-    feeRaw: effectiveFeeRaw,
+    feeRaw: totalFeeWithTipRaw,
     existentialDepositRaw: edRaw,
     reservedRaw: finAcct.reservedRaw,
     frozenRaw: finAcct.frozenRaw,
@@ -4602,7 +4675,7 @@ async function assertRecoveryTxAffordable(
     preserveAccount: true,
   });
   console.log(
-    `[recovery] Preflight fee quote (${label}, ${quoteSource}): fee=${formatFlop(effectiveFeeRaw)} FLOP, bufferedFee=${formatFlop(profitability.bufferedFeeRaw)} FLOP, escrow=${formatFlop(escrowRaw)} FLOP, maxAllowedFee=${formatFlop(profitability.maxAllowedFeeRaw)} FLOP, required=${formatFlop(requiredRaw)} FLOP, free=${formatFlop(effectiveFreeRaw)} FLOP.`
+    `[recovery] Preflight fee quote (${label}, ${quoteSource}): fee=${formatFlop(effectiveFeeRaw)} FLOP, tipReserve=${formatFlop(tipReserveRaw)} FLOP, bufferedFee=${formatFlop(profitability.bufferedFeeRaw)} FLOP, escrow=${formatFlop(escrowRaw)} FLOP, maxAllowedFee=${formatFlop(profitability.maxAllowedFeeRaw)} FLOP, required=${formatFlop(requiredRaw)} FLOP, free=${formatFlop(effectiveFreeRaw)} FLOP.`
   );
   if (!profitability.economical) {
     throw new PreflightFeeAbortError(
