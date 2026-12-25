@@ -45,11 +45,14 @@ import {
   type ResolvedMortalEraOptions,
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
+  DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC,
+  DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC,
   DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
   DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
   DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER,
+  DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
@@ -71,6 +74,8 @@ import {
   DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS,
   DEFAULT_MULTI_TURN_SLOW_TURN_MS,
   DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS,
+  DEFAULT_OPEN_ERA_LAG_BLOCKS,
+  DEFAULT_OPEN_ERA_PERIOD,
   DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP,
   DEFAULT_OPEN_TX_MAX_TIP_FLOP,
   DEFAULT_PREFERRED_MAX_DURATION_BLOCKS,
@@ -89,6 +94,7 @@ import {
   FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
   FLOP_TESTNET_INDEXER_URL,
   FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW,
+  MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS,
   MIN_FAST_SETTLEMENT_CAP_GFLOPS,
   MIN_HIGH_THROUGHPUT_PER_CHANNEL_CAP_GFLOPS,
   MIN_REALISTIC_FINALIZED_BLOCK_MS,
@@ -110,6 +116,7 @@ import {
   computeDynamicFeeReserveRaw,
   computeFaucetSkipBalanceFloorRaw,
   computeMultiTurnContinuationDecision,
+  computeOfferBoundedMortalEra,
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
   computeSafeAutoEscrowRaw,
@@ -984,20 +991,31 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
         fs.rmSync(cfg6.stateFilePath, { force: true });
       }
 
-      // 7. Edge queue="busy" (not forwarded) reuses the EXACT same signed nonce per official llms.txt spec
+      // 7. Edge queue="busy" (not forwarded) reuses the EXACT same signed nonce and honors short Retry-After + jitter (28-35s)
       scenario = 'edge_queue_busy_reuses_nonce';
       postedNonces.length = 0;
+      const sleeps7: number[] = [];
       const cfg7 = makeTempConfig(baseUrl);
       try {
         const r7 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg7, {
-          maxAttempts: 3,
-          sleepMs: async () => {},
+          maxAttempts: DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS,
+          sleepMs: async (ms) => {
+            sleeps7.push(ms);
+          },
         });
         assert.equal(r7.claimed, true);
         assert.equal(r7.attempts, 3);
         assert.equal(postedNonces.length, 3);
         assert.equal(postedNonces[1], postedNonces[0]);
         assert.equal(postedNonces[2], postedNonces[0]);
+        assert.equal(sleeps7.length, 2);
+        for (const ms of sleeps7) {
+          assert.ok(
+            ms >= DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC * 1000 &&
+              ms <= (DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC + DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC) * 1000,
+            `Expected 28-35s edge queue=busy sleep, got ${ms}ms`
+          );
+        }
       } finally {
         fs.rmSync(cfg7.stateFilePath, { force: true });
       }
@@ -3716,4 +3734,64 @@ test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS clos
   );
   assert.equal(isTransientRpcCloseScanError(new Error('finalized settlement mismatch')), false);
   assert.equal(isTransientRpcCloseScanError(new Error('channel terminal outcome: TimedOutRefunded')), false);
+
+  // 6. Offer-bounded open mortal era strictly prevents OfferExpired gas burns (Dec 24 #1,923,609 repro)
+  assert.equal(DEFAULT_OPEN_ERA_LAG_BLOCKS, 8);
+  assert.equal(DEFAULT_OPEN_ERA_PERIOD, 64);
+  assert.equal(DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS, 65n);
+  assert.equal(MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS, 50n);
+  assert.equal(DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC, 28);
+  assert.equal(DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC, 7);
+  assert.equal(DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS, 5);
+
+  // Repro Dec 24 #1,923,609: signed at fin=#1,923,400 with offerExpiry=#1,923,479 (79 blocks left)
+  // Bounded era caps period=64, birth=#1,923,392 -> dies at #1,923,456 (< #1,923,479!) with 0 FLOP burned!
+  const eraDec24 = computeOfferBoundedMortalEra({
+    finalizedBlock: 1_923_400,
+    offerExpiry: 1_923_479n,
+  });
+  assert.deepEqual(eraDec24, {
+    birthBlock: 1_923_392,
+    period: 64,
+    lastValidBlock: 1_923_455,
+  });
+  assert.ok(eraDec24!.lastValidBlock < 1_923_479);
+
+  // Tighter offer (55 blocks left): steps down cleanly to period=32 -> lastValidBlock=#1,961,023 < #1,961,055
+  const eraTight55 = computeOfferBoundedMortalEra({
+    finalizedBlock: 1_961_000,
+    offerExpiry: 1_961_055n,
+  });
+  assert.deepEqual(eraTight55, {
+    birthBlock: 1_960_992,
+    period: 32,
+    lastValidBlock: 1_961_023,
+  });
+
+  // Very tight offer (20 blocks left): period=32 (1,961,023) would exceed expiry, so steps down to period=16 (lag=4) -> lastValidBlock=#1,961,011 < #1,961,020
+  const eraTight20 = computeOfferBoundedMortalEra({
+    finalizedBlock: 1_961_000,
+    offerExpiry: 1_961_020n,
+  });
+  assert.deepEqual(eraTight20, {
+    birthBlock: 1_960_996,
+    period: 16,
+    lastValidBlock: 1_961_011,
+  });
+
+  // Imminent expiry (<= 12 blocks left): returns null so prepareSignedOpen aborts before signing (0 FLOP burned)
+  assert.equal(
+    computeOfferBoundedMortalEra({
+      finalizedBlock: 1_961_000,
+      offerExpiry: 1_961_012n,
+    }),
+    null
+  );
+  assert.equal(
+    computeOfferBoundedMortalEra({
+      finalizedBlock: 1_961_000,
+      offerExpiry: 1_960_990n,
+    }),
+    null
+  );
 });

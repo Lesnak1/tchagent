@@ -71,6 +71,7 @@ import {
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
+  type OfferBoundedMortalEra,
   type RefreshingSessionHeaderSource,
   type RichInitialPromptInput,
   buildMultiTurnFollowUpPrompt,
@@ -81,6 +82,7 @@ import {
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
+  computeOfferBoundedMortalEra,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -131,6 +133,7 @@ export {
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
+  computeOfferBoundedMortalEra,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
   isCloseAlreadyInProgressError,
@@ -147,6 +150,7 @@ export {
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
+  type OfferBoundedMortalEra,
   type RefreshingSessionHeaderSource,
   type RichInitialPromptInput,
 };
@@ -322,9 +326,17 @@ export const FLOP_TESTNET_AGENT_VOUCHER_ASSET_ID =
   '0x9eeb574d95c5fec6786b691f65a4b78ca519c5241883113a15418f44f7f076ee';
 export const FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW = 20_000_000_000n; // 2e-8 FLOP / G_n (runtime 1014057)
 export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
-// Testnet produces ~0.5-1 block/sec; require >=35 blocks above best block at selection and >=20 blocks right before submit (#2790 OfferExpired guard).
-export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 35n;
-export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 20n;
+// Under 100x mempool FIFO backlogs (~4,800-8,100 pending txs), require >=65 blocks above best block at
+// selection and >=50 blocks right before submit so the bounded <=64-block mortal era always expires strictly
+// BEFORE offer.expiry (eliminating computeChannel.OfferExpired gas burns).
+export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 65n;
+export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 50n;
+// Faucet edge `queue="busy"` ("This attempt was not forwarded", Retry-After 21-35s, Issue #4454) allows
+// honoring the server's Retry-After + jitter (~28-42s) with up to 5 clean same-nonce attempts per 5m cycle,
+// while origin `faucet_busy` keeps the proven 68-76s spacing and 3-attempt cap.
+export const DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC = 28;
+export const DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC = 7;
+export const DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS = 5;
 // Runtime 1014057/1014058 voucher issuance scales strictly with delivered G_n (`aggregateGn * 2e-8 + turns * 1e-18`).
 // With organic long-context prefill dossiers (~19k-20k tokens), concise 320-token replies keep decode fast (~10-15s)
 // while compute-bound prefill delivers ~750k-2.4M G_n per turn across 6-10 verified turns (~6M-15M G_n/channel).
@@ -2632,11 +2644,12 @@ export async function claimTestnetFaucetWithPacing(
         : 3,
       1
     ),
-    4
+    DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS
   );
   // If FLOPScan cooldown verification failed (e.g. HTTP 503), avoid multi-shot POST retries
   // in case the wallet is currently inside an active 24h cooldown window.
   const maxAttempts = onchainCooldown.checked ? requestedAttempts : 1;
+  const maxOriginQueueAttempts = Math.min(maxAttempts, 3);
   if (!onchainCooldown.checked) {
     console.log(
       `[cycle 1/2] Warning: FLOPScan cooldown check unavailable (${onchainCooldown.error ?? 'unknown'}); capping faucet POST attempts to 1.`
@@ -2654,6 +2667,7 @@ export async function claimTestnetFaucetWithPacing(
   const asyncClaims = chainCheck.data.asyncClaims === true;
   let lastNonceNum = 0;
   let reuseLastNonce = false;
+  let originBusyCount = 0;
   let lastResult: FaucetClaimOutcome = {
     claimed: false,
     outcome: 'unavailable',
@@ -2703,15 +2717,32 @@ export async function claimTestnetFaucetWithPacing(
     }
 
     // Per official flop.network/llms.txt guidance:
-    // - When `queue === "busy"` (edge/proxy refusal before reaching origin), repeat the EXACT same signed nonce.
-    // - Otherwise (origin queue refusal), sign a strictly higher nonce on the next attempt.
+    // - When `queue === "busy"` (edge/proxy refusal before reaching origin), repeat the EXACT same signed nonce
+    //   after the edge's `Retry-After` + short jitter (up to 5 clean shots inside one 5m cycle).
+    // - Otherwise (origin queue refusal), advance nonce with the proven 68-76s spacing (capped at 3 tries).
+    let waitSec: number;
     if (res.queueBusy === true) {
       reuseLastNonce = true;
+      const edgeMin =
+        typeof options.baseDelaySec === 'number' && Number.isFinite(options.baseDelaySec) && options.baseDelaySec >= 0
+          ? options.baseDelaySec
+          : DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC;
+      const edgeJitterMax =
+        typeof options.jitterMaxSec === 'number' && Number.isFinite(options.jitterMaxSec) && options.jitterMaxSec >= 0
+          ? options.jitterMaxSec
+          : DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC;
+      const edgeBase = Math.min(Math.max(res.retryAfterSeconds ?? edgeMin, edgeMin), 60);
+      const jitterSec = edgeJitterMax > 0 ? Math.floor(Math.random() * (edgeJitterMax + 1)) : 0;
+      waitSec = edgeBase + jitterSec;
+    } else {
+      originBusyCount += 1;
+      if (originBusyCount >= maxOriginQueueAttempts) {
+        break;
+      }
+      const baseDelaySec = Math.min(Math.max(res.retryAfterSeconds ?? minDelaySec, minDelaySec), 95);
+      const jitterSec = jitterMaxSec > 0 ? Math.floor(Math.random() * (jitterMaxSec + 1)) : 0;
+      waitSec = baseDelaySec + jitterSec;
     }
-
-    const baseDelaySec = Math.min(Math.max(res.retryAfterSeconds ?? minDelaySec, minDelaySec), 95);
-    const jitterSec = jitterMaxSec > 0 ? Math.floor(Math.random() * (jitterMaxSec + 1)) : 0;
-    const waitSec = baseDelaySec + jitterSec;
     console.log(
       `[cycle 1/2] Faucet queue full (${res.queueBusy ? 'edge queue=busy, reusing same nonce' : 'faucet_busy, advancing nonce'}); waiting ${waitSec}s (zero extra GETs) before attempt ${attempt + 1}/${maxAttempts}...`
     );
@@ -6071,18 +6102,17 @@ export async function runAutonomousTestnetCycle(
     }
   }
 
-  // Single pre-flight check + up to 3 direct signed POSTs spaced 68-76s apart (zero redundant
-  // /chain, /health, /limits GETs between retries) — fits comfortably inside a 5-minute cron slot
-  // while staying inside the proven zero-429 Cloudflare window (~65-77s per POST).
+  // Single pre-flight check + up to 5 same-nonce edge `queue="busy"` shots (~28-42s per Retry-After)
+  // or up to 3 origin `faucet_busy` shots (68-76s apart), zero redundant GETs between retries.
   const maxFaucetAttempts = Math.min(
     Math.max(
       typeof options.maxFaucetBusyAttempts === 'number' &&
         Number.isFinite(options.maxFaucetBusyAttempts)
         ? Math.floor(options.maxFaucetBusyAttempts)
-        : 3,
+        : DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS,
       1
     ),
-    4
+    DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS
   );
 
   const sharedCycleApiRef: { current: FlopApi | null } = { current: null };

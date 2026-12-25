@@ -88,10 +88,72 @@ export const DEFAULT_PRIORITY_SATURATION_MARGIN_BPS = 12_000n; // +20% above exa
 export const DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW = 10n * 10n ** 18n; // >= 10x congestion activates u64::MAX priority tipping
 export const DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP = 0.07; // > 0.0575 FLOP live openChannelWithProfiledOffer saturation
 export const DEFAULT_OPEN_TX_MAX_TIP_FLOP = 0.12; // hard ceiling on dynamic open priority tip
-export const DEFAULT_OPEN_ERA_LAG_BLOCKS = 16; // anchor open mortal era 16 blocks behind finalized across load-balanced RPCs
-export const DEFAULT_OPEN_ERA_PERIOD = 256;
+export const DEFAULT_OPEN_ERA_LAG_BLOCKS = 8; // anchor open mortal era 8 blocks behind finalized (~13s) across load-balanced RPCs
+export const DEFAULT_OPEN_ERA_PERIOD = 64; // matches @flop-labs/sdk SPEND_ERA_PERIOD=64; capped strictly below offer.expiry!
 
 const U64_MAX = (1n << 64n) - 1n;
+
+export interface OfferBoundedMortalEra {
+  birthBlock: number;
+  period: number;
+  lastValidBlock: number;
+}
+
+/**
+ * Computes a Substrate mortal era `(birthBlock, period)` for `openChannelWithOffer` /
+ * `openChannelWithProfiledOffer` whose final valid inclusion block (`birthBlock + period - 1`)
+ * is STRICTLY less than `offerExpiry`.
+ *
+ * Prevents `computeChannel.OfferExpired` gas burns during mempool FIFO backlogs: if inclusion is
+ * delayed past `lastValidBlock`, Substrate `CheckMortality` expires the extrinsic unmined with
+ * 0 FLOP gas burned instead of mining it late after `offerExpiry`.
+ */
+export function computeOfferBoundedMortalEra(input: {
+  finalizedBlock: number;
+  offerExpiry?: bigint | number | null;
+  maxPeriod?: number;
+  lagBlocks?: number;
+}): OfferBoundedMortalEra | null {
+  const fin = Math.floor(input.finalizedBlock);
+  if (!Number.isSafeInteger(fin) || fin <= 0) {
+    return null;
+  }
+  const maxPeriod = Math.max(
+    16,
+    Math.min(256, Math.floor(input.maxPeriod ?? DEFAULT_OPEN_ERA_PERIOD))
+  );
+  const requestedLag = Math.max(
+    0,
+    Math.min(16, Math.floor(input.lagBlocks ?? DEFAULT_OPEN_ERA_LAG_BLOCKS))
+  );
+  const expiryNum =
+    input.offerExpiry === undefined || input.offerExpiry === null
+      ? null
+      : Number(input.offerExpiry);
+
+  if (expiryNum === null || !Number.isSafeInteger(expiryNum) || expiryNum <= 0) {
+    let period = 16;
+    while (period * 2 <= maxPeriod) period *= 2;
+    const lag = Math.min(requestedLag, Math.floor(period / 4));
+    const birthBlock = Math.max(0, fin - lag);
+    return { birthBlock, period, lastValidBlock: birthBlock + period - 1 };
+  }
+
+  if (expiryNum - fin <= 12) {
+    return null;
+  }
+
+  for (const candidatePeriod of [64, 32, 16]) {
+    if (candidatePeriod > maxPeriod) continue;
+    const lag = Math.min(requestedLag, Math.floor(candidatePeriod / 4));
+    const birthBlock = Math.max(0, fin - lag);
+    const lastValidBlock = birthBlock + candidatePeriod - 1;
+    if (lastValidBlock < expiryNum && lastValidBlock >= fin + 8) {
+      return { birthBlock, period: candidatePeriod, lastValidBlock };
+    }
+  }
+  return null;
+}
 
 /**
  * Computes the exact Substrate `pallet-transaction-payment` tip needed to saturate `u64::MAX`
@@ -1727,6 +1789,7 @@ export async function runMultiTurnDirectSession(
   await ready();
 
   const genesisHash = api.genesisHash.toU8a();
+  let activeOfferExpiry: bigint | null = null;
   const prepareSignedOpen = async (
     tx: Parameters<NonNullable<ConstructorParameters<typeof FlopChainSubmitter>[3]>>[0]
   ) => {
@@ -1767,25 +1830,35 @@ export async function runMultiTurnDirectSession(
       signOpts.tip = tipRaw.toString();
     }
     let birthBlockLog = '';
-    try {
-      const finHead = await api.rpc.chain.getFinalizedHead();
-      const finNum = Number((await api.rpc.chain.getHeader(finHead)).number.toString());
-      if (Number.isSafeInteger(finNum) && finNum > 0) {
-        const birthBlock = Math.max(0, finNum - DEFAULT_OPEN_ERA_LAG_BLOCKS);
+    const finHead = await api.rpc.chain.getFinalizedHead().catch(() => null);
+    const finNum = finHead
+      ? Number((await api.rpc.chain.getHeader(finHead).catch(() => null))?.number?.toString() ?? '0')
+      : 0;
+    if (finHead && Number.isSafeInteger(finNum) && finNum > 0) {
+      const boundedEra = computeOfferBoundedMortalEra({
+        finalizedBlock: finNum,
+        offerExpiry: activeOfferExpiry,
+      });
+      if (activeOfferExpiry !== null && !boundedEra) {
+        throw new Error(
+          `offer expiry #${activeOfferExpiry.toString()} is too close to finalized #${finNum} to fit a safe mortal era; aborted before signing (0 FLOP burned)`
+        );
+      }
+      if (boundedEra) {
         const birthHash =
-          birthBlock === finNum ? finHead : await api.rpc.chain.getBlockHash(birthBlock);
+          boundedEra.birthBlock === finNum
+            ? finHead
+            : await api.rpc.chain.getBlockHash(boundedEra.birthBlock);
         signOpts.blockHash = birthHash.toHex();
         signOpts.era = api.registry.createType('ExtrinsicEra', {
-          current: birthBlock,
-          period: DEFAULT_OPEN_ERA_PERIOD,
+          current: boundedEra.birthBlock,
+          period: boundedEra.period,
         });
-        birthBlockLog = ` (era birth=#${birthBlock}, period=${DEFAULT_OPEN_ERA_PERIOD})`;
+        birthBlockLog = ` (era birth=#${boundedEra.birthBlock}, period=${boundedEra.period}, expiresBefore=#${boundedEra.lastValidBlock + 1}${activeOfferExpiry !== null ? ` < offerExpiry=#${activeOfferExpiry.toString()}` : ''})`;
       }
-    } catch {
-      // Let Polkadot.js derive default era if header lookup fails
     }
 
-    if (tipRaw > 0n) {
+    if (tipRaw > 0n || birthBlockLog) {
       console.log(
         `[multi-turn] Signing channel open with u64::MAX saturation tip=${formatFlop(tipRaw)} FLOP${birthBlockLog}...`
       );
@@ -1910,7 +1983,7 @@ export async function runMultiTurnDirectSession(
     useStructuredV2 = false;
   }
 
-  // 2. Discover & cryptographically verify a live unused signed offer
+  // 2. Discover & cryptographically verify a live unused signed offer (prefer longest expiry headroom!)
   const listing = await listDirectSessionOffers({
     api,
     miner: options.miner,
@@ -1919,20 +1992,26 @@ export async function runMultiTurnDirectSession(
     maxFlop: options.maxFlop,
     indexerUrl: options.indexerUrl,
   });
-  const signed = listing.offers.find(
-    ({ offer }) =>
-      !offer.forward &&
-      sameSessionAccount(offer.miner, options.miner) &&
-      u8aEq(offer.modelHash, identity.modelHash) &&
-      offer.precision === identity.precision &&
-      offer.minEscrow <= options.maxFlop &&
-      (options.maxDurationSeconds === undefined || offer.maxDuration >= maxDuration)
-  );
+  const matchingSignedOffers = listing.offers
+    .filter(
+      ({ offer }) =>
+        !offer.forward &&
+        sameSessionAccount(offer.miner, options.miner) &&
+        u8aEq(offer.modelHash, identity.modelHash) &&
+        offer.precision === identity.precision &&
+        offer.minEscrow <= options.maxFlop &&
+        (options.maxDurationSeconds === undefined || offer.maxDuration >= maxDuration)
+    )
+    .sort((a, b) =>
+      a.offer.expiry > b.offer.expiry ? -1 : a.offer.expiry < b.offer.expiry ? 1 : 0
+    );
+  const signed = matchingSignedOffers[0];
   if (!signed) {
     throw new Error(
       'no live signed offer matches the miner, model, escrow and duration; verify the offer source or wait for fresh terms. No channel was submitted'
     );
   }
+  activeOfferExpiry = signed.offer.expiry;
 
   const effectiveMaxTurns = Math.min(maxTurns, Math.max(1, Number(signed.offer.maxTurns || 1)));
 
