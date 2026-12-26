@@ -3618,6 +3618,8 @@ export interface SafeAutoEscrowInput {
   minEscrowRaw?: bigint;
   maxOpenFeeRaw?: bigint;
   baseReserveRaw?: bigint;
+  /** Also reserve worst-case timeout-recovery gas (`computeRecoveryGasReserveRaw`) so an aborted channel never strands the wallet below recovery fee. */
+  reserveRecoveryGas?: boolean;
 }
 
 export type SafeAutoEscrowResult =
@@ -3774,6 +3776,22 @@ export function estimateRecoveryFeeFromMultiplierRaw(nextFeeMultiplierRaw: bigin
 }
 
 /**
+ * Computes the conservative free-balance reserve required to submit a worst-case
+ * `computeChannel.timeout` / `expireForceOpen` recovery extrinsic at `nextFeeMultiplierRaw`
+ * (estimated recovery fee + bumped priority tip + `+10%` recovery headroom), matching
+ * `assertRecoveryTxAffordable` so opening a channel never strands the wallet below recovery gas.
+ */
+export function computeRecoveryGasReserveRaw(nextFeeMultiplierRaw: bigint): bigint {
+  if (nextFeeMultiplierRaw <= 0n) {
+    return 0n;
+  }
+  const estRecoveryFeeRaw = estimateRecoveryFeeFromMultiplierRaw(nextFeeMultiplierRaw);
+  const tipReserveRaw = flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP);
+  const totalWithTipRaw = estRecoveryFeeRaw + tipReserveRaw;
+  return totalWithTipRaw + (totalWithTipRaw * DEFAULT_RECOVERY_FEE_HEADROOM_BPS) / 10_000n;
+}
+
+/**
  * Mirrors `pallet_balances` + `@flop-labs/sdk` `direct-session-grant.js` opening balance floors
  * (`fee + max(feeFloor, maxFlop + escrowFloor)`) with next-block fee headroom so extrinsics never
  * dispatch and burn fees on `Token.FundsUnavailable`.
@@ -3819,12 +3837,17 @@ export function computeDynamicFeeReserveRaw(input: {
 export function computeSafeAutoEscrowRaw(input: SafeAutoEscrowInput): SafeAutoEscrowResult {
   const estimatedFeeRaw = estimateOpenFeeFromMultiplierRaw(input.nextFeeMultiplierRaw);
   const maxOpenFeeRaw = input.maxOpenFeeRaw ?? flopToRaw(DEFAULT_MAX_OPEN_FEE_FLOP);
-  const safetyReserveRaw = computeDynamicFeeReserveRaw({
+  const baseSafetyReserveRaw = computeDynamicFeeReserveRaw({
     estimatedFeeRaw,
     frozenFreeRaw: input.frozenFreeRaw,
     existentialDepositRaw: input.existentialDepositRaw,
     baseReserveRaw: input.baseReserveRaw,
   });
+  const recoveryGasReserveRaw =
+    input.reserveRecoveryGas === true
+      ? computeRecoveryGasReserveRaw(input.nextFeeMultiplierRaw)
+      : 0n;
+  const safetyReserveRaw = baseSafetyReserveRaw + recoveryGasReserveRaw;
 
   if (estimatedFeeRaw > maxOpenFeeRaw) {
     return {
@@ -3945,11 +3968,15 @@ export function computeFaucetSkipBalanceFloorRaw(nextFeeMultiplierRaw: bigint): 
   const baseFloorRaw = flopToRaw(2.0);
   const estFeeRaw = estimateOpenFeeFromMultiplierRaw(nextFeeMultiplierRaw);
   if (estFeeRaw <= 0n) return baseFloorRaw;
-  const reserveRaw = computeDynamicFeeReserveRaw({
-    estimatedFeeRaw: estFeeRaw,
-    existentialDepositRaw: flopToRaw(0.01),
-  });
-  const feeAwareFloorRaw = estFeeRaw * MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE + reserveRaw;
+  const reserveRaw =
+    computeDynamicFeeReserveRaw({
+      estimatedFeeRaw: estFeeRaw,
+      existentialDepositRaw: flopToRaw(0.01),
+    }) + computeRecoveryGasReserveRaw(nextFeeMultiplierRaw);
+  const minViableEscrowRaw = estFeeRaw * MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE;
+  const steppedMinViableEscrowRaw =
+    ((minViableEscrowRaw + ESCROW_STEP_RAW - 1n) / ESCROW_STEP_RAW) * ESCROW_STEP_RAW;
+  const feeAwareFloorRaw = steppedMinViableEscrowRaw + reserveRaw;
   return feeAwareFloorRaw > baseFloorRaw ? feeAwareFloorRaw : baseFloorRaw;
 }
 
@@ -3973,6 +4000,24 @@ export function isBlockingChannelRecoveryOutcome(
     return false;
   }
   return true;
+}
+
+/**
+ * Deadlock breaker: unlocks Phase 2 faucet refills when the only reason a blocking expired
+ * channel remains unresolved is that the wallet lacks free balance to pay on-chain recovery gas
+ * (`PreflightFeeAbortError('INSUFFICIENT_BALANCE')`). Never unlocks while a healthy non-expired
+ * in-flight channel is active.
+ */
+export function shouldUnlockFaucetForGasStarvedRecovery(input: {
+  activeOpenChannelId: string | null;
+  recoveryGasBlockedChannelIds: readonly string[];
+  nonGasBlockedChannelIds?: readonly string[];
+}): boolean {
+  if (!input.activeOpenChannelId) return false;
+  if (input.nonGasBlockedChannelIds && input.nonGasBlockedChannelIds.length > 0) {
+    return false;
+  }
+  return input.recoveryGasBlockedChannelIds.includes(input.activeOpenChannelId);
 }
 
 /**
@@ -5039,6 +5084,7 @@ export async function spendTestnetCompute(
           nextFeeMultiplierRaw: multRaw,
           maxCapRaw: capRaw,
           maxOpenFeeRaw,
+          reserveRecoveryGas: true,
         });
         feeBufferRaw = sizing.safetyReserveRaw;
         estimatedOpenFeeRaw = sizing.estimatedFeeRaw;
@@ -5966,6 +6012,9 @@ export async function runAutonomousTestnetCycle(
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
   const refunds: Array<Record<string, unknown>> = [];
   let activeOpenChannelId: string | null = null;
+  const recoveryGasBlockedChannelIds: string[] = [];
+  const recoveryGasBlockedMiners = new Map<string, string>();
+  const nonGasBlockedChannelIds: string[] = [];
   const avoidMiners = new Set<string>();
   const failedMiners = new Set<string>();
 
@@ -6065,6 +6114,7 @@ export async function runAutonomousTestnetCycle(
             }
             if (isBlockingChannelRecoveryOutcome(ref, st)) {
               activeOpenChannelId = ch.channelId;
+              nonGasBlockedChannelIds.push(ch.channelId);
             } else if (st === 'settling' && !ref.refunded && ref.action === 'not_expired_yet') {
               console.log(
                 `[cycle] Channel ${ch.channelId} is in passive Settling dispute window (${String(ref.details?.blocksRemaining ?? '?')} blocks until #${String(ref.details?.challengeEnd ?? '?')}); not blocking new sessions or refills.`
@@ -6096,10 +6146,17 @@ export async function runAutonomousTestnetCycle(
             }
             if (st !== 'settling') {
               activeOpenChannelId = ch.channelId;
+              if (err instanceof PreflightFeeAbortError && err.code === 'INSUFFICIENT_BALANCE') {
+                recoveryGasBlockedChannelIds.push(ch.channelId);
+                recoveryGasBlockedMiners.set(ch.channelId, ch.miner);
+              } else {
+                nonGasBlockedChannelIds.push(ch.channelId);
+              }
             }
           }
         } else {
           activeOpenChannelId = ch.channelId;
+          nonGasBlockedChannelIds.push(ch.channelId);
         }
       }
     }
@@ -6273,40 +6330,53 @@ export async function runAutonomousTestnetCycle(
     // Phase 2: Polite faucet refill honoring official rolling-24h cap (currently 100 FLOP, read live from /limits),
     // >= 0.425 FLOP post-grant finalized minerPaid spend (no fixed address cooldown), and 2x full-cap batch discipline.
     if (!options.skipFaucet) {
-      if (activeOpenChannelId) {
+      const unlockForGasStarvedRecovery = shouldUnlockFaucetForGasStarvedRecovery({
+        activeOpenChannelId,
+        recoveryGasBlockedChannelIds,
+        nonGasBlockedChannelIds,
+      });
+      if (activeOpenChannelId && !unlockForGasStarvedRecovery) {
         faucetResult = {
           skipped: true,
           reason: `Active open channel ${activeOpenChannelId} in flight; finishing settlement before next 2x refill.`,
         };
       } else {
-        const preFaucetBal = await readFreeBalanceRaw();
-        const envMaxMultX = Number(process.env.FLOP_MAX_FEE_MULTIPLIER_X);
-        const cycleMaxAutoMultRaw =
-          Number.isFinite(envMaxMultX) && envMaxMultX > 0
-            ? BigInt(Math.round(envMaxMultX * 100)) * 10_000_000_000_000_000n
-            : DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW;
-        const batchGate = preFaucetBal.ok
-          ? shouldSkipFaucetForCurrentBatch({
-              freeRaw: preFaucetBal.freeRaw,
-              nextFeeMultiplierRaw: preFaucetBal.nextFeeMultiplierRaw,
-              recentSettledGross24hRaw,
-              rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
-              maxAutoSpendFeeMultiplierRaw: cycleMaxAutoMultRaw,
-            })
-          : null;
-        if (preFaucetBal.ok && batchGate?.skip) {
+        let shouldSkipBatch = false;
+        if (unlockForGasStarvedRecovery) {
           console.log(
-            `[cycle 1/2] Skipping faucet check: free=${formatFlop(preFaucetBal.freeRaw)} FLOP >= spendable threshold (${formatFlop(batchGate.skipFloorRaw)} FLOP); spending current grant first for full 2x refill.`
+            `[cycle 1/2] Deadlock breaker: expired channel ${activeOpenChannelId} is blocked on recovery gas (INSUFFICIENT_BALANCE); unlocking faucet refill to fund computeChannel.timeout recovery.`
           );
-          faucetResult = {
-            skipped: true,
-            reason: batchGate.reason,
-            freeFlop: formatFlop(preFaucetBal.freeRaw),
-          };
         } else {
-          if (batchGate && !batchGate.skip) {
+          const preFaucetBal = await readFreeBalanceRaw();
+          const envMaxMultX = Number(process.env.FLOP_MAX_FEE_MULTIPLIER_X);
+          const cycleMaxAutoMultRaw =
+            Number.isFinite(envMaxMultX) && envMaxMultX > 0
+              ? BigInt(Math.round(envMaxMultX * 100)) * 10_000_000_000_000_000n
+              : DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW;
+          const batchGate = preFaucetBal.ok
+            ? shouldSkipFaucetForCurrentBatch({
+                freeRaw: preFaucetBal.freeRaw,
+                nextFeeMultiplierRaw: preFaucetBal.nextFeeMultiplierRaw,
+                recentSettledGross24hRaw,
+                rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+                maxAutoSpendFeeMultiplierRaw: cycleMaxAutoMultRaw,
+              })
+            : null;
+          if (preFaucetBal.ok && batchGate?.skip) {
+            console.log(
+              `[cycle 1/2] Skipping faucet check: free=${formatFlop(preFaucetBal.freeRaw)} FLOP >= spendable threshold (${formatFlop(batchGate.skipFloorRaw)} FLOP); spending current grant first for full 2x refill.`
+            );
+            faucetResult = {
+              skipped: true,
+              reason: batchGate.reason,
+              freeFlop: formatFlop(preFaucetBal.freeRaw),
+            };
+            shouldSkipBatch = true;
+          } else if (batchGate && !batchGate.skip) {
             console.log(`[cycle 1/2] Faucet check unlocked: ${batchGate.reason}.`);
           }
+        }
+        if (!shouldSkipBatch) {
           await new Promise((r) => setTimeout(r, 900));
           console.log('[cycle 1/2] Checking Testnet agent faucet refill...');
           const fRes =
@@ -6320,6 +6390,62 @@ export async function runAutonomousTestnetCycle(
           if (fRes.claimed) {
             console.log('[cycle 1/2] Waiting 18s for freshly claimed faucet transfer to finalize...');
             await new Promise((r) => setTimeout(r, 18_000));
+            if (unlockForGasStarvedRecovery && activeOpenChannelId) {
+              console.log(
+                `[cycle 1/2] Deadlock breaker: faucet refill finalized; retrying on-chain recovery for ${recoveryGasBlockedChannelIds.length} gas-starved channel(s)...`
+              );
+              let remainingBlockingChannelId: string | null = null;
+              for (const blockedChId of recoveryGasBlockedChannelIds) {
+                try {
+                  const retryRef = await refundExpiredChannel(seedHex, config, blockedChId, {
+                    minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+                    minFinalizedBlock:
+                      minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
+                  });
+                  refunds.push(retryRef as unknown as Record<string, unknown>);
+                  if (
+                    typeof retryRef.details?.finalizedBlock === 'string' &&
+                    /^\d+$/.test(retryRef.details.finalizedBlock)
+                  ) {
+                    noteObservedBlocks(undefined, BigInt(retryRef.details.finalizedBlock));
+                  }
+                  if (
+                    retryRef.refunded &&
+                    (retryRef.action === 'timeout' || retryRef.action === 'expireForceOpen')
+                  ) {
+                    const blockedMiner = recoveryGasBlockedMiners.get(blockedChId);
+                    if (blockedMiner) {
+                      failedMiners.add(blockedMiner);
+                    }
+                  }
+                  if (isBlockingChannelRecoveryOutcome(retryRef, 'open')) {
+                    remainingBlockingChannelId = blockedChId;
+                  }
+                } catch (retryErr: unknown) {
+                  const isPreflight = retryErr instanceof PreflightFeeAbortError;
+                  refunds.push({
+                    refunded: false,
+                    action: isPreflight ? 'skipped_preflight' : 'error',
+                    details: {
+                      channelId: blockedChId,
+                      state: 'Open',
+                      postFaucetRetry: true,
+                      ...(isPreflight
+                        ? { abortedBeforeSubmit: true, abortCode: retryErr.code }
+                        : {}),
+                      reason: retryErr instanceof Error ? retryErr.message : String(retryErr),
+                    },
+                  });
+                  remainingBlockingChannelId = blockedChId;
+                }
+              }
+              activeOpenChannelId = remainingBlockingChannelId;
+              if (!activeOpenChannelId) {
+                console.log(
+                  '[cycle 1/2] Deadlock breaker succeeded: stuck channel recovered and cleared; proceeding to Phase 3 inference sessions.'
+                );
+              }
+            }
           }
         }
       }

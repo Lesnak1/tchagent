@@ -120,6 +120,7 @@ import {
   computeOfferBoundedMortalEra,
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
+  computeRecoveryGasReserveRaw,
   computeSafeAutoEscrowRaw,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
@@ -154,6 +155,7 @@ import {
   sanitizeFaucetError,
   selectDirectSessionOffer,
   shouldSkipFaucetForCurrentBatch,
+  shouldUnlockFaucetForGasStarvedRecovery,
   submitFinalizedExtrinsic,
 } from '../lib/flop-testnet';
 import { buildTclkOffer } from '../lib/tclk';
@@ -3815,5 +3817,112 @@ test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS clos
       offerExpiry: 1_960_990n,
     }),
     null
+  );
+});
+
+test('deadlock breaker & recovery-gas reserve: prevents gas-starved timeout loops and unlocks faucet refill cleanly', () => {
+  const mult100x = 100n * 10n ** 18n;
+  const mult1x = 1n * 10n ** 18n;
+  const ed = flopToRaw(0.01);
+
+  // 1. computeRecoveryGasReserveRaw scales cleanly across 0x, 1x, and 100x (strictly exceeding live 1.662 FLOP timeout requirement at 100x)
+  assert.equal(computeRecoveryGasReserveRaw(0n), 0n);
+  assert.equal(computeRecoveryGasReserveRaw(-1n), 0n);
+  const reserve1x = computeRecoveryGasReserveRaw(mult1x);
+  assert.ok(reserve1x > flopToRaw(0.12) && reserve1x < flopToRaw(0.20));
+  const reserve100x = computeRecoveryGasReserveRaw(mult100x);
+  assert.ok(
+    reserve100x >= flopToRaw(1.88) && reserve100x <= flopToRaw(1.90),
+    `Expected ~1.881 FLOP recovery gas reserve at 100x, got ${reserve100x.toString()}`
+  );
+
+  // 2. Exact Dec 26 Run #51956529852 reproduction (8.08 FLOP free at 100x fee):
+  //    With reserveRecoveryGas=true, auto-escrow caps at 4.5 FLOP (blocking the 6.1 FLOP offer that caused the deadlock)
+  //    and leaves >= 2.3 FLOP free even after paying escrow + ~1.25 FLOP open fee+tip (> 1.662 FLOP timeout threshold!).
+  const repro = computeSafeAutoEscrowRaw({
+    freeRaw: flopToRaw(8.08),
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: mult100x,
+    maxCapRaw: flopToRaw(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP),
+    reserveRecoveryGas: true,
+  });
+  assert.equal(repro.ok, true);
+  if (repro.ok) {
+    assert.equal(repro.escrowFlop, 4.5);
+    assert.ok(repro.escrowRaw < flopToRaw(6.1), 'Must block 6.1 FLOP offer at 8.08 FLOP balance under 100x fees');
+    const postOpenFree = flopToRaw(8.08) - repro.escrowRaw - flopToRaw(1.25);
+    assert.ok(
+      postOpenFree > flopToRaw(1.70),
+      `Post-open free balance must strictly cover 100x timeout recovery gas (> 1.662 FLOP), got ${postOpenFree.toString()}`
+    );
+  }
+
+  // 3. Zero dead zone between computeFaucetSkipBalanceFloorRaw(100x) and spendable auto-escrow + 3x miner floor
+  const floor100x = computeFaucetSkipBalanceFloorRaw(mult100x);
+  assert.ok(floor100x > flopToRaw(6.85) && floor100x < flopToRaw(7.0));
+  assert.equal(computeFaucetSkipBalanceFloorRaw(2_290_000_000_000_000_000n), flopToRaw(2.0));
+
+  const atExactFloor = computeSafeAutoEscrowRaw({
+    freeRaw: floor100x,
+    existentialDepositRaw: ed,
+    nextFeeMultiplierRaw: mult100x,
+    maxCapRaw: flopToRaw(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP),
+    reserveRecoveryGas: true,
+  });
+  assert.equal(atExactFloor.ok, true);
+  if (atExactFloor.ok) {
+    assert.equal(
+      isMinerProfitableEscrow(atExactFloor.escrowRaw, atExactFloor.estimatedFeeRaw),
+      true,
+      'Balance at exact faucet skip floor must always size a miner-profitable escrow (zero dead zone)'
+    );
+  }
+  const justBelowFloorGate = shouldSkipFaucetForCurrentBatch({
+    freeRaw: floor100x - 1n,
+    nextFeeMultiplierRaw: mult100x,
+    recentSettledGross24hRaw: flopToRaw(15),
+    rollingCapFlop: 100,
+  });
+  assert.equal(justBelowFloorGate.skip, false);
+
+  // 4. Phase 2 deadlock breaker helper unlocks ONLY when blocking channel is gas-starved (INSUFFICIENT_BALANCE)
+  const stuckCh = '0xc0f1885fe9fb002d68fd8cb17070687443e31c39e3b60bbeb4f96e13cb35314b';
+  const healthyCh = '0x1111111111111111111111111111111111111111111111111111111111111111';
+  assert.equal(
+    shouldUnlockFaucetForGasStarvedRecovery({
+      activeOpenChannelId: stuckCh,
+      recoveryGasBlockedChannelIds: [stuckCh],
+      nonGasBlockedChannelIds: [],
+    }),
+    true
+  );
+  assert.equal(
+    shouldUnlockFaucetForGasStarvedRecovery({
+      activeOpenChannelId: null,
+      recoveryGasBlockedChannelIds: [stuckCh],
+    }),
+    false
+  );
+  assert.equal(
+    shouldUnlockFaucetForGasStarvedRecovery({
+      activeOpenChannelId: healthyCh,
+      recoveryGasBlockedChannelIds: [],
+    }),
+    false
+  );
+  assert.equal(
+    shouldUnlockFaucetForGasStarvedRecovery({
+      activeOpenChannelId: healthyCh,
+      recoveryGasBlockedChannelIds: [stuckCh],
+    }),
+    false
+  );
+  assert.equal(
+    shouldUnlockFaucetForGasStarvedRecovery({
+      activeOpenChannelId: stuckCh,
+      recoveryGasBlockedChannelIds: [stuckCh],
+      nonGasBlockedChannelIds: [healthyCh],
+    }),
+    false
   );
 });
