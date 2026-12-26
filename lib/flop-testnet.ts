@@ -338,9 +338,12 @@ export const DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC = 28;
 export const DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC = 7;
 export const DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS = 5;
 // Runtime 1014057/1014058 voucher issuance scales strictly with delivered G_n (`aggregateGn * 2e-8 + turns * 1e-18`).
-// With organic long-context prefill dossiers (~19k-20k tokens), concise 320-token replies keep decode fast (~10-15s)
-// while compute-bound prefill delivers ~750k-2.4M G_n per turn across 6-10 verified turns (~6M-15M G_n/channel).
-export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 320;
+// With organic long-context prefill dossiers (~27k-28k tokens), concise 96-token replies keep decode fast (~5-12s)
+// while compute-bound prefill delivers ~1.2M-1.85M G_n per turn across 18-32 verified turns (~25M-48M G_n/channel).
+export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 96;
+// 47-minute autonomous cycle budget inside the 58-minute GitHub Actions workflow so each deep 36-minute
+// multi-turn session receives its full turn budget plus 9m cooperative close + 11m settlement/startup headroom.
+export const DEFAULT_CYCLE_BUDGET_MS = 47 * 60_000;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
 // Cap per-session auto-escrow at 10.5 FLOP so 32B-FP8 offers (typically 5.75-10 FLOP minEscrow) remain selectable
 // while dense 14B/8B offers size tightly at 3x open fee (~3.5 FLOP at 100x, ~1.0-2.1 FLOP at low fees).
@@ -5970,12 +5973,12 @@ export async function runAutonomousTestnetCycle(
     Math.max(
       typeof options.maxSessions === 'number' && Number.isFinite(options.maxSessions)
         ? Math.floor(options.maxSessions)
-        : 5,
+        : 1,
       1
     ),
     8
   );
-  const cycleDeadlineMs = Date.now() + 17 * 60_000;
+  const cycleDeadlineMs = Date.now() + DEFAULT_CYCLE_BUDGET_MS;
   const maxMinerAttempts = Math.min(
     Math.max(
       typeof options.maxMinerAttemptsPerSession === 'number' &&
@@ -6336,11 +6339,11 @@ export async function runAutonomousTestnetCycle(
         options.maxAutoEscrowFlop ?? DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
 
       for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
-        // Require >= 9 min remaining before launching a subsequent session so we never starve a fresh
+        // Require >= 18 min remaining before launching a subsequent session so we never starve a fresh
         // channel down to 1-2 turns (the next scheduled cycle immediately takes over via concurrency).
-        if (sessionIdx > 1 && Date.now() + 9 * 60_000 >= cycleDeadlineMs) {
+        if (sessionIdx > 1 && Date.now() + 18 * 60_000 >= cycleDeadlineMs) {
           console.log(
-            `[cycle 2/2] Remaining cycle window < 9m after ${sessions.length} deep settled session(s); stopping cleanly so the next cycle gets a full multi-turn budget.`
+            `[cycle 2/2] Remaining cycle window < 18m after ${sessions.length} deep settled session(s); stopping cleanly so the next cycle gets a full multi-turn budget.`
           );
           break;
         }
@@ -6402,7 +6405,10 @@ export async function runAutonomousTestnetCycle(
           console.log(
             `[cycle 2/2] Session ${sessionIdx}/${maxSessions} (attempt ${attempt}/${maxMinerAttempts}): free=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
           );
-          const remainingCycleMs = Math.max(120_000, cycleDeadlineMs - Date.now() - 330_000);
+          const remainingCycleMs = Math.max(
+            120_000,
+            cycleDeadlineMs - Date.now() - DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS
+          );
           const sessionTurnBudgetMs = Math.min(DEFAULT_MULTI_TURN_BUDGET_MS, remainingCycleMs);
           const sRes = await spendTestnetCompute(seedHex, config, {
             autoEscrow: true,

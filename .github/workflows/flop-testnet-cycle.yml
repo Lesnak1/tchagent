@@ -21,7 +21,7 @@ on:
       max_sessions:
         description: 'Max inference sessions in cycle mode (1-8)'
         required: false
-        default: '5'
+        default: '1'
         type: string
 
 permissions:
@@ -34,7 +34,7 @@ concurrency:
 jobs:
   testnet-cycle:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 58
 
     steps:
       - name: Check AGENT_SEED secret configured
@@ -78,7 +78,7 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode || 'cycle' }}"
           if [ "$MODE" = "cycle" ]; then
-            MAX_SESSIONS="${{ github.event.inputs.max_sessions || '5' }}"
+            MAX_SESSIONS="${{ github.event.inputs.max_sessions || '1' }}"
             npx tsx scripts/flop-testnet-agent.ts --cycle --max-sessions "$MAX_SESSIONS"
           else
             npx tsx scripts/flop-testnet-agent.ts "--${MODE}"

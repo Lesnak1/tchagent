@@ -44,6 +44,7 @@ import {
   type MinerCapacityProfile,
   type ResolvedMortalEraOptions,
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
+  DEFAULT_CYCLE_BUDGET_MS,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC,
   DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC,
@@ -1761,11 +1762,16 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 320-token fast-reply 24-turn default, 128k context cap, 10.5 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
-  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 320);
-  assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 24);
-  assert.equal(DEFAULT_MULTI_TURN_BUDGET_MS, 600_000);
-  assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 128_000);
+test('settlement throughput tuning: 96-token fast-reply 32-turn 36m deep default, 148k context cap, 47m cycle budget, 10.5 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
+  assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 96);
+  assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 32);
+  assert.equal(DEFAULT_MULTI_TURN_BUDGET_MS, 2_160_000);
+  assert.equal(DEFAULT_CYCLE_BUDGET_MS, 47 * 60_000);
+  assert.ok(
+    DEFAULT_CYCLE_BUDGET_MS - DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS >= DEFAULT_MULTI_TURN_BUDGET_MS,
+    'Cycle budget minus close timeout must preserve the full 36m deep session turn budget'
+  );
+  assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 148_000);
   assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 10.5);
   assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 48n);
   assert.equal(DEFAULT_PREFERRED_MAX_DURATION_BLOCKS, 1_800n);
@@ -2333,6 +2339,10 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
   );
   assert.equal(
     computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 129_000 }).continueTurns,
+    true
+  );
+  assert.equal(
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 149_000 }).continueTurns,
     false
   );
   assert.equal(
@@ -2347,7 +2357,7 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
   assert.equal(
     computeMultiTurnContinuationDecision({
       ...baseInput,
-      effectiveCapGflops: 4_000n, // slow 4k G/s miner -> cap * (40 + 120) = 640k < 450k + 243k
+      effectiveCapGflops: 3_000n, // slow 3k G/s miner -> cap * (40 + 180) = 660k < 450k + 243k
     }).continueTurns,
     false
   );
@@ -2665,10 +2675,16 @@ test('max-allocation G_n optimizations: refreshing challenge auth, zero-burn liv
   assert.ok(richPrompt.includes(task.turns[0]));
 
   const followUps = new Set<string>();
-  for (let turnIdx = 1; turnIdx <= 23; turnIdx++) {
-    followUps.add(buildMultiTurnFollowUpPrompt(task.topic, turnIdx, `Prior turn ${turnIdx} substantive analysis.`));
+  for (let turnIdx = 1; turnIdx <= 32; turnIdx++) {
+    const prompt = buildMultiTurnFollowUpPrompt(
+      task.topic,
+      turnIdx,
+      `Prior turn ${turnIdx} substantive analysis.`
+    );
+    assert.ok(prompt.includes('<= 75 words'), `Follow-up #${turnIdx} should enforce <= 75 words`);
+    followUps.add(prompt);
   }
-  assert.equal(followUps.size, 23, 'All 23 multi-turn follow-up phases must be completely distinct');
+  assert.equal(followUps.size, 32, 'All 32 multi-turn follow-up phases must be completely distinct');
 
   // 5. Hardened cooperative close (180s HTTP / 9m total), /session/open 503 busy retry, and high-fee faucet unlock
   assert.equal(DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS, 540_000);
@@ -3241,13 +3257,15 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
     calibratedCapGflops: 165_412n,
     offersInspected: 42,
   };
+  assert.equal(DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS, 104_000);
   const fullDossier = buildOrganicLongContextDossier(dossierInput, DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS);
   assert.ok(
-    fullDossier.length >= 38_000 && fullDossier.length <= DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
-    `Expected substantial organic dossier (38k-${DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS} chars), got ${fullDossier.length}`
+    fullDossier.length >= 90_000 && fullDossier.length <= DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+    `Expected substantial organic dossier (90k-${DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS} chars), got ${fullDossier.length}`
   );
-  assert.ok(fullDossier.includes('### Module M01:') && fullDossier.includes('### Module M24:'));
-  assert.ok(fullDossier.includes('## 6. Response Format Constraint'));
+  assert.ok(fullDossier.includes('### Module M01:') && fullDossier.includes('### Module M36:'));
+  assert.ok(fullDossier.includes('### Stress Matrix R6:') && fullDossier.includes('### Quantitative Scenario S12:'));
+  assert.ok(fullDossier.includes('## 6. Response Format Constraint') && fullDossier.includes('<= 75 words'));
 
   // Adaptive 0.6x shrink trims cleanly on module boundaries without breaking the footer or minimum bound
   const shrunkDossier = buildOrganicLongContextDossier(dossierInput, 18_000);
@@ -3271,13 +3289,14 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
   assert.equal(isContextLengthTurnRejection(busy400), false);
   assert.equal(isContextLengthTurnRejection(new Error('context length exceeded')), false);
 
-  // 4. Slow-turn early cooperative close guard (>= 2.5 min after >= 2 turns banks verified G_n safely)
-  assert.equal(DEFAULT_MULTI_TURN_SLOW_TURN_MS, 150_000);
+  // 4. Slow-turn early cooperative close guard (>= 235s after >= 2 turns banks verified G_n safely,
+  //    while healthy heavy-prefill 166s turns like Run #51878518768 continue cleanly!)
+  assert.equal(DEFAULT_MULTI_TURN_SLOW_TURN_MS, 235_000);
   const slowStop = computeMultiTurnContinuationDecision({
     turnsCompleted: 2,
-    maxTurns: 24,
+    maxTurns: 32,
     nowMs: 1_000_000,
-    turnBudgetDeadlineMs: 1_600_000,
+    turnBudgetDeadlineMs: 3_160_000,
     remainingChannelBlocks: 1_500n,
     aggregateGn: 1_450_000n,
     lastTurnGn: 1_400_000n,
@@ -3287,19 +3306,19 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
     effectiveCapGflops: 165_000n,
     elapsedAuthoredBlocks: 30n,
     maxDurationBlocks: 1_800n,
-    nextContextChars: 80_000,
-    nextWireBodyBytes: 90_000,
-    lastTurnDurationMs: 155_000,
+    nextContextChars: 102_000,
+    nextWireBodyBytes: 112_000,
+    lastTurnDurationMs: 240_000,
   });
   assert.equal(slowStop.continueTurns, false);
   assert.ok(slowStop.reason.startsWith('slow_turn_early_close'));
 
-  // Fast dossier turn (22s < 150s) continues smoothly with 1.15x growth margin
-  const fastContinue = computeMultiTurnContinuationDecision({
+  // Heavy prefill turn (166s < 235s, reproducing Run #51878518768) continues smoothly instead of aborting at turn #3
+  const heavyPrefillContinue = computeMultiTurnContinuationDecision({
     turnsCompleted: 3,
-    maxTurns: 24,
+    maxTurns: 32,
     nowMs: 1_000_000,
-    turnBudgetDeadlineMs: 1_600_000,
+    turnBudgetDeadlineMs: 3_160_000,
     remainingChannelBlocks: 1_500n,
     aggregateGn: 2_850_000n,
     lastTurnGn: 1_400_000n,
@@ -3309,11 +3328,11 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
     effectiveCapGflops: 165_000n,
     elapsedAuthoredBlocks: 40n,
     maxDurationBlocks: 1_800n,
-    nextContextChars: 82_000,
-    nextWireBodyBytes: 92_000,
-    lastTurnDurationMs: 22_000,
+    nextContextChars: 104_000,
+    nextWireBodyBytes: 115_000,
+    lastTurnDurationMs: 166_000,
   });
-  assert.equal(fastContinue.continueTurns, true);
+  assert.equal(heavyPrefillContinue.continueTurns, true);
 
   // 5. Total-spend (escrow + openFee) G_n/FLOP ranking: at 100x (1.17 FLOP open), 32B-FP8 @ 5.75 FLOP (2250/6.92 = 325)
   //    cleanly outranks 14B @ 3.5 FLOP (1000/4.67 = 214), whereas an overpriced 32B-FP8 @ 10.5 FLOP (2250/11.67 = 193)
@@ -3352,80 +3371,83 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
   );
   assert.equal(pickTight14OverExp32?.miner, m14Tight);
 
-  // 6. Live-log fixes: /session/info retry schedule, 5m allowance wait, realistic 1.65s block pacing, and cap-tiered dossier sizing
+  // 6. Deep-session pacing fixes: /session/info retry schedule, 8m allowance wait, 210s pacing cap,
+  //    realistic 1.85s finalized block cadence, and 4-tier cap-adjusted dossier sizing
   assert.equal(DEFAULT_MULTI_TURN_INFO_RETRY_DELAYS_MS.length, 4);
-  assert.equal(DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS, 75_000);
-  assert.equal(DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS, 300_000);
-  assert.equal(MIN_REALISTIC_FINALIZED_BLOCK_MS, 1_650n);
+  assert.equal(DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS, 210_000);
+  assert.equal(DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS, 480_000);
+  assert.equal(MIN_REALISTIC_FINALIZED_BLOCK_MS, 1_850n);
   assert.equal(PREFERRED_FAST_PER_CHANNEL_CAP_GFLOPS, 6_000n);
   assert.equal(ELITE_PER_CHANNEL_CAP_GFLOPS, 12_000n);
   assert.equal(isRetryableMinerOpenError(new Error('miner /session/info → 401')), true);
 
-  // Reproducing Run #51120731475 (cap=17,562, elapsed=40, projected=3,156,325, babe.expectedBlockTime=1000ms):
-  // required=180, current=160 -> extra=20 + 5 jitter = 25 blocks @ 1.65s = 41,250ms (no 1-4 block undershoot!)
+  // Heavy deep-session pacing (cap=17,562, elapsed=40, horizon=180 -> current=220, projected=4,500,000):
+  // required=257 -> extra=37 + 5 jitter = 42 blocks @ 1.85s = 77,700ms (fits inside 210s pacing window)
   const paceRealistic = computeAllowancePacingWaitMs({
-    projectedTotalGn: 3_156_325n,
+    projectedTotalGn: 4_500_000n,
     effectiveCapGflops: 17_562n,
     elapsedAuthoredBlocks: 40n,
     maxDurationBlocks: 1_800n,
     remainingChannelBlocks: 1_760n,
     blockMs: 1_000n,
     nowMs: 1_000_000,
-    turnBudgetDeadlineMs: 1_540_000,
+    turnBudgetDeadlineMs: 3_160_000,
   });
-  assert.equal(paceRealistic, 41_250);
+  assert.equal(paceRealistic, 77_700);
 
-  // Already unlocked -> returns 0 (no wait)
+  // Already unlocked (required=200 <= current=220) -> returns 0 (no wait)
   assert.equal(
     computeAllowancePacingWaitMs({
-      projectedTotalGn: 2_000_000n,
+      projectedTotalGn: 3_500_000n,
       effectiveCapGflops: 17_562n,
       elapsedAuthoredBlocks: 40n,
       maxDurationBlocks: 1_800n,
       remainingChannelBlocks: 1_760n,
       blockMs: 1_000n,
       nowMs: 1_000_000,
-      turnBudgetDeadlineMs: 1_540_000,
+      turnBudgetDeadlineMs: 3_160_000,
     }),
     0
   );
 
-  // Slow cap needing > 75s wait -> returns null (stop cleanly and settle)
+  // Slow cap needing > 210s wait -> returns null (stop cleanly and settle)
   assert.equal(
     computeAllowancePacingWaitMs({
-      projectedTotalGn: 3_156_325n,
+      projectedTotalGn: 4_500_000n,
       effectiveCapGflops: 4_000n,
       elapsedAuthoredBlocks: 40n,
       maxDurationBlocks: 1_800n,
       remainingChannelBlocks: 1_760n,
       blockMs: 1_000n,
       nowMs: 1_000_000,
-      turnBudgetDeadlineMs: 1_540_000,
+      turnBudgetDeadlineMs: 3_160_000,
     }),
     null
   );
 
-  // Insufficient remaining turn budget (< wait + 45s) -> returns null
+  // Insufficient remaining turn budget (< wait 77.7s + 45s = 122.7s) -> returns null
   assert.equal(
     computeAllowancePacingWaitMs({
-      projectedTotalGn: 3_156_325n,
+      projectedTotalGn: 4_500_000n,
       effectiveCapGflops: 17_562n,
       elapsedAuthoredBlocks: 40n,
       maxDurationBlocks: 1_800n,
       remainingChannelBlocks: 1_760n,
       blockMs: 1_000n,
       nowMs: 1_000_000,
-      turnBudgetDeadlineMs: 1_070_000,
+      turnBudgetDeadlineMs: 1_100_000,
     }),
     null
   );
 
-  // 7. Cap-tiered dossier sizing: Stage-5 gpu-probe (>=6k) keeps full 76k target, mid (3.5k-5.9k) gets 48k, choked (<3.5k) gets 28k
-  assert.equal(computeCapAdjustedDossierChars(76_000, 17_562n), 76_000);
-  assert.equal(computeCapAdjustedDossierChars(76_000, 6_524n), 76_000);
-  assert.equal(computeCapAdjustedDossierChars(76_000, 4_705n), 48_000);
-  assert.equal(computeCapAdjustedDossierChars(76_000, 3_534n), 48_000);
-  assert.equal(computeCapAdjustedDossierChars(76_000, 2_290n), 28_000);
+  // 7. 4-tier cap-adjusted dossier sizing: elite (>=10k) keeps full 104k, fast probe (6k-9.9k) gets 82k,
+  //    mid (3.5k-5.9k) gets 56k, choked (<3.5k) gets 28k
+  assert.equal(computeCapAdjustedDossierChars(104_000, 17_562n), 104_000);
+  assert.equal(computeCapAdjustedDossierChars(104_000, 10_000n), 104_000);
+  assert.equal(computeCapAdjustedDossierChars(104_000, 6_524n), 82_000);
+  assert.equal(computeCapAdjustedDossierChars(104_000, 4_705n), 56_000);
+  assert.equal(computeCapAdjustedDossierChars(104_000, 3_534n), 56_000);
+  assert.equal(computeCapAdjustedDossierChars(104_000, 2_290n), 28_000);
 
   // 8. Cap-speed tiering beats short-duration tie: elite 17.5k G/s (3600b) & gpu-probe 6.8k G/s (3600b) outrank legacy 3.5k G/s (1800b)
   const mElite3600 = '5MinerElite3600111111111111111111111111111111111';
