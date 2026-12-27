@@ -48,6 +48,9 @@ import {
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC,
   DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC,
+  DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS,
+  DEFAULT_FAUCET_DEADLOCK_STATUS_TIMEOUT_MS,
+  DEFAULT_FAUCET_SINGLE_REQUEST_TIMEOUT_MS,
   DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
   DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
@@ -3924,5 +3927,174 @@ test('deadlock breaker & recovery-gas reserve: prevents gas-starved timeout loop
       nonGasBlockedChannelIds: [healthyCh],
     }),
     false
+  );
+});
+
+test('async faucet resilience (#4422/#4279/#4555): extended 12m/15m 202 polling survives Cloudflare 502/504, stops on definitive transfer_failed, and logs signingHeld', async () => {
+  assert.equal(DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS, 720_000);
+  assert.equal(DEFAULT_FAUCET_DEADLOCK_STATUS_TIMEOUT_MS, 900_000);
+  assert.equal(DEFAULT_FAUCET_SINGLE_REQUEST_TIMEOUT_MS, 45_000);
+
+  const receiptHex = '0x' + 'cd'.repeat(16);
+  let mode: 'transient_502_504_then_ok' | 'definitive_transfer_failed' | 'signing_held' =
+    'transient_502_504_then_ok';
+  let postCount = 0;
+  let statusCount = 0;
+
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || '/';
+      if (url === '/chain') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            genesisHash: FLOP_TESTNET_GENESIS_HASH,
+            asyncClaims: true,
+          })
+        );
+        return;
+      }
+      if (url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ready: mode !== 'signing_held',
+            dependencies: {
+              signer: { ok: true },
+              indexer: { ok: true },
+              signing:
+                mode === 'signing_held'
+                  ? { held: true, reason: 'nonce_gap_hold' }
+                  : { held: false, reason: null },
+              funding: { faucet: { status: 'open' } },
+            },
+          })
+        );
+        return;
+      }
+      if (url === '/limits') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            faucet: {
+              status: 'open',
+              signer: FLOP_TESTNET_FAUCET_SIGNER,
+              agent: {
+                claimPath: '/v1/testnet/agent-claims',
+                refillSpendMultiplier: 2,
+                rolling24HourCapFlop: 100,
+              },
+            },
+          })
+        );
+        return;
+      }
+      if (url.includes('/transactions')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (url === '/v1/testnet/agent-claims' && req.method === 'POST') {
+        postCount += 1;
+        res.writeHead(202, { 'Content-Type': 'application/json', 'Retry-After': '30' });
+        res.end(JSON.stringify({ success: false, status: 'pending', receipt: receiptHex }));
+        return;
+      }
+      if (url === '/v1/testnet/agent-claims/status' && req.method === 'GET') {
+        statusCount += 1;
+        assert.equal(req.headers.authorization, `Bearer ${receiptHex}`);
+        if (mode === 'definitive_transfer_failed') {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, reason: 'transfer_failed', error: 'tx failed' }));
+          return;
+        }
+        if (statusCount === 1) {
+          res.writeHead(502, { 'Content-Type': 'text/html' });
+          res.end('<html><body>502 Bad Gateway - Cloudflare</body></html>');
+          return;
+        }
+        if (statusCount === 2) {
+          res.writeHead(504, { 'Content-Type': 'text/html' });
+          res.end('<html><body>504 Gateway Timeout</body></html>');
+          return;
+        }
+        if (statusCount === 3) {
+          res.writeHead(202, { 'Content-Type': 'application/json', 'Retry-After': '25' });
+          res.end(JSON.stringify({ success: false, status: 'pending', receipt: receiptHex }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            amount: 36,
+            txHash: '0x' + '12'.repeat(32),
+            status: 'finalized',
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const cfg: FlopTestnetEnvConfig = {
+        network: 'testnet',
+        rpcUrl: 'wss://testnet.flop.network',
+        gatewayUrl: '',
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+        roomName: 'd-lesnak1',
+        technocoreUrl: 'https://technocore.chat',
+        stateFilePath: path.join(os.tmpdir(), `flop-async-resilience-${Date.now()}.json`),
+      };
+      try {
+        // 1. Survives HTML 502, HTML 504, and continued 202 with ZERO duplicate POSTs
+        const sleeps1: number[] = [];
+        const res1 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg, {
+          maxAttempts: 2,
+          statusPollTimeoutMs: DEFAULT_FAUCET_DEADLOCK_STATUS_TIMEOUT_MS,
+          sleepMs: async (ms) => {
+            sleeps1.push(ms);
+          },
+        });
+        assert.equal(res1.claimed, true);
+        assert.equal(res1.amount, 36);
+        assert.equal(res1.transferStatus, 'finalized');
+        assert.equal(postCount, 1, 'Must never send a second POST while holding a 202 receipt');
+        assert.equal(statusCount, 4);
+        assert.deepEqual(sleeps1, [30_000, 10_000, 10_000, 25_000]);
+
+        // 2. Definitive JSON 502 transfer_failed stops immediately (no wasted polling loop)
+        mode = 'definitive_transfer_failed';
+        postCount = 0;
+        statusCount = 0;
+        const res2 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg, {
+          maxAttempts: 2,
+          statusPollTimeoutMs: DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS,
+          sleepMs: async () => {},
+        });
+        assert.equal(res2.claimed, false);
+        assert.equal(res2.outcome, 'refused');
+        assert.equal(res2.refusalCode, 'transfer_failed');
+        assert.equal(postCount, 1);
+        assert.equal(statusCount, 1);
+
+        // 3. signing.held=true is surfaced explicitly in preflight unavailability reason
+        mode = 'signing_held';
+        const res3 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg, {
+          maxAttempts: 2,
+          sleepMs: async () => {},
+        });
+        assert.equal(res3.claimed, false);
+        assert.equal(res3.outcome, 'unavailable');
+        assert.equal(res3.attempts, 0);
+        assert.match(res3.reason ?? '', /signingHeld=true \[nonce_gap_hold\]/);
+      } finally {
+        fs.rmSync(cfg.stateFilePath, { force: true });
+      }
+    }
   );
 });

@@ -337,6 +337,11 @@ export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 50n;
 export const DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC = 28;
 export const DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC = 7;
 export const DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS = 5;
+// When a Testnet claim enters the async queue (HTTP 202 + receipt), poll GET /status with Bearer auth
+// long enough to outlast slow ~220/h drain windows and transient Cloudflare 502s (#4422, #4279, #4555).
+export const DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS = 720_000; // 12m standard async receipt poll window
+export const DEFAULT_FAUCET_DEADLOCK_STATUS_TIMEOUT_MS = 900_000; // 15m poll window during gas-starved recovery
+export const DEFAULT_FAUCET_SINGLE_REQUEST_TIMEOUT_MS = 45_000; // per-HTTP-request timeout so one slow hop never cancels the full poll window
 // Runtime 1014057/1014058 voucher issuance scales strictly with delivered G_n (`aggregateGn * 2e-8 + turns * 1e-18`).
 // With organic long-context prefill dossiers (~27k-28k tokens), concise 96-token replies keep decode fast (~5-12s)
 // while compute-bound prefill delivers ~1.2M-1.85M G_n per turn across 18-32 verified turns (~25M-48M G_n/channel).
@@ -2172,6 +2177,8 @@ export async function claimDailyFaucet(
       if (!isAgentFaucetReady(healthRes.data, limitsRes.data)) {
         const signerOk = healthRes.data?.dependencies?.signer?.ok;
         const indexerOk = healthRes.data?.dependencies?.indexer?.ok;
+        const signingHeld = healthRes.data?.dependencies?.signing?.held === true;
+        const signingReason = healthRes.data?.dependencies?.signing?.reason;
         const faucetStatus =
           healthRes.data?.dependencies?.funding?.faucet?.status ??
           limitsRes.data?.faucet?.status ??
@@ -2179,7 +2186,7 @@ export async function claimDailyFaucet(
         return {
           claimed: false,
           outcome: 'unavailable',
-          reason: `Agent faucet not open (${healthRes.error ?? `HTTP ${healthRes.status}`}, faucet=${faucetStatus}, signer=${String(signerOk)}, indexer=${String(indexerOk)}). Aborted before signing.`,
+          reason: `Agent faucet not open (${healthRes.error ?? `HTTP ${healthRes.status}`}, faucet=${faucetStatus}, signer=${String(signerOk)}, indexer=${String(indexerOk)}, signingHeld=${String(signingHeld)}${signingReason ? ` [${signingReason}]` : ''}). Aborted before signing.`,
         };
       }
 
@@ -2290,6 +2297,8 @@ export async function postSignedTestnetAgentClaim(
     nonce?: string;
     async?: boolean;
     timeoutMs?: number;
+    /** Total wall-clock budget (ms) to poll `GET /status` after `HTTP 202` receipt acceptance. */
+    statusPollTimeoutMs?: number;
     sleepMs?: (ms: number) => Promise<void>;
   } = {}
 ): Promise<FaucetClaimOutcome> {
@@ -2309,14 +2318,23 @@ export async function postSignedTestnetAgentClaim(
   const message = d10AgentClaimMessage(identity.ss58Address, nonce);
   const sigBytes = identity.pair.sign(new TextEncoder().encode(message));
   const signature = `0x${Buffer.from(sigBytes).toString('hex')}`;
-  const timeoutMs = options.timeoutMs ?? 120_000;
-  const deadline = Date.now() + timeoutMs;
-  const signal = AbortSignal.timeout(timeoutMs);
+  const statusPollTimeoutMs =
+    options.statusPollTimeoutMs ??
+    options.timeoutMs ??
+    DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS;
+  const perRequestTimeoutMs = Math.max(
+    1_000,
+    Math.min(
+      options.timeoutMs ?? DEFAULT_FAUCET_SINGLE_REQUEST_TIMEOUT_MS,
+      statusPollTimeoutMs
+    )
+  );
   const sleep =
     options.sleepMs ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   let observedStatus: number | undefined;
   let observedRetryAfter: number | undefined;
+  let receipt: string | undefined;
   try {
     const payload = {
       address: identity.ss58Address,
@@ -2324,7 +2342,7 @@ export async function postSignedTestnetAgentClaim(
       signature,
       ...(options.async === true ? { async: true } : {}),
     };
-    let res = await fetch(claimUrl, {
+    let res: Response | null = await fetch(claimUrl, {
       method: 'POST',
       redirect: 'error',
       headers: {
@@ -2333,15 +2351,53 @@ export async function postSignedTestnetAgentClaim(
         'User-Agent': 'TechnocoreAgentBot/1.0',
       },
       body: JSON.stringify(payload),
-      signal,
+      signal: AbortSignal.timeout(perRequestTimeoutMs),
       cache: 'no-store',
     });
 
     observedStatus = res.status;
-    let receipt: string | undefined;
+    let statusDeadline = Date.now() + statusPollTimeoutMs;
+    let statusPollStartedAt = 0;
+    let lastStatusLogAt = 0;
+    let statusPollCount = 0;
     let prefetchedErrorText: string | undefined;
 
+    const pollStatusOnce = async (): Promise<Response | null> => {
+      const remainingMs = statusDeadline - Date.now();
+      if (remainingMs <= 0) return null;
+      const reqTimeoutMs = Math.max(1_000, Math.min(perRequestTimeoutMs, remainingMs));
+      try {
+        // Never follow a server-supplied URL with the receipt, or submit a second transfer.
+        return await fetch(`${claimUrl}/status`, {
+          redirect: 'error',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${receipt}`,
+            Accept: 'application/json',
+            'User-Agent': 'TechnocoreAgentBot/1.0',
+          },
+          signal: AbortSignal.timeout(reqTimeoutMs),
+        });
+      } catch {
+        return null;
+      }
+    };
+
     for (;;) {
+      if (res === null) {
+        // Transient network / socket timeout on GET /status while holding a valid 202 receipt.
+        const retrySec = 10;
+        observedRetryAfter = retrySec;
+        if (Date.now() + retrySec * 1000 < statusDeadline) {
+          await sleep(retrySec * 1000);
+          statusPollCount += 1;
+          res = await pollStatusOnce();
+          if (res !== null) observedStatus = res.status;
+          continue;
+        }
+        throw new Error('Grant still pending');
+      }
+
       if (res.status === 202) {
         const pending = (await res.json()) as Record<string, unknown>;
         if (
@@ -2354,60 +2410,70 @@ export async function postSignedTestnetAgentClaim(
         ) {
           throw new Error('Invalid claim receipt');
         }
-        receipt = pending.receipt;
         const retry = parseRetryAfterSeconds(res.headers.get('retry-after'));
-        const delaySec = retry !== undefined && retry > 0 ? retry : 3;
+        const delaySec = retry !== undefined && retry > 0 ? Math.min(retry, 60) : 3;
         observedStatus = 202;
         observedRetryAfter = delaySec;
-        if (Date.now() + delaySec * 1000 >= deadline) {
+        if (!receipt) {
+          receipt = pending.receipt;
+          statusPollStartedAt = Date.now();
+          lastStatusLogAt = statusPollStartedAt;
+          statusDeadline = statusPollStartedAt + statusPollTimeoutMs;
+          console.log(
+            `[cycle 1/2] Faucet claim accepted into async queue (HTTP 202, nonce=${nonce}); polling /status up to ${Math.round(statusPollTimeoutMs / 1000)}s (retryAfter=${delaySec}s)...`
+          );
+        } else if (Date.now() - lastStatusLogAt >= 120_000) {
+          lastStatusLogAt = Date.now();
+          const elapsedSec = Math.round((lastStatusLogAt - statusPollStartedAt) / 1000);
+          console.log(
+            `[cycle 1/2] Faucet async claim still pending (nonce=${nonce}, elapsed=${elapsedSec}s/${Math.round(statusPollTimeoutMs / 1000)}s, polls=${statusPollCount}, retryAfter=${delaySec}s)...`
+          );
+        }
+        if (Date.now() + delaySec * 1000 >= statusDeadline) {
           throw new Error('Grant still pending');
         }
         await sleep(delaySec * 1000);
-        // Never follow a server-supplied URL with the receipt, or submit a second transfer.
-        res = await fetch(`${claimUrl}/status`, {
-          redirect: 'error',
-          cache: 'no-store',
-          headers: {
-            Authorization: `Bearer ${receipt}`,
-            Accept: 'application/json',
-            'User-Agent': 'TechnocoreAgentBot/1.0',
-          },
-          signal,
-        });
-        observedStatus = res.status;
+        statusPollCount += 1;
+        res = await pollStatusOnce();
+        if (res !== null) observedStatus = res.status;
         continue;
       }
 
-      if (receipt && res.status === 503) {
+      if (receipt && (res.status === 502 || res.status === 503 || res.status === 504)) {
         prefetchedErrorText = await res.text();
-        let statusBusy = false;
+        let parsedReason: string | undefined;
+        let statusQueueBusy = false;
         try {
           const parsed = JSON.parse(prefetchedErrorText) as Record<string, unknown>;
-          statusBusy = parsed?.queue === 'busy';
+          if (typeof parsed?.reason === 'string') parsedReason = parsed.reason;
+          statusQueueBusy = parsed?.queue === 'busy';
         } catch {
-          // Fall through with prefetchedErrorText for non-JSON error handling.
+          // Non-JSON response (e.g. Cloudflare HTML 502/503/504 on GET /status, #4279)
         }
-        if (statusBusy) {
-          const retry = parseRetryAfterSeconds(res.headers.get('retry-after'));
-          const delaySec = retry !== undefined && retry > 0 ? Math.min(retry, 30) : 3;
-          observedStatus = 503;
-          observedRetryAfter = delaySec;
-          if (Date.now() + delaySec * 1000 < deadline) {
-            prefetchedErrorText = undefined;
-            await sleep(delaySec * 1000);
-            res = await fetch(`${claimUrl}/status`, {
-              redirect: 'error',
-              cache: 'no-store',
-              headers: {
-                Authorization: `Bearer ${receipt}`,
-                Accept: 'application/json',
-                'User-Agent': 'TechnocoreAgentBot/1.0',
-              },
-              signal,
-            });
-            observedStatus = res.status;
-            continue;
+        // Definitive unpaid transfer failure stops immediately per llms.txt; transient 502/503/504 keep polling.
+        if (res.status === 502 && parsedReason === 'transfer_failed') {
+          break;
+        }
+        const retry = parseRetryAfterSeconds(res.headers.get('retry-after'));
+        const defaultBackoffSec = statusQueueBusy ? 3 : 10;
+        const delaySec =
+          retry !== undefined && retry > 0 ? Math.min(retry, 30) : defaultBackoffSec;
+        observedStatus = res.status;
+        observedRetryAfter = delaySec;
+        if (Date.now() + delaySec * 1000 < statusDeadline) {
+          if (Date.now() - lastStatusLogAt >= 120_000) {
+            lastStatusLogAt = Date.now();
+            const elapsedSec = Math.round((lastStatusLogAt - statusPollStartedAt) / 1000);
+            console.log(
+              `[cycle 1/2] Faucet /status returned transient HTTP ${res.status} (nonce=${nonce}, elapsed=${elapsedSec}s, polls=${statusPollCount}); continuing receipt poll in ${delaySec}s...`
+            );
           }
+          prefetchedErrorText = undefined;
+          await sleep(delaySec * 1000);
+          statusPollCount += 1;
+          res = await pollStatusOnce();
+          if (res !== null) observedStatus = res.status;
+          continue;
         }
       }
       break;
@@ -2507,6 +2573,7 @@ export async function postSignedTestnetAgentClaim(
     return {
       claimed: false,
       outcome: 'unknown',
+      ...(receipt ? { refusalCode: 'grant_pending' } : {}),
       reason: `Faucet request outcome unknown: ${err instanceof Error ? err.message : String(err)}`,
       httpStatus: observedStatus,
       retryAfterSeconds: observedRetryAfter,
@@ -2529,6 +2596,7 @@ export async function claimTestnetFaucetWithPacing(
     baseDelaySec?: number;
     jitterMaxSec?: number;
     timeoutMs?: number;
+    statusPollTimeoutMs?: number;
     sleepMs?: (ms: number) => Promise<void>;
     /** Optional pre-fetched account channels to verify >=0.425 FLOP post-grant minerPaid spend without extra GETs. */
     recentChannels?: OnchainChannelSummary[];
@@ -2584,6 +2652,8 @@ export async function claimTestnetFaucetWithPacing(
   if (!isAgentFaucetReady(healthRes.data, limitsRes.data)) {
     const signerOk = healthRes.data?.dependencies?.signer?.ok;
     const indexerOk = healthRes.data?.dependencies?.indexer?.ok;
+    const signingHeld = healthRes.data?.dependencies?.signing?.held === true;
+    const signingReason = healthRes.data?.dependencies?.signing?.reason;
     const faucetStatus =
       healthRes.data?.dependencies?.funding?.faucet?.status ??
       limitsRes.data?.faucet?.status ??
@@ -2591,7 +2661,7 @@ export async function claimTestnetFaucetWithPacing(
     return {
       claimed: false,
       outcome: 'unavailable',
-      reason: `Agent faucet not open (${healthRes.error ?? `HTTP ${healthRes.status}`}, faucet=${faucetStatus}, signer=${String(signerOk)}, indexer=${String(indexerOk)}). Aborted before signing.`,
+      reason: `Agent faucet not open (${healthRes.error ?? `HTTP ${healthRes.status}`}, faucet=${faucetStatus}, signer=${String(signerOk)}, indexer=${String(indexerOk)}, signingHeld=${String(signingHeld)}${signingReason ? ` [${signingReason}]` : ''}). Aborted before signing.`,
       attempts: 0,
     };
   }
@@ -2686,7 +2756,11 @@ export async function claimTestnetFaucetWithPacing(
       claimPath,
       nonce: String(nonceNum),
       async: asyncClaims,
-      timeoutMs: options.timeoutMs ?? 120_000,
+      timeoutMs: options.timeoutMs,
+      statusPollTimeoutMs:
+        options.statusPollTimeoutMs ??
+        options.timeoutMs ??
+        DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS,
       sleepMs: sleep,
     });
     lastResult = { ...res, attempts: attempt };
@@ -6383,6 +6457,9 @@ export async function runAutonomousTestnetCycle(
             config.network === 'testnet'
               ? await claimTestnetFaucetWithPacing(seedHex, config, {
                   maxAttempts: maxFaucetAttempts,
+                  statusPollTimeoutMs: unlockForGasStarvedRecovery
+                    ? DEFAULT_FAUCET_DEADLOCK_STATUS_TIMEOUT_MS
+                    : DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS,
                   recentChannels: channelAudit.ok ? channelAudit.channels : undefined,
                 })
               : await claimDailyFaucet(seedHex, config);
