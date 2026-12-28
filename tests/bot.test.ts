@@ -125,6 +125,7 @@ import {
   computeOpeningRequiredRaw,
   computeRecoveryGasReserveRaw,
   computeSafeAutoEscrowRaw,
+  computeShrunkDossierCharsFromRejection,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
   estimateModelGnFactorBps,
@@ -4097,4 +4098,53 @@ test('async faucet resilience (#4422/#4279/#4555): extended 12m/15m 202 polling 
       }
     }
   );
+});
+
+test('single-prefill batch budget rejection: matches 16384/28672 400s, ignores escrow gas budget, and scales dossier in one shot', () => {
+  const err28k = new computeChannel.MinerTurnRejectedError(
+    400,
+    'prompt token count 28955 exceeds single-prefill batch budget 28672'
+  );
+  const err16k = new computeChannel.MinerTurnRejectedError(
+    400,
+    'prompt token count 28837 exceeds single-prefill batch budget 16384'
+  );
+  const errGasBudget = new computeChannel.MinerTurnRejectedError(
+    400,
+    'turn 2 exceeds channel escrow gas budget (est_gas=6.14 FLOP > budget=5.95 FLOP at 100.)'
+  );
+  const errBudgetOnly = new computeChannel.MinerTurnRejectedError(
+    400,
+    'max_model_len 16384 exceeded'
+  );
+  const errBare413 = new computeChannel.MinerTurnRejectedError(413, 'payload too large');
+
+  // 1. Classifier matches both single-prefill batch budget rejections while rejecting escrow gas budget 400
+  assert.equal(isContextLengthTurnRejection(err28k), true);
+  assert.equal(isContextLengthTurnRejection(err16k), true);
+  assert.equal(isContextLengthTurnRejection(errBudgetOnly), true);
+  assert.equal(isContextLengthTurnRejection(errBare413), true);
+  assert.equal(isContextLengthTurnRejection(errGasBudget), false);
+
+  // 2. Exact one-shot shrink for 98,730-char rendered dossier:
+  //    28,672 budget -> ~82,115 chars (~24k tokens, leaves ~4.6k tokens headroom for 20+ follow-ups)
+  const shrunk28k = computeShrunkDossierCharsFromRejection(98_730, err28k);
+  assert.ok(
+    shrunk28k >= 80_000 && shrunk28k <= 84_000,
+    `Expected ~82k chars for 28,672 batch budget, got ${shrunk28k}`
+  );
+
+  //    16,384 budget -> ~47,118 chars (~13.7k tokens, leaves ~2.6k tokens headroom for 14+ follow-ups in one shot!)
+  const shrunk16k = computeShrunkDossierCharsFromRejection(98_730, err16k);
+  assert.ok(
+    shrunk16k >= 45_000 && shrunk16k <= 49_000,
+    `Expected ~47k chars for 16,384 batch budget, got ${shrunk16k}`
+  );
+
+  //    Budget-only error (no actual count) -> ~45,678 chars (~16384 * 0.82 * 3.4)
+  const shrunkOnly = computeShrunkDossierCharsFromRejection(98_730, errBudgetOnly);
+  assert.ok(shrunkOnly >= 43_000 && shrunkOnly <= 48_000);
+
+  //    Bare 413 fallback -> exact 0.6x shrink (~59,238 chars)
+  assert.equal(computeShrunkDossierCharsFromRejection(98_730, errBare413), Math.floor(98_730 * 0.6));
 });

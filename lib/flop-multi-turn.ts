@@ -506,12 +506,21 @@ export function isTransientMinerTurnRejection(err: unknown): boolean {
 }
 
 const CONTEXT_LENGTH_REJECTION_PATTERN =
-  /context[_\s-]?length|max[_\s-]?model[_\s-]?len|maximum\s+context|too[_\s-]?long|token[_\s-]?limit|exceeds.*(?:context|length|limit|window)|payload\s+too\s+large|prompt\s+is\s+too\s+long/i;
+  /context[_\s-]?length|max[_\s-]?model[_\s-]?len|maximum\s+context|too[_\s-]?long|token[_\s-]?limit|(?:single[-_\s]?prefill\s+)?batch\s+budget|prefill\s+(?:batch\s+)?budget|token\s+budget|prompt\s+token\s+count\s+\d+\s+exceeds|exceeds.*(?:context|length|limit|window)|payload\s+too\s+large|prompt\s+is\s+too\s+long/i;
+
+const NON_CONTEXT_BUDGET_PATTERN = /\b(?:escrow\s+gas\s+budget|gas\s+budget)\b/i;
+
+const ACTUAL_AND_BUDGET_TOKENS_PATTERN =
+  /(?:prompt\s+token\s+count|input\s+tokens?|received|got)\D{0,20}(\d{3,6})\D{1,60}?(?:exceeds?|greater\s+than|over)\D{0,40}?(?:single[-_\s]?prefill\s+batch\s+budget|batch\s+budget|prefill\s+budget|token\s+budget|max[_\s-]?model[_\s-]?len|maximum\s+context(?:\s+length)?|context\s+window|limit)\D{0,20}(\d{3,6})/i;
+
+const BUDGET_ONLY_TOKENS_PATTERN =
+  /(?:single[-_\s]?prefill\s+batch\s+budget|batch\s+budget|prefill\s+budget|token\s+budget|max[_\s-]?model[_\s-]?len|maximum\s+context(?:\s+length)?|context\s+window|token\s+limit)\D{0,20}(\d{3,6})/i;
 
 /**
- * Identifies pre-serving context-window rejections (`MinerTurnRejectedError` HTTP 400 or 413)
- * where `@flop-labs/sdk`'s `HttpSessionTransport` guarantees `servedTurns` did not advance,
- * allowing the dossier turn to shrink cleanly (`0.6x`) and retry without losing the channel.
+ * Identifies pre-serving context-window and single-prefill batch-budget rejections
+ * (`MinerTurnRejectedError` HTTP 400 or 413) where `@flop-labs/sdk`'s `HttpSessionTransport`
+ * guarantees `servedTurns` did not advance, allowing the dossier turn to shrink cleanly and
+ * retry without losing the channel. Strictly ignores non-context gas-budget 400s.
  */
 export function isContextLengthTurnRejection(err: unknown): boolean {
   if (!(err instanceof MinerTurnRejectedError)) {
@@ -524,7 +533,59 @@ export function isContextLengthTurnRejection(err: unknown): boolean {
     return true;
   }
   const combined = `${err.reason ?? ''} ${err.message ?? ''}`;
+  if (NON_CONTEXT_BUDGET_PATTERN.test(combined)) {
+    return false;
+  }
   return CONTEXT_LENGTH_REJECTION_PATTERN.test(combined);
+}
+
+/**
+ * Computes the next dossier character target after a pre-serving context/prefill-budget 400/413
+ * rejection. When the miner reports exact `(actualTokens, budgetTokens)` (e.g.
+ * `prompt token count 28837 exceeds single-prefill batch budget 16384`), scales directly to
+ * `84%` of `budgetTokens` in one shot (leaving headroom for 14-26 follow-up turns) instead of
+ * overshooting or wasting retries with blind `0.6x` steps.
+ */
+export function computeShrunkDossierCharsFromRejection(
+  renderedChars: number,
+  err: unknown,
+  minChars: number = DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS
+): number {
+  const safeCurrent = Math.max(minChars, Math.floor(renderedChars));
+  const fallback = Math.max(minChars, Math.floor(safeCurrent * 0.6));
+  const reason = err instanceof MinerTurnRejectedError ? err.reason ?? '' : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const combined = `${reason} ${msg}`;
+
+  const pair = combined.match(ACTUAL_AND_BUDGET_TOKENS_PATTERN);
+  if (pair) {
+    const actualTokens = Number(pair[1]);
+    const budgetTokens = Number(pair[2]);
+    if (
+      Number.isFinite(actualTokens) &&
+      Number.isFinite(budgetTokens) &&
+      actualTokens > 0 &&
+      budgetTokens > 0 &&
+      budgetTokens < actualTokens
+    ) {
+      const targetRatio = Math.min(0.88, (budgetTokens * 0.84) / actualTokens);
+      const exactScaled = Math.floor(safeCurrent * targetRatio);
+      return Math.max(minChars, Math.min(exactScaled, Math.floor(safeCurrent * 0.88)));
+    }
+  }
+
+  const budgetOnly = combined.match(BUDGET_ONLY_TOKENS_PATTERN);
+  if (budgetOnly) {
+    const budgetTokens = Number(budgetOnly[1]);
+    if (Number.isFinite(budgetTokens) && budgetTokens >= 1_024) {
+      const approxChars = Math.floor(budgetTokens * 0.82 * 3.4);
+      if (approxChars < safeCurrent) {
+        return Math.max(minChars, Math.min(approxChars, Math.floor(safeCurrent * 0.85)));
+      }
+    }
+  }
+
+  return fallback;
 }
 
 export interface MultiTurnContinuationInput {
@@ -3139,14 +3200,21 @@ export async function runMultiTurnDirectSession(
               isContextLengthTurnRejection(attemptErr) &&
               Date.now() + 20_000 < turnBudgetDeadlineMs
             ) {
-              const prevChars = activeDossierTargetChars;
-              activeDossierTargetChars = Math.max(
-                DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
-                Math.floor(activeDossierTargetChars * 0.6)
+              const renderedPromptChars = messages[messages.length - 1]?.content.length ?? activeDossierTargetChars;
+              const nextChars = computeShrunkDossierCharsFromRejection(
+                renderedPromptChars,
+                attemptErr,
+                DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS
               );
+              const prevChars = renderedPromptChars;
+              activeDossierTargetChars = Math.min(activeDossierTargetChars - 1, nextChars);
+              if (activeDossierTargetChars < DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS) {
+                activeDossierTargetChars = DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS;
+              }
               shrinkAttempt++;
+              const errSnippet = attemptErr instanceof Error ? attemptErr.message.slice(0, 120) : String(attemptErr).slice(0, 120);
               console.log(
-                `[multi-turn] Turn #${turnIdx + 1} hit pre-serving context limit at ${prevChars} chars; shrinking dossier to ${activeDossierTargetChars} chars (attempt ${shrinkAttempt}/4)...`
+                `[multi-turn] Turn #${turnIdx + 1} hit pre-serving context/prefill budget at ${prevChars} chars (${errSnippet}); shrinking dossier to ${activeDossierTargetChars} chars (attempt ${shrinkAttempt}/4)...`
               );
               const shrunkDossier = buildOrganicLongContextDossier(
                 options.dossierInput,
