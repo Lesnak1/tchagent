@@ -489,6 +489,8 @@ export interface IndexerSessionOfferRow {
   model?: string | null;
   /** Optional source indexer URL populated when merging offers across multiple indexers. */
   indexerUrl?: string;
+  /** True ONLY for `data[0]` when the indexer explicitly returned `X-Flop-Offer-Lease: leased` (#4641). */
+  serverLeased?: boolean;
 }
 
 export interface FlopscanStats {
@@ -855,10 +857,19 @@ export function extractOfferExpiryFromOpenArgs(method: string, args: unknown): b
 
 export async function fetchIndexerSessionOffers(
   indexerUrl: string,
-  options: { minExpiryBlock?: bigint } = {}
-): Promise<{ ok: boolean; status: number; offers: IndexerSessionOfferRow[]; error?: string }> {
+  options: { minExpiryBlock?: bigint; lease?: boolean } = {}
+): Promise<{
+  ok: boolean;
+  status: number;
+  offers: IndexerSessionOfferRow[];
+  leased?: boolean;
+  error?: string;
+}> {
   const base = indexerUrl.replace(/\/+$/, '');
   const params = new URLSearchParams({ limit: '100' });
+  if (options.lease !== false) {
+    params.set('lease', '1');
+  }
   if (options.minExpiryBlock !== undefined && options.minExpiryBlock > 0n) {
     params.set('minExpiry', options.minExpiryBlock.toString());
   }
@@ -880,9 +891,15 @@ export async function fetchIndexerSessionOffers(
       if (!res.ok) {
         return { ok: false, status: res.status, offers: [], error: `HTTP ${res.status}` };
       }
+      const leaseHeader = (res.headers.get('x-flop-offer-lease') ?? '').trim().toLowerCase();
+      const serverLeasedHead = leaseHeader === 'leased';
       const body = (await res.json()) as { data?: IndexerSessionOfferRow[] };
-      const offers = Array.isArray(body.data) ? body.data : [];
-      return { ok: true, status: res.status, offers };
+      const rawOffers = Array.isArray(body.data) ? body.data : [];
+      // Per flop-labs/network#4641: mailboxes lease ONLY `data[0]`, never `data[1..N]`.
+      const offers = rawOffers.map((row, idx) =>
+        serverLeasedHead && idx === 0 ? { ...row, serverLeased: true } : row
+      );
+      return { ok: true, status: res.status, offers, leased: serverLeasedHead };
     } catch (err: unknown) {
       if (attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
@@ -1071,6 +1088,10 @@ export function selectDirectSessionOffer(
     deprioritizedIndexers?: readonly string[];
     /** High-contention endpoint hostname suffixes (e.g. `flopmesh.com` syndicated via third-party indexers) kept as last-resort fallback. */
     deprioritizedEndpointSuffixes?: readonly string[];
+    /** Break ties among equal-value UNLEASED top-tier offers with cryptographic randomness (#4641-safe). */
+    randomizeTies?: boolean;
+    /** Optional deterministic RNG hook returning `[0, 1)` for testing `randomizeTies`. */
+    randomFloatFn?: () => number;
   }
 ): {
   miner: string;
@@ -1082,6 +1103,7 @@ export function selectDirectSessionOffer(
   indexerUrl?: string;
   calibratedCap?: bigint;
   freeSlots?: number;
+  serverLeased?: boolean;
 } | null {
   const avoidSet = new Set(options.avoidMiners ?? []);
   const excludeSet = new Set(options.excludeMiners ?? []);
@@ -1130,6 +1152,7 @@ export function selectDirectSessionOffer(
     multiTurnPenalty: number;
     provenRank: number;
     avoidPenalty: number;
+    serverLeasedPenalty: number;
   }> = [];
 
   for (const row of offers) {
@@ -1272,6 +1295,7 @@ export function selectDirectSessionOffer(
         multiTurnPenalty: typeof offer.maxTurns === 'number' && offer.maxTurns >= 4 ? 0 : 1,
         provenRank: provenSet.size > 0 ? (provenSet.has(offer.miner) ? 0 : 1) : 0,
         avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
+        serverLeasedPenalty: row.serverLeased === true ? 0 : 1,
       });
     } catch {
       // Skip malformed untrusted offer rows
@@ -1293,6 +1317,9 @@ export function selectDirectSessionOffer(
     if (a.shortDurationPenalty !== b.shortDurationPenalty) {
       return a.shortDurationPenalty - b.shortDurationPenalty;
     }
+    if (a.serverLeasedPenalty !== b.serverLeasedPenalty) {
+      return a.serverLeasedPenalty - b.serverLeasedPenalty;
+    }
     if (a.calibratedCap !== b.calibratedCap) return a.calibratedCap > b.calibratedCap ? -1 : 1;
     if (a.minEscrowRaw !== b.minEscrowRaw) return a.minEscrowRaw < b.minEscrowRaw ? -1 : 1;
     if (a.capacityHint !== b.capacityHint) return b.capacityHint - a.capacityHint;
@@ -1300,8 +1327,35 @@ export function selectDirectSessionOffer(
     return 0;
   });
 
-  const best = candidates[0];
+  let best = candidates[0];
   if (!best) return null;
+  // Issue #4641 guard: preserve server order ONLY when the winning offer itself is explicitly
+  // server-leased (`data[0]` under `X-Flop-Offer-Lease: leased`). Among equal-tier UNLEASED offers,
+  // break ties with cryptographic randomness so concurrent buyers do not collide on `OfferNonceUsed`.
+  if (options.randomizeTies === true && best.serverLeasedPenalty !== 0) {
+    const topBand = candidates.filter(
+      (c) =>
+        c.avoidPenalty === best.avoidPenalty &&
+        c.indexerPenalty === best.indexerPenalty &&
+        c.modelGnTier === best.modelGnTier &&
+        c.multiTurnPenalty === best.multiTurnPenalty &&
+        c.provenRank === best.provenRank &&
+        c.slowCapPenalty === best.slowCapPenalty &&
+        c.gnPerFlopScore === best.gnPerFlopScore &&
+        c.lowHeadroomPenalty === best.lowHeadroomPenalty &&
+        c.capSpeedTier === best.capSpeedTier &&
+        c.shortDurationPenalty === best.shortDurationPenalty &&
+        c.minEscrowRaw === best.minEscrowRaw
+    );
+    if (topBand.length > 1) {
+      const r =
+        typeof options.randomFloatFn === 'function'
+          ? options.randomFloatFn()
+          : crypto.randomBytes(4).readUInt32BE(0) / 0x1_0000_0000;
+      const clamped = Number.isFinite(r) ? Math.min(Math.max(r, 0), 0.999999999) : 0;
+      best = topBand[Math.floor(clamped * topBand.length)] ?? best;
+    }
+  }
   return {
     miner: best.miner,
     endpoint: best.endpoint,
@@ -1312,6 +1366,7 @@ export function selectDirectSessionOffer(
     ...(best.indexerUrl ? { indexerUrl: best.indexerUrl } : {}),
     ...(best.calibratedCap > 0n ? { calibratedCap: best.calibratedCap } : {}),
     ...(best.freeSlots !== undefined ? { freeSlots: best.freeSlots } : {}),
+    ...(best.serverLeasedPenalty === 0 ? { serverLeased: true } : {}),
   };
 }
 
@@ -2974,6 +3029,7 @@ export async function submitFinalizedExtrinsic(
     api?: FlopApi;
     tipRaw?: bigint;
     bumpTipRaw?: bigint;
+    maxTipRaw?: bigint;
     eraLagBlocks?: number;
     retryEraLagBlocks?: number;
     eraPeriod?: number;
@@ -2982,6 +3038,7 @@ export async function submitFinalizedExtrinsic(
 ): Promise<string> {
   let initialTipRaw = options.tipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP);
   const bumpTipRaw = options.bumpTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP);
+  const maxTipCapRaw = options.maxTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_MAX_TIP_FLOP);
   if (options.tipRaw === undefined && options.api) {
     try {
       const multRaw = await readLiveFeeMultiplierRaw(options.api);
@@ -3008,7 +3065,7 @@ export async function submitFinalizedExtrinsic(
         initialTipRaw = computeU64MaxSaturationTipRaw({
           txRefTime,
           blockMaxRefTime,
-          maxCapRaw: flopToRaw(DEFAULT_RECOVERY_TX_MAX_TIP_FLOP),
+          maxCapRaw: maxTipCapRaw,
           fallbackTipRaw: flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP),
         });
       }
@@ -3339,14 +3396,19 @@ export async function refundExpiredChannel(
         identity.ss58Address,
         'computeChannel.finalize',
         escrowRaw,
-        DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS
+        DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
+        flopToRaw(DEFAULT_FINALIZE_TX_MAX_TIP_FLOP)
       );
       const txHash = await submitFinalizedExtrinsic(
         tx,
         identity.pair,
         'computeChannel.finalize',
         120_000,
-        { api }
+        {
+          api,
+          maxTipRaw: flopToRaw(DEFAULT_FINALIZE_TX_MAX_TIP_FLOP),
+          bumpTipRaw: flopToRaw(DEFAULT_FINALIZE_TX_MAX_TIP_FLOP),
+        }
       );
       return {
         refunded: true,
@@ -3380,7 +3442,9 @@ export const DEFAULT_MAX_OPEN_FEE_FLOP = 5.0;
 export const DEFAULT_RECOVERY_FEE_HEADROOM_BPS = 1_000n; // +10% next-block multiplier headroom
 export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.085; // fallback recovery tip saturating u64::MAX for timeout (> 0.0686 FLOP, flop-labs/network#4361)
 export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.11; // bump tip on 1014 (saturates even normal-class 562.5B weight > 0.0913 FLOP)
-export const DEFAULT_RECOVERY_TX_MAX_TIP_FLOP = 0.15; // hard ceiling on dynamic recovery priority tip
+export const DEFAULT_RECOVERY_TX_MAX_TIP_FLOP = 0.15; // hard ceiling on dynamic timeout/expire priority tip
+// Per flop-labs/network#4588: computeChannel.finalize weighs 14.85B refTime (5.33x timeout), needing ~0.37 FLOP tip to saturate u64::MAX.
+export const DEFAULT_FINALIZE_TX_MAX_TIP_FLOP = 0.45;
 export const DEFAULT_RECOVERY_ERA_LAG_BLOCKS = 16; // anchor mortal era 16 blocks behind finalized so load-balanced RPC replicas never reject ancient birth block
 export const DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS = 48; // fallback anchor lag if a replica lags >16 blocks behind finalized
 export const DEFAULT_RECOVERY_ERA_PERIOD = 256; // ~6.5 min mortal window (256 - 48 = 208 blocks headroom)
@@ -5397,6 +5461,7 @@ export async function spendTestnetCompute(
           minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
           estimatedOpenFeeRaw,
           usedOfferKeys,
+          randomizeTies: true,
         });
 
         if (!selected) {

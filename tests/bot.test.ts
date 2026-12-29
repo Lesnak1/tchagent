@@ -51,6 +51,7 @@ import {
   DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS,
   DEFAULT_FAUCET_DEADLOCK_STATUS_TIMEOUT_MS,
   DEFAULT_FAUCET_SINGLE_REQUEST_TIMEOUT_MS,
+  DEFAULT_FINALIZE_TX_MAX_TIP_FLOP,
   DEFAULT_HIGH_FEE_DIP_RESERVE_FLOP,
   DEFAULT_HIGH_FEE_RESERVE_THRESHOLD_RAW,
   DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP,
@@ -432,7 +433,7 @@ test('offer-guard: backup indexer list, server minExpiry query, and beforeOpen o
       const res = await fetchIndexerSessionOffers(baseUrl, { minExpiryBlock: 884035n });
       assert.equal(res.ok, true);
       assert.equal(res.offers.length, 1);
-      assert.equal(requestedUrl, '/api/session-offers?limit=100&minExpiry=884035');
+      assert.equal(requestedUrl, '/api/session-offers?limit=100&lease=1&minExpiry=884035');
     }
   );
 });
@@ -3763,9 +3764,9 @@ test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS clos
   assert.equal(isTransientRpcCloseScanError(new Error('finalized settlement mismatch')), false);
   assert.equal(isTransientRpcCloseScanError(new Error('channel terminal outcome: TimedOutRefunded')), false);
 
-  // 6. Offer-bounded open mortal era strictly prevents OfferExpired gas burns (Dec 24 #1,923,609 repro)
-  assert.equal(DEFAULT_OPEN_ERA_LAG_BLOCKS, 8);
-  assert.equal(DEFAULT_OPEN_ERA_PERIOD, 64);
+  // 6. Offer-bounded open mortal era strictly prevents stale mempool & OfferExpired gas burns (#4624/#4633)
+  assert.equal(DEFAULT_OPEN_ERA_LAG_BLOCKS, 4);
+  assert.equal(DEFAULT_OPEN_ERA_PERIOD, 32);
   assert.equal(DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS, 65n);
   assert.equal(MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS, 50n);
   assert.equal(DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC, 28);
@@ -3773,30 +3774,30 @@ test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS clos
   assert.equal(DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS, 5);
 
   // Repro Dec 24 #1,923,609: signed at fin=#1,923,400 with offerExpiry=#1,923,479 (79 blocks left)
-  // Bounded era caps period=64, birth=#1,923,392 -> dies at #1,923,456 (< #1,923,479!) with 0 FLOP burned!
+  // Default tighter era caps period=32, birth=#1,923,396 -> dies at #1,923,427 (< #1,923,479!) with 0 FLOP burned!
   const eraDec24 = computeOfferBoundedMortalEra({
     finalizedBlock: 1_923_400,
     offerExpiry: 1_923_479n,
   });
   assert.deepEqual(eraDec24, {
-    birthBlock: 1_923_392,
-    period: 64,
-    lastValidBlock: 1_923_455,
+    birthBlock: 1_923_396,
+    period: 32,
+    lastValidBlock: 1_923_427,
   });
   assert.ok(eraDec24!.lastValidBlock < 1_923_479);
 
-  // Tighter offer (55 blocks left): steps down cleanly to period=32 -> lastValidBlock=#1,961,023 < #1,961,055
+  // Tighter offer (55 blocks left): period=32, lag=4 -> lastValidBlock=#1,961,027 < #1,961,055
   const eraTight55 = computeOfferBoundedMortalEra({
     finalizedBlock: 1_961_000,
     offerExpiry: 1_961_055n,
   });
   assert.deepEqual(eraTight55, {
-    birthBlock: 1_960_992,
+    birthBlock: 1_960_996,
     period: 32,
-    lastValidBlock: 1_961_023,
+    lastValidBlock: 1_961_027,
   });
 
-  // Very tight offer (20 blocks left): period=32 (1,961,023) would exceed expiry, so steps down to period=16 (lag=4) -> lastValidBlock=#1,961,011 < #1,961,020
+  // Very tight offer (20 blocks left): period=32 (1,961,027) would exceed expiry, so steps down to period=16 (lag=4) -> lastValidBlock=#1,961,011 < #1,961,020
   const eraTight20 = computeOfferBoundedMortalEra({
     finalizedBlock: 1_961_000,
     offerExpiry: 1_961_020n,
@@ -4147,4 +4148,180 @@ test('single-prefill batch budget rejection: matches 16384/28672 400s, ignores e
 
   //    Bare 413 fallback -> exact 0.6x shrink (~59,238 chars)
   assert.equal(computeShrunkDossierCharsFromRejection(98_730, errBare413), Math.floor(98_730 * 0.6));
+});
+
+test('sdk@0.19.1 hardening (#4641/#4624/#4588/#4602): lease=1 head-only tagging, unleased tie randomization, finalize tip cap, and post-grant openedBlock gate', async () => {
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const minerExpensive = '5ExpensiveLease111111111111111111111111111111111';
+  const minerTieA = '5TieMinerA11111111111111111111111111111111111111';
+  const minerTieB = '5TieMinerB11111111111111111111111111111111111111';
+  const makeRow = (miner: string, minEscrowFlop: number, nonce: string): IndexerSessionOfferRow => ({
+    offer: {
+      miner,
+      modelHash: '0x' + 'aa'.repeat(32),
+      precision: 1,
+      enclaveKey: '0x' + '11'.repeat(32),
+      minEscrow: flopToRaw(minEscrowFlop).toString(),
+      maxTurns: 32,
+      maxDuration: '1800',
+      expiry: '2200000',
+      nonce,
+    },
+    minerSignature: '0x' + '22'.repeat(64),
+    endpoint: `https://${miner.slice(0, 8).toLowerCase()}.example.org`,
+    model_slug: 'qwen/qwen3-14b',
+  });
+
+  // 1. fetchIndexerSessionOffers passes lease=1 and tags ONLY data[0] on X-Flop-Offer-Lease: leased (#4641)
+  let sawLeaseParam = false;
+  await withMockServer(
+    (req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/api/session-offers') {
+        sawLeaseParam = u.searchParams.get('lease') === '1';
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'X-Flop-Offer-Lease': 'leased',
+        });
+        res.end(
+          JSON.stringify({
+            data: [
+              makeRow(minerExpensive, 17, '100'),
+              makeRow(minerTieA, 3.4, '101'),
+              makeRow(minerTieB, 3.4, '102'),
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const fetched = await fetchIndexerSessionOffers(baseUrl, { minExpiryBlock: 2_199_000n });
+      assert.equal(sawLeaseParam, true);
+      assert.equal(fetched.ok, true);
+      assert.equal(fetched.leased, true);
+      assert.equal(fetched.offers[0]?.serverLeased, true);
+      assert.equal(fetched.offers[1]?.serverLeased, undefined);
+      assert.equal(fetched.offers[2]?.serverLeased, undefined);
+
+      // Issue #4641 repro: leased data[0] (17 FLOP) is dropped by maxFlopRaw=10.5 FLOP ->
+      // remaining unleased equal-tier ties MUST randomize instead of always colliding on data[1]!
+      const pickLow = selectDirectSessionOffer(fetched.offers, {
+        agentAddress: agent,
+        maxFlopRaw: flopToRaw(10.5),
+        minExpiryBlock: 2_199_000n,
+        randomizeTies: true,
+        randomFloatFn: () => 0.1,
+      });
+      const pickHigh = selectDirectSessionOffer(fetched.offers, {
+        agentAddress: agent,
+        maxFlopRaw: flopToRaw(10.5),
+        minExpiryBlock: 2_199_000n,
+        randomizeTies: true,
+        randomFloatFn: () => 0.9,
+      });
+      assert.equal(pickLow?.miner, minerTieA);
+      assert.equal(pickHigh?.miner, minerTieB);
+
+      // When data[0] IS affordable and in the top tier, leased offer wins deterministically even with randomizeTies=true!
+      const leasedAffordable = [
+        { ...makeRow(minerTieA, 3.4, '201'), serverLeased: true },
+        makeRow(minerTieB, 3.4, '202'),
+      ];
+      const pickLeased = selectDirectSessionOffer(leasedAffordable, {
+        agentAddress: agent,
+        maxFlopRaw: flopToRaw(10.5),
+        minExpiryBlock: 2_199_000n,
+        randomizeTies: true,
+        randomFloatFn: () => 0.95,
+      });
+      assert.equal(pickLeased?.miner, minerTieA);
+      assert.equal(pickLeased?.serverLeased, true);
+    }
+  );
+
+  // 2. Issue #4588: finalize tip ceiling (0.45 FLOP) covers 14.85B refTime u64::MAX saturation (~0.4428 FLOP)
+  assert.equal(DEFAULT_FINALIZE_TX_MAX_TIP_FLOP, 0.45);
+  const finalizeTip = computeU64MaxSaturationTipRaw({
+    txRefTime: 14_847_782_000n,
+    blockMaxRefTime: 750_000_000_000n,
+    maxCapRaw: flopToRaw(DEFAULT_FINALIZE_TX_MAX_TIP_FLOP),
+  });
+  assert.ok(
+    finalizeTip > flopToRaw(0.40) && finalizeTip <= flopToRaw(DEFAULT_FINALIZE_TX_MAX_TIP_FLOP),
+    `Expected ~0.4428 FLOP finalize saturation tip, got ${finalizeTip.toString()}`
+  );
+
+  // 3. Issue #4602: channels opened BEFORE/AT the previous faucet grant block do NOT satisfy post-grant spend gate
+  const { ss58Address } = seedToSs58(TEST_SEED_A, FLOP_SS58_FORMAT);
+  const now = Date.now();
+  const grantBlock = 2_020_093;
+  let mockChannels: unknown[] = [];
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || '/';
+      if (url.includes('/transactions')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify([
+            {
+              hash: '0x' + '33'.repeat(32),
+              blockNumber: grantBlock,
+              sender: FLOP_TESTNET_FAUCET_SIGNER,
+              section: 'balances',
+              method: 'transferKeepAlive',
+              success: true,
+              timestamp: now - 3_600_000,
+              params: [{ Id: ss58Address }, '10,000,000,000,000,000,000'],
+            },
+          ])
+        );
+        return;
+      }
+      if (url.includes('/compute-channels')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: mockChannels }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      // Straddling channel: opened at #2,019,486 (< grantBlock #2,020,093), settled AFTER grant -> MUST stay inCooldown!
+      mockChannels = [
+        {
+          channelId: '0x' + '99'.repeat(32),
+          miner: '5IndependentMiner111111111111111111111111111111',
+          status: 'settled',
+          escrow: flopToRaw(1.0).toString(),
+          minerPaid: flopToRaw(0.85).toString(),
+          openedBlock: 2_019_486,
+          settlement: { timestamp: now - 1_800_000 },
+        },
+      ];
+      const straddle = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(straddle.checked, true);
+      assert.equal(straddle.inCooldown, true);
+      assert.equal(straddle.postGrantMinerPaidFlop, '0');
+
+      // Channel opened strictly AFTER grantBlock (#2,020,500 > #2,020,093) -> unlocks refill cleanly!
+      mockChannels = [
+        {
+          channelId: '0x' + '88'.repeat(32),
+          miner: '5IndependentMiner111111111111111111111111111111',
+          status: 'settled',
+          escrow: flopToRaw(1.0).toString(),
+          minerPaid: flopToRaw(0.85).toString(),
+          openedBlock: 2_020_500,
+          settlement: { timestamp: now - 1_800_000 },
+        },
+      ];
+      const postOpen = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(postOpen.checked, true);
+      assert.equal(postOpen.inCooldown, false);
+      assert.equal(postOpen.postGrantMinerPaidFlop, '0.85');
+    }
+  );
 });

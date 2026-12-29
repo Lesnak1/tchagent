@@ -88,8 +88,10 @@ export const DEFAULT_PRIORITY_SATURATION_MARGIN_BPS = 12_000n; // +20% above exa
 export const DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW = 10n * 10n ** 18n; // >= 10x congestion activates u64::MAX priority tipping
 export const DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP = 0.07; // > 0.0575 FLOP live openChannelWithProfiledOffer saturation
 export const DEFAULT_OPEN_TX_MAX_TIP_FLOP = 0.12; // hard ceiling on dynamic open priority tip
-export const DEFAULT_OPEN_ERA_LAG_BLOCKS = 8; // anchor open mortal era 8 blocks behind finalized (~13s) across load-balanced RPCs
-export const DEFAULT_OPEN_ERA_PERIOD = 64; // matches @flop-labs/sdk SPEND_ERA_PERIOD=64; capped strictly below offer.expiry!
+// Tighter 32-block open mortal era (4-block lag -> ~27 blocks / ~48s forward, flop-labs/network#4624 & #4633):
+// prevents stale open txs from sitting 60+ blocks in mempool and burning ~1.24 FLOP on OfferNonceUsed / MinerCapacityFullyReserved.
+export const DEFAULT_OPEN_ERA_LAG_BLOCKS = 4;
+export const DEFAULT_OPEN_ERA_PERIOD = 32;
 
 const U64_MAX = (1n << 64n) - 1n;
 

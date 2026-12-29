@@ -255,6 +255,7 @@ export async function fetchOnchainFaucetCooldown(
   const res = await fetchJsonWithRetry<
     Array<{
       hash?: string;
+      blockNumber?: number;
       sender?: string;
       section?: string;
       method?: string;
@@ -279,6 +280,7 @@ export async function fetchOnchainFaucetCooldown(
   const nowMs = Date.now();
   const rollingGrants: Array<{ timestamp: number; hash?: string; amountRaw: bigint | null }> = [];
   let latestGrantMs = 0;
+  let latestGrantBlock: number | undefined;
   let latestGrantHash: string | undefined;
 
   for (const tx of res.data) {
@@ -288,6 +290,10 @@ export async function fetchOnchainFaucetCooldown(
     if (tx.timestamp > latestGrantMs) {
       latestGrantMs = tx.timestamp;
       latestGrantHash = tx.hash;
+      latestGrantBlock =
+        typeof tx.blockNumber === 'number' && Number.isFinite(tx.blockNumber) && tx.blockNumber > 0
+          ? tx.blockNumber
+          : undefined;
     }
     const elapsed = nowMs - tx.timestamp;
     if (elapsed >= 0 && elapsed < FAUCET_COOLDOWN_MS) {
@@ -396,6 +402,17 @@ export async function fetchOnchainFaucetCooldown(
           ? ch.updatedAt
           : 0;
     if (settledAtMs <= latestGrantMs) continue;
+    // Per flop-labs/network#4602: channels opened at or before the previous faucet grant block
+    // do not satisfy the refill post-grant spend gate even if they settled after the grant.
+    if (
+      latestGrantBlock !== undefined &&
+      typeof ch.openedBlock === 'number' &&
+      Number.isFinite(ch.openedBlock) &&
+      ch.openedBlock > 0 &&
+      ch.openedBlock <= latestGrantBlock
+    ) {
+      continue;
+    }
     const esc = parseRawFlopAmount(ch.escrow);
     const paid = parseRawFlopAmount(ch.minerPaid);
     if (paid !== null) {
