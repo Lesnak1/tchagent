@@ -64,14 +64,23 @@ import {
   DEFAULT_OPEN_TX_MAX_TIP_FLOP,
   DEFAULT_PRIORITY_SATURATION_MARGIN_BPS,
   DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW,
+  DEFAULT_SCALED_OPEN_TIP_MARGIN_BPS,
+  DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
+  DEFAULT_SCALED_OPEN_TIP_PERCENTILE_BPS,
+  DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP,
+  DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP,
+  DEFAULT_SCALED_TIP_QUIET_ZERO_RATIO_BPS,
+  DEFAULT_SCALED_TIP_SAMPLE_BLOCKS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   MIN_REALISTIC_FINALIZED_BLOCK_MS,
+  SCALED_TIP_PRIORITY_MIN_SPEC_VERSION,
   type AllowancePacingWaitInput,
   type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
   type OfferBoundedMortalEra,
+  type RecentBlockTipSample,
   type RefreshingSessionHeaderSource,
   type RichInitialPromptInput,
   buildMultiTurnFollowUpPrompt,
@@ -83,6 +92,7 @@ import {
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
   computeOfferBoundedMortalEra,
+  computeScaledPriorityTipRaw,
   computeShrunkDossierCharsFromRejection,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
@@ -95,6 +105,8 @@ import {
   isTransientRpcCloseScanError,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
+  sampleRecentBlockCallTipsRaw,
+  summarizeRecentBlockTips,
 } from './flop-multi-turn';
 import { type FlopModelInfo, getLiveFlopModels } from './flop';
 import { DEFAULT_TECHNOCORE_URL, getRoomHealth, postSignedTechnocoreMessage } from './technocore';
@@ -124,8 +136,16 @@ export {
   DEFAULT_OPEN_TX_MAX_TIP_FLOP,
   DEFAULT_PRIORITY_SATURATION_MARGIN_BPS,
   DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW,
+  DEFAULT_SCALED_OPEN_TIP_MARGIN_BPS,
+  DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
+  DEFAULT_SCALED_OPEN_TIP_PERCENTILE_BPS,
+  DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP,
+  DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP,
+  DEFAULT_SCALED_TIP_QUIET_ZERO_RATIO_BPS,
+  DEFAULT_SCALED_TIP_SAMPLE_BLOCKS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
   MIN_REALISTIC_FINALIZED_BLOCK_MS,
+  SCALED_TIP_PRIORITY_MIN_SPEC_VERSION,
   buildMultiTurnFollowUpPrompt,
   buildMultiTurnWarmupPrompt,
   buildOrganicLongContextDossier,
@@ -135,6 +155,7 @@ export {
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
   computeOfferBoundedMortalEra,
+  computeScaledPriorityTipRaw,
   computeShrunkDossierCharsFromRejection,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
@@ -147,12 +168,15 @@ export {
   isTransientRpcCloseScanError,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
+  sampleRecentBlockCallTipsRaw,
+  summarizeRecentBlockTips,
   type AllowancePacingWaitInput,
   type MinerLivenessProbeResult,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
   type OfferBoundedMortalEra,
+  type RecentBlockTipSample,
   type RefreshingSessionHeaderSource,
   type RichInitialPromptInput,
 };
@@ -616,25 +640,59 @@ export function saveLocalAgentState(stateFilePath: string, state: LocalAgentStat
   });
 }
 
+const FAUCET_PREFLIGHT_EDGE_RETRY_STATUSES = new Set([502, 504, 520, 522, 524]);
+
+async function fetchFaucetPreflightOnceOrRetry(
+  url: string,
+  timeoutMs = 12_000
+): Promise<{ ok: boolean; status: number; text?: string; error?: string }> {
+  const maxAttempts = 2;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
+        signal: AbortSignal.timeout(timeoutMs),
+        cache: 'no-store',
+      });
+      const text = await res.text();
+      if (FAUCET_PREFLIGHT_EDGE_RETRY_STATUSES.has(res.status) && attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 2_000));
+        continue;
+      }
+      if (!res.ok) {
+        return { ok: false, status: res.status, text, error: `HTTP ${res.status}` };
+      }
+      return { ok: true, status: res.status, text };
+    } catch (err: unknown) {
+      if (attempt < maxAttempts - 1) {
+        await new Promise((r) => setTimeout(r, 2_000));
+        continue;
+      }
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return { ok: false, status: 504, error: 'HTTP 504' };
+}
+
 export async function fetchFaucetChainMetadata(
   faucetUrl: string
 ): Promise<{ ok: boolean; status: number; data?: FaucetChainMetadata; error?: string }> {
   const base = faucetUrl.replace(/\/+$/, '');
+  const res = await fetchFaucetPreflightOnceOrRetry(`${base}/chain`);
+  if (!res.ok || !res.text) {
+    return { ok: false, status: res.status, error: res.error ?? `HTTP ${res.status}` };
+  }
   try {
-    const res = await fetch(`${base}/chain`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-      signal: AbortSignal.timeout(8000),
-      cache: 'no-store',
-    });
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-    }
-    const data = (await res.json()) as FaucetChainMetadata;
+    const data = JSON.parse(res.text) as FaucetChainMetadata;
     return { ok: true, status: res.status, data };
   } catch (err: unknown) {
     return {
       ok: false,
-      status: 0,
+      status: res.status,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -644,21 +702,17 @@ export async function fetchFaucetLimits(
   faucetUrl: string
 ): Promise<{ ok: boolean; status: number; data?: FaucetLimitsMetadata; error?: string }> {
   const base = faucetUrl.replace(/\/+$/, '');
+  const res = await fetchFaucetPreflightOnceOrRetry(`${base}/limits`);
+  if (!res.ok || !res.text) {
+    return { ok: false, status: res.status, error: res.error ?? `HTTP ${res.status}` };
+  }
   try {
-    const res = await fetch(`${base}/limits`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-      signal: AbortSignal.timeout(8000),
-      cache: 'no-store',
-    });
-    if (!res.ok) {
-      return { ok: false, status: res.status, error: `HTTP ${res.status}` };
-    }
-    const data = (await res.json()) as FaucetLimitsMetadata;
+    const data = JSON.parse(res.text) as FaucetLimitsMetadata;
     return { ok: true, status: res.status, data };
   } catch (err: unknown) {
     return {
       ok: false,
-      status: 0,
+      status: res.status,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -668,30 +722,19 @@ export async function fetchFaucetHealth(
   faucetUrl: string
 ): Promise<{ ok: boolean; status: number; data?: FaucetHealthMetadata; error?: string }> {
   const base = faucetUrl.replace(/\/+$/, '');
-  try {
-    const res = await fetch(`${base}/health`, {
-      headers: { Accept: 'application/json', 'User-Agent': 'TechnocoreAgentBot/1.0' },
-      signal: AbortSignal.timeout(8000),
-      cache: 'no-store',
-    });
-    const text = await res.text();
-    let data: FaucetHealthMetadata | undefined;
+  const res = await fetchFaucetPreflightOnceOrRetry(`${base}/health`);
+  let data: FaucetHealthMetadata | undefined;
+  if (res.text) {
     try {
-      data = JSON.parse(text) as FaucetHealthMetadata;
+      data = JSON.parse(res.text) as FaucetHealthMetadata;
     } catch {
       data = undefined;
     }
-    if (!res.ok) {
-      return { ok: false, status: res.status, data, error: `HTTP ${res.status}` };
-    }
-    return { ok: true, status: res.status, data };
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      status: 0,
-      error: err instanceof Error ? err.message : String(err),
-    };
   }
+  if (!res.ok) {
+    return { ok: false, status: res.status, data, error: res.error ?? `HTTP ${res.status}` };
+  }
+  return { ok: true, status: res.status, data };
 }
 
 async function fetchFlopscanJson<T>(
@@ -2496,7 +2539,15 @@ export async function postSignedTestnetAgentClaim(
         continue;
       }
 
-      if (receipt && (res.status === 502 || res.status === 503 || res.status === 504)) {
+      if (
+        receipt &&
+        (res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504 ||
+          res.status === 520 ||
+          res.status === 522 ||
+          res.status === 524)
+      ) {
         prefetchedErrorText = await res.text();
         let parsedReason: string | undefined;
         let statusQueueBusy = false;
@@ -2893,6 +2944,15 @@ export function sanitizeFaucetError(raw?: string, httpStatus?: number): string |
     if (lower.includes('1015') || lower.includes('rate limited')) {
       return `HTTP ${httpStatus ?? 429} - Cloudflare rate limited (Error 1015)`;
     }
+    if (httpStatus === 524 || lower.includes('error code 524') || lower.includes('524: a timeout')) {
+      return `HTTP ${httpStatus ?? 524} - Cloudflare origin timeout (Error 524)`;
+    }
+    if (httpStatus === 502 || lower.includes('502 bad gateway')) {
+      return `HTTP ${httpStatus ?? 502} - Cloudflare bad gateway (HTTP 502)`;
+    }
+    if (httpStatus === 504 || lower.includes('504 gateway')) {
+      return `HTTP ${httpStatus ?? 504} - Cloudflare gateway timeout (HTTP 504)`;
+    }
     return `HTTP ${httpStatus ?? 0} - Non-JSON HTML error response`;
   }
   return raw.length > 300 ? `${raw.slice(0, 300)}...` : raw;
@@ -2977,7 +3037,10 @@ type SignAndSendExtraOptions = {
 
 type SubmittableFinalizedExtrinsic = {
   hash: { toHex(): string };
-  paymentInfo?(sender: string): Promise<{ weight?: { refTime?: { toString(): string } } }>;
+  paymentInfo?(sender: string): Promise<{
+    weight?: { refTime?: { toString(): string } };
+    partialFee?: { toString(): string };
+  }>;
   signAndSend(
     pair: KeyringPair,
     cb: (res: FinalizedExtrinsicResult) => void
@@ -3037,7 +3100,7 @@ export async function submitFinalizedExtrinsic(
   } = {}
 ): Promise<string> {
   let initialTipRaw = options.tipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP);
-  const bumpTipRaw = options.bumpTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP);
+  let bumpTipRaw = options.bumpTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP);
   const maxTipCapRaw = options.maxTipRaw ?? flopToRaw(DEFAULT_RECOVERY_TX_MAX_TIP_FLOP);
   if (options.tipRaw === undefined && options.api) {
     try {
@@ -3045,12 +3108,15 @@ export async function submitFinalizedExtrinsic(
       if (multRaw < DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW) {
         initialTipRaw = 0n;
       } else {
+        const specVersion = options.api.runtimeVersion?.specVersion?.toNumber?.() ?? 0;
         let txRefTime = 0n;
+        let partialFeeRaw = 0n;
         let blockMaxRefTime = 0n;
         try {
           if (typeof tx.paymentInfo === 'function' && pair?.address) {
             const pinfo = await tx.paymentInfo(pair.address);
             txRefTime = BigInt(pinfo?.weight?.refTime?.toString() ?? '0');
+            partialFeeRaw = BigInt(pinfo?.partialFee?.toString() ?? '0');
           }
           blockMaxRefTime = BigInt(
             (
@@ -3062,12 +3128,55 @@ export async function submitFinalizedExtrinsic(
         } catch {
           // Fall back to calibrated DEFAULT_RECOVERY_TX_TIP_FLOP
         }
-        initialTipRaw = computeU64MaxSaturationTipRaw({
-          txRefTime,
-          blockMaxRefTime,
-          maxCapRaw: maxTipCapRaw,
-          fallbackTipRaw: flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP),
-        });
+        if (specVersion >= SCALED_TIP_PRIORITY_MIN_SPEC_VERSION) {
+          const isFinalize = label.toLowerCase().includes('finalize');
+          const sampleMethods = isFinalize
+            ? ['computeChannel.finalize']
+            : ['computeChannel.timeout', 'computeChannel.expireForceOpen'];
+          const recentSample = await sampleRecentBlockCallTipsRaw(options.api, sampleMethods);
+          const scaledMaxCap =
+            options.maxTipRaw ??
+            flopToRaw(
+              isFinalize ? DEFAULT_FINALIZE_TX_MAX_TIP_FLOP : DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP
+            );
+          const computed = computeScaledPriorityTipRaw({
+            feeMultiplierRaw: multRaw,
+            specVersion,
+            recentSample,
+            estimatedFeeRaw: partialFeeRaw,
+            txRefTime,
+            blockMaxRefTime,
+            percentileBps: 2_500, // 256-block recovery window needs p25, not top-of-block open auction
+            marginBps: 11_500n,
+            legacyMaxCapRaw: maxTipCapRaw,
+            legacyFallbackTipRaw: flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP),
+            scaledMaxCapRaw: scaledMaxCap,
+            scaledFallbackTipRaw: flopToRaw(
+              isFinalize ? DEFAULT_FINALIZE_TX_MAX_TIP_FLOP : DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP
+            ),
+          });
+          initialTipRaw = computed.tipRaw;
+          if (options.bumpTipRaw === undefined) {
+            const scaledBumpCap = flopToRaw(
+              isFinalize
+                ? DEFAULT_FINALIZE_TX_MAX_TIP_FLOP
+                : DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP
+            );
+            bumpTipRaw =
+              initialTipRaw > 0n
+                ? (initialTipRaw * 150n) / 100n > scaledBumpCap
+                  ? scaledBumpCap
+                  : (initialTipRaw * 150n) / 100n
+                : scaledBumpCap;
+          }
+        } else {
+          initialTipRaw = computeU64MaxSaturationTipRaw({
+            txRefTime,
+            blockMaxRefTime,
+            maxCapRaw: maxTipCapRaw,
+            fallbackTipRaw: flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP),
+          });
+        }
       }
     } catch {
       // Retain calibrated DEFAULT_RECOVERY_TX_TIP_FLOP fallback
@@ -3440,9 +3549,16 @@ export async function refundExpiredChannel(
 // while still strictly blocking destructive 500x-842x (~5.6-9.4 FLOP) spikes with zero fee burns.
 export const DEFAULT_MAX_OPEN_FEE_FLOP = 5.0;
 export const DEFAULT_RECOVERY_FEE_HEADROOM_BPS = 1_000n; // +10% next-block multiplier headroom
-export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.085; // fallback recovery tip saturating u64::MAX for timeout (> 0.0686 FLOP, flop-labs/network#4361)
-export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.11; // bump tip on 1014 (saturates even normal-class 562.5B weight > 0.0913 FLOP)
-export const DEFAULT_RECOVERY_TX_MAX_TIP_FLOP = 0.15; // hard ceiling on dynamic timeout/expire priority tip
+export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.085; // fallback recovery tip saturating u64::MAX for timeout (> 0.0686 FLOP, <= 1014058)
+export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.11; // legacy bump tip on 1014 (<= 1014058)
+export const DEFAULT_RECOVERY_TX_MAX_TIP_FLOP = 0.15; // legacy hard ceiling on dynamic timeout/expire priority tip (<= 1014058)
+// Runtime 1014062 (#6378 scaled tip priority) recovery tip envelope for 256-block timeout/expire windows.
+export const DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP = 0.16;
+export const DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP = 0.35;
+export const DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP = 0.45;
+// Compounding refill batch target under the Dec 31 2026 10,000 FLOP rolling-24h cap:
+// unlock qualifying 2x refills once 50 FLOP gross spend has settled (instead of waiting for 5,000 FLOP).
+export const DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP = 50;
 // Per flop-labs/network#4588: computeChannel.finalize weighs 14.85B refTime (5.33x timeout), needing ~0.37 FLOP tip to saturate u64::MAX.
 export const DEFAULT_FINALIZE_TX_MAX_TIP_FLOP = 0.45;
 export const DEFAULT_RECOVERY_ERA_LAG_BLOCKS = 16; // anchor mortal era 16 blocks behind finalized so load-balanced RPC replicas never reject ancient birth block
@@ -3758,6 +3874,8 @@ export interface SafeAutoEscrowInput {
   minEscrowRaw?: bigint;
   maxOpenFeeRaw?: bigint;
   baseReserveRaw?: bigint;
+  /** Optional pre-sampled priority tip (raw plancks) added to safety reserve on runtime 1014062+ scaled tip auctions. */
+  estimatedTipRaw?: bigint;
   /** Also reserve worst-case timeout-recovery gas (`computeRecoveryGasReserveRaw`) so an aborted channel never strands the wallet below recovery fee. */
   reserveRecoveryGas?: boolean;
 }
@@ -3983,11 +4101,15 @@ export function computeSafeAutoEscrowRaw(input: SafeAutoEscrowInput): SafeAutoEs
     existentialDepositRaw: input.existentialDepositRaw,
     baseReserveRaw: input.baseReserveRaw,
   });
+  const tipReserveRaw =
+    input.estimatedTipRaw !== undefined && input.estimatedTipRaw > 0n
+      ? input.estimatedTipRaw
+      : 0n;
   const recoveryGasReserveRaw =
     input.reserveRecoveryGas === true
       ? computeRecoveryGasReserveRaw(input.nextFeeMultiplierRaw)
       : 0n;
-  const safetyReserveRaw = baseSafetyReserveRaw + recoveryGasReserveRaw;
+  const safetyReserveRaw = baseSafetyReserveRaw + tipReserveRaw + recoveryGasReserveRaw;
 
   if (estimatedFeeRaw > maxOpenFeeRaw) {
     return {
@@ -4104,15 +4226,21 @@ export function isMinerProfitableEscrow(
  * before requesting the next qualifying 2x faucet refill. Fee-aware so high-fee leftovers that
  * fall below the 6x miner-profitability guard never deadlock against the faucet skip check.
  */
-export function computeFaucetSkipBalanceFloorRaw(nextFeeMultiplierRaw: bigint): bigint {
+export function computeFaucetSkipBalanceFloorRaw(
+  nextFeeMultiplierRaw: bigint,
+  estimatedOpenTipRaw: bigint = 0n
+): bigint {
   const baseFloorRaw = flopToRaw(2.0);
   const estFeeRaw = estimateOpenFeeFromMultiplierRaw(nextFeeMultiplierRaw);
   if (estFeeRaw <= 0n) return baseFloorRaw;
+  const safeTipRaw = estimatedOpenTipRaw > 0n ? estimatedOpenTipRaw : 0n;
   const reserveRaw =
     computeDynamicFeeReserveRaw({
       estimatedFeeRaw: estFeeRaw,
       existentialDepositRaw: flopToRaw(0.01),
-    }) + computeRecoveryGasReserveRaw(nextFeeMultiplierRaw);
+    }) +
+    safeTipRaw +
+    computeRecoveryGasReserveRaw(nextFeeMultiplierRaw);
   const minViableEscrowRaw = estFeeRaw * MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE;
   const steppedMinViableEscrowRaw =
     ((minViableEscrowRaw + ESCROW_STEP_RAW - 1n) / ESCROW_STEP_RAW) * ESCROW_STEP_RAW;
@@ -4174,16 +4302,27 @@ export function shouldSkipFaucetForCurrentBatch(input: {
   nextFeeMultiplierRaw: bigint;
   recentSettledGross24hRaw?: bigint;
   rollingCapFlop?: number;
+  batchGrossTargetFlop?: number;
+  estimatedOpenTipRaw?: bigint;
   maxAutoSpendFeeMultiplierRaw?: bigint;
 }): { skip: boolean; skipFloorRaw: bigint; fullRefillGrossTargetRaw: bigint; reason: string } {
-  const skipFloorRaw = computeFaucetSkipBalanceFloorRaw(input.nextFeeMultiplierRaw);
+  const skipFloorRaw = computeFaucetSkipBalanceFloorRaw(
+    input.nextFeeMultiplierRaw,
+    input.estimatedOpenTipRaw
+  );
   const capFlop =
     typeof input.rollingCapFlop === 'number' &&
     Number.isFinite(input.rollingCapFlop) &&
     input.rollingCapFlop > 0
       ? input.rollingCapFlop
       : DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP;
-  const fullRefillGrossTargetRaw = flopToRaw(capFlop / 2);
+  const batchTargetFlop =
+    typeof input.batchGrossTargetFlop === 'number' &&
+    Number.isFinite(input.batchGrossTargetFlop) &&
+    input.batchGrossTargetFlop > 0
+      ? Math.min(capFlop / 2, input.batchGrossTargetFlop)
+      : Math.min(capFlop / 2, DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP);
+  const fullRefillGrossTargetRaw = flopToRaw(batchTargetFlop);
   const maxAutoMultRaw =
     input.maxAutoSpendFeeMultiplierRaw !== undefined && input.maxAutoSpendFeeMultiplierRaw > 0n
       ? input.maxAutoSpendFeeMultiplierRaw
@@ -5188,6 +5327,27 @@ export async function spendTestnetCompute(
       let maxFlopRaw = 0n;
       let feeBufferRaw = flopToRaw(0.35);
       let estimatedOpenFeeRaw = estimateOpenFeeFromMultiplierRaw(multRaw);
+      let estimatedOpenTipRaw = 0n;
+      const liveSpecVersion = api.runtimeVersion?.specVersion?.toNumber?.() ?? 0;
+      if (
+        multRaw >= DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW &&
+        liveSpecVersion >= SCALED_TIP_PRIORITY_MIN_SPEC_VERSION
+      ) {
+        const recentOpenSample = await sampleRecentBlockCallTipsRaw(api, [
+          'computeChannel.openChannelWithProfiledOffer',
+          'computeChannel.openChannelWithOffer',
+        ]);
+        const tipDecision = computeScaledPriorityTipRaw({
+          feeMultiplierRaw: multRaw,
+          specVersion: liveSpecVersion,
+          recentSample: recentOpenSample,
+          estimatedFeeRaw: estimatedOpenFeeRaw,
+        });
+        estimatedOpenTipRaw = tipDecision.tipRaw;
+        console.log(
+          `[direct-channel] Live spec ${liveSpecVersion} (#6378) open tip quote: ${formatFlop(estimatedOpenTipRaw)} FLOP (mode=${tipDecision.mode}${recentOpenSample ? `, n=${recentOpenSample.sampleCount}, zero=${recentOpenSample.zeroTipCount}, p25=${formatFlop(recentOpenSample.p25Raw)}, p40=${formatFlop(recentOpenSample.p40Raw)}, med=${formatFlop(recentOpenSample.medianRaw)}` : ''}).`
+        );
+      }
 
       if (options.autoEscrow) {
         const envMaxMultX = Number(process.env.FLOP_MAX_FEE_MULTIPLIER_X);
@@ -5224,6 +5384,7 @@ export async function spendTestnetCompute(
           nextFeeMultiplierRaw: multRaw,
           maxCapRaw: capRaw,
           maxOpenFeeRaw,
+          estimatedTipRaw: estimatedOpenTipRaw,
           reserveRecoveryGas: true,
         });
         feeBufferRaw = sizing.safetyReserveRaw;
@@ -5506,6 +5667,21 @@ export async function spendTestnetCompute(
         }
       }
 
+      if (
+        estimatedOpenTipRaw > 0n &&
+        maxFlopRaw > 0n &&
+        liveSpecVersion >= SCALED_TIP_PRIORITY_MIN_SPEC_VERSION
+      ) {
+        const escrowTipCapRaw =
+          (maxFlopRaw * DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS) / 10_000n;
+        const feeTipFloorRaw = (estimatedOpenFeeRaw * 2n) / 25n;
+        const boundedEscrowCap =
+          escrowTipCapRaw > feeTipFloorRaw ? escrowTipCapRaw : feeTipFloorRaw;
+        if (estimatedOpenTipRaw > boundedEscrowCap) {
+          estimatedOpenTipRaw = boundedEscrowCap;
+        }
+      }
+
       if (targetMiner === identity.ss58Address) {
         return {
           spent: false,
@@ -5705,7 +5881,7 @@ export async function spendTestnetCompute(
         }
         const requiredOpeningRaw = computeOpeningRequiredRaw({
           maxFlopRaw,
-          feeRaw: exactFeeRaw,
+          feeRaw: exactFeeRaw + estimatedOpenTipRaw,
           existentialDepositRaw: curEd,
           reservedRaw: curFinAcct.reservedRaw,
           frozenRaw: curFinAcct.frozenRaw,
@@ -5718,8 +5894,10 @@ export async function spendTestnetCompute(
           offerExpiry !== null
             ? `, offerExpiry=#${offerExpiry.toString()} (+${(offerExpiry - curBestBlock).toString()}b)`
             : '';
+        const tipNote =
+          estimatedOpenTipRaw > 0n ? `, tip=${formatFlop(estimatedOpenTipRaw)} FLOP` : '';
         console.log(
-          `[direct-channel] Preflight ${method} fee quote: exact=${formatFlop(exactFeeRaw)} FLOP, required=${formatFlop(requiredOpeningRaw)} FLOP, free=${formatFlop(effectiveFree)} FLOP${expiryNote}.`
+          `[direct-channel] Preflight ${method} fee quote: exact=${formatFlop(exactFeeRaw)} FLOP${tipNote}, required=${formatFlop(requiredOpeningRaw)} FLOP, free=${formatFlop(effectiveFree)} FLOP${expiryNote}.`
         );
         if (effectiveFree < requiredOpeningRaw) {
           throw new PreflightFeeAbortError(
@@ -5762,6 +5940,10 @@ export async function spendTestnetCompute(
             dossierTargetChars: DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
             enableWarmupTurn: true,
             slowTurnCutoffMs: DEFAULT_MULTI_TURN_SLOW_TURN_MS,
+            preferredOpenTipRaw:
+              liveSpecVersion >= SCALED_TIP_PRIORITY_MIN_SPEC_VERSION
+                ? estimatedOpenTipRaw
+                : undefined,
             beforeOpen: beforeOpenGuard,
             onTurnVerified: (info) => {
               verifiedTurns++;
@@ -6494,12 +6676,18 @@ export async function runAutonomousTestnetCycle(
             Number.isFinite(envMaxMultX) && envMaxMultX > 0
               ? BigInt(Math.round(envMaxMultX * 100)) * 10_000_000_000_000_000n
               : DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW;
+          const cycleTipReserveRaw =
+            preFaucetBal.ok &&
+            preFaucetBal.nextFeeMultiplierRaw >= DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW
+              ? flopToRaw(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP)
+              : 0n;
           const batchGate = preFaucetBal.ok
             ? shouldSkipFaucetForCurrentBatch({
                 freeRaw: preFaucetBal.freeRaw,
                 nextFeeMultiplierRaw: preFaucetBal.nextFeeMultiplierRaw,
                 recentSettledGross24hRaw,
                 rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+                estimatedOpenTipRaw: cycleTipReserveRaw,
                 maxAutoSpendFeeMultiplierRaw: cycleMaxAutoMultRaw,
               })
             : null;

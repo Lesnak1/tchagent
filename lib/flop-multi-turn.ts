@@ -84,10 +84,21 @@ export const DEFAULT_MULTI_TURN_SETTLEMENT_ALLOWANCE_WAIT_MS = 480_000; // up to
 export const MIN_REALISTIC_FINALIZED_BLOCK_MS = 1_850n; // Live Testnet finalized cadence averages ~1.85-1.90s/block (babe.expectedBlockTime reports 1000ms)
 export const DEFAULT_SESSION_CHALLENGE_TTL_MS = 30_000; // auto-refresh x-flop-session-challenge before miner rotation causes 401
 export const DEFAULT_MINER_LIVENESS_PROBE_TIMEOUT_MS = 4_500;
-export const DEFAULT_PRIORITY_SATURATION_MARGIN_BPS = 12_000n; // +20% above exact u64::MAX saturation tip (flop-labs/network#4361)
-export const DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW = 10n * 10n ** 18n; // >= 10x congestion activates u64::MAX priority tipping
-export const DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP = 0.07; // > 0.0575 FLOP live openChannelWithProfiledOffer saturation
-export const DEFAULT_OPEN_TX_MAX_TIP_FLOP = 0.12; // hard ceiling on dynamic open priority tip
+export const DEFAULT_PRIORITY_SATURATION_MARGIN_BPS = 12_000n; // +20% above exact u64::MAX saturation tip (flop-labs/network#4361, <= 1014058)
+export const DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW = 10n * 10n ** 18n; // >= 10x congestion activates priority tipping
+export const DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP = 0.07; // > 0.0575 FLOP legacy <=1014058 openChannelWithProfiledOffer saturation
+export const DEFAULT_OPEN_TX_MAX_TIP_FLOP = 0.12; // hard ceiling on legacy <=1014058 saturation open tip
+// Runtime 1014062 (#6378 scaled tip priority): higher tips keep adding priority instead of saturating at ~0.0687 FLOP.
+// Live-sample recent finalized blocks so open/recovery tips adapt dynamically to the actual auction (0 on quiet chains,
+// ~p40*1.10 during congestion, strictly bounded by economic ceilings).
+export const SCALED_TIP_PRIORITY_MIN_SPEC_VERSION = 1_014_062;
+export const DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP = 0.35; // fallback on >=1014062 when live block sample is unavailable/sparse
+export const DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP = 0.75; // hard ceiling on >=1014062 dynamic open priority tip
+export const DEFAULT_SCALED_OPEN_TIP_PERCENTILE_BPS = 4_000; // target p40 of recent landed offer-open tips
+export const DEFAULT_SCALED_OPEN_TIP_MARGIN_BPS = 11_000n; // +10% above p40 to win block-1 inclusion without chasing whale outliers
+export const DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS = 2_500n; // cap open tip <= 25% of session escrow when escrow is known
+export const DEFAULT_SCALED_TIP_SAMPLE_BLOCKS = 6; // fast parallel 6-block finalized sample (~350ms)
+export const DEFAULT_SCALED_TIP_QUIET_ZERO_RATIO_BPS = 3_500; // >=35% untipped calls landing -> chain is not tip-gated (0 tip)
 // Tighter 32-block open mortal era (4-block lag -> ~27 blocks / ~48s forward, flop-labs/network#4624 & #4633):
 // prevents stale open txs from sitting 60+ blocks in mempool and burning ~1.24 FLOP on OfferNonceUsed / MinerCapacityFullyReserved.
 export const DEFAULT_OPEN_ERA_LAG_BLOCKS = 4;
@@ -187,6 +198,216 @@ export function computeU64MaxSaturationTipRaw(input: {
   const marginBps = input.marginBps ?? DEFAULT_PRIORITY_SATURATION_MARGIN_BPS;
   const bufferedRaw = (exactSatRaw * marginBps + 9_999n) / 10_000n;
   return bufferedRaw > maxCapRaw ? maxCapRaw : bufferedRaw;
+}
+
+export interface RecentBlockTipSample {
+  blocksSampled: number;
+  sampleCount: number;
+  zeroTipCount: number;
+  zeroTipRatioBps: number;
+  sortedTipsRaw: bigint[];
+  minRaw: bigint;
+  p25Raw: bigint;
+  p40Raw: bigint;
+  medianRaw: bigint;
+  p75Raw: bigint;
+  maxRaw: bigint;
+}
+
+function pickSortedPercentileRaw(sorted: readonly bigint[], percentileBps: number): bigint {
+  if (sorted.length === 0) return 0n;
+  const clampedBps = Math.max(0, Math.min(10_000, Math.floor(percentileBps)));
+  const idx = Math.min(sorted.length - 1, Math.floor(((sorted.length - 1) * clampedBps) / 10_000));
+  return sorted[idx] ?? 0n;
+}
+
+/**
+ * Pure aggregator summarizing observed tips from recent finalized blocks for a specific extrinsic family.
+ */
+export function summarizeRecentBlockTips(
+  tipsRaw: readonly bigint[],
+  blocksSampled: number
+): RecentBlockTipSample {
+  const cleaned = tipsRaw.filter((t) => t >= 0n).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sampleCount = cleaned.length;
+  const zeroTipCount = cleaned.filter((t) => t === 0n).length;
+  const zeroTipRatioBps =
+    sampleCount > 0 ? Math.round((zeroTipCount * 10_000) / sampleCount) : 0;
+  return {
+    blocksSampled: Math.max(0, Math.floor(blocksSampled)),
+    sampleCount,
+    zeroTipCount,
+    zeroTipRatioBps,
+    sortedTipsRaw: cleaned,
+    minRaw: cleaned[0] ?? 0n,
+    p25Raw: pickSortedPercentileRaw(cleaned, 2_500),
+    p40Raw: pickSortedPercentileRaw(cleaned, 4_000),
+    medianRaw: pickSortedPercentileRaw(cleaned, 5_000),
+    p75Raw: pickSortedPercentileRaw(cleaned, 7_500),
+    maxRaw: cleaned[sampleCount - 1] ?? 0n,
+  };
+}
+
+/**
+ * Samples actual landed extrinsic tips for `callMethods` (e.g. `computeChannel.openChannelWithProfiledOffer`)
+ * across the last `blocksToSample` finalized blocks via live RPC. Fast (~350ms parallel) and fail-safe
+ * (returns `null` on timeout or RPC error so signing never blocks).
+ */
+export async function sampleRecentBlockCallTipsRaw(
+  api: Pick<ApiPromise, 'rpc'>,
+  callMethods: readonly string[],
+  options: {
+    blocksToSample?: number;
+    timeoutMs?: number;
+  } = {}
+): Promise<RecentBlockTipSample | null> {
+  const targetMethods = new Set(callMethods.map((m) => m.trim().toLowerCase()).filter(Boolean));
+  if (targetMethods.size === 0) return null;
+  const blocksToSample = Math.max(
+    1,
+    Math.min(12, Math.floor(options.blocksToSample ?? DEFAULT_SCALED_TIP_SAMPLE_BLOCKS))
+  );
+  const timeoutMs = Math.max(1_000, Math.floor(options.timeoutMs ?? 4_000));
+  const deadlineMs = Date.now() + timeoutMs;
+
+  try {
+    const finHash = await beforeDeadline(
+      api.rpc.chain.getFinalizedHead(),
+      deadlineMs,
+      'tipSample.finHead'
+    );
+    const finHeader = await beforeDeadline(
+      api.rpc.chain.getHeader(finHash),
+      deadlineMs,
+      'tipSample.finHeader'
+    );
+    const headNum = Number(finHeader.number.toString());
+    if (!Number.isSafeInteger(headNum) || headNum <= 0) return null;
+
+    const startBlock = Math.max(1, headNum - blocksToSample + 1);
+    const heights: number[] = [];
+    for (let b = startBlock; b <= headNum; b++) heights.push(b);
+
+    const hashes = await beforeDeadline(
+      Promise.all(heights.map((b) => api.rpc.chain.getBlockHash(b))),
+      deadlineMs,
+      'tipSample.hashes'
+    );
+    const blocks = await beforeDeadline(
+      Promise.all(hashes.map((h) => api.rpc.chain.getBlock(h))),
+      deadlineMs,
+      'tipSample.blocks'
+    );
+
+    const tips: bigint[] = [];
+    for (const signedBlock of blocks) {
+      const extrinsics = signedBlock?.block?.extrinsics ?? [];
+      for (const ex of extrinsics) {
+        if (!ex?.isSigned) continue;
+        const fullMethod = `${String(ex.method?.section ?? '')}.${String(ex.method?.method ?? '')}`.toLowerCase();
+        if (!targetMethods.has(fullMethod)) continue;
+        try {
+          const tipRaw = BigInt(ex.tip?.toString?.() ?? '0');
+          if (tipRaw >= 0n) tips.push(tipRaw);
+        } catch {
+          // Ignore malformed extrinsic tip
+        }
+      }
+    }
+    return summarizeRecentBlockTips(tips, blocks.length);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Runtime-aware priority tip calculator supporting both:
+ * - Legacy runtimes (`specVersion < 1_014_062`): exact `u64::MAX` saturation math (`computeU64MaxSaturationTipRaw`).
+ * - Runtime `1014062+` (`#6378` scaled tip priority): adapts dynamically to live recent-block landed tips
+ *   (returning `0` on quiet/uncongested chains, targeting `p40 * 1.10` during full-block tip auctions,
+ *   floored by `@flop-labs/sdk@0.20.0` `feeTip(fee) = 8%`, and strictly capped by both hard ceiling and escrow share).
+ */
+export function computeScaledPriorityTipRaw(input: {
+  feeMultiplierRaw: bigint;
+  specVersion?: number;
+  recentSample?: RecentBlockTipSample | null;
+  estimatedFeeRaw?: bigint;
+  txRefTime?: bigint;
+  blockMaxRefTime?: bigint;
+  escrowRaw?: bigint;
+  percentileBps?: number;
+  marginBps?: bigint;
+  quietZeroRatioBps?: number;
+  maxEscrowShareBps?: bigint;
+  legacyMaxCapRaw?: bigint;
+  legacyFallbackTipRaw?: bigint;
+  scaledMaxCapRaw?: bigint;
+  scaledFallbackTipRaw?: bigint;
+}): { tipRaw: bigint; mode: 'quiet' | 'legacy_sat' | 'scaled_live' | 'scaled_fallback' } {
+  if (input.feeMultiplierRaw < DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW) {
+    return { tipRaw: 0n, mode: 'quiet' };
+  }
+
+  const legacyMaxCap = input.legacyMaxCapRaw ?? flopToRaw(DEFAULT_OPEN_TX_MAX_TIP_FLOP);
+  const legacyFallback = input.legacyFallbackTipRaw ?? flopToRaw(DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP);
+  const legacySatRaw = computeU64MaxSaturationTipRaw({
+    txRefTime: input.txRefTime ?? 0n,
+    blockMaxRefTime: input.blockMaxRefTime ?? 0n,
+    maxCapRaw: legacyMaxCap,
+    fallbackTipRaw: legacyFallback,
+  });
+
+  if (
+    typeof input.specVersion === 'number' &&
+    Number.isFinite(input.specVersion) &&
+    input.specVersion > 0 &&
+    input.specVersion < SCALED_TIP_PRIORITY_MIN_SPEC_VERSION
+  ) {
+    return { tipRaw: legacySatRaw, mode: 'legacy_sat' };
+  }
+
+  const quietRatioBps = input.quietZeroRatioBps ?? DEFAULT_SCALED_TIP_QUIET_ZERO_RATIO_BPS;
+  const sample = input.recentSample;
+  if (sample && sample.sampleCount >= 3 && sample.zeroTipRatioBps >= quietRatioBps) {
+    return { tipRaw: 0n, mode: 'quiet' };
+  }
+
+  const feeTipFloorRaw =
+    input.estimatedFeeRaw !== undefined && input.estimatedFeeRaw > 0n
+      ? (input.estimatedFeeRaw * 2n) / 25n
+      : 0n;
+  const floorRaw = feeTipFloorRaw > legacySatRaw ? feeTipFloorRaw : legacySatRaw;
+
+  const hardCapRaw = input.scaledMaxCapRaw ?? flopToRaw(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP);
+  let effectiveCapRaw = hardCapRaw;
+  if (
+    input.escrowRaw !== undefined &&
+    input.escrowRaw > 0n &&
+    input.maxEscrowShareBps !== undefined &&
+    input.maxEscrowShareBps > 0n
+  ) {
+    const escrowCapRaw = (input.escrowRaw * input.maxEscrowShareBps) / 10_000n;
+    const boundedEscrowCap = escrowCapRaw > floorRaw ? escrowCapRaw : floorRaw;
+    if (boundedEscrowCap < effectiveCapRaw) {
+      effectiveCapRaw = boundedEscrowCap;
+    }
+  }
+
+  const clampCap = (val: bigint) => (val > effectiveCapRaw ? effectiveCapRaw : val);
+
+  if (sample && sample.sampleCount >= 2) {
+    const percentileBps = input.percentileBps ?? DEFAULT_SCALED_OPEN_TIP_PERCENTILE_BPS;
+    const marginBps = input.marginBps ?? DEFAULT_SCALED_OPEN_TIP_MARGIN_BPS;
+    const baseTipRaw = pickSortedPercentileRaw(sample.sortedTipsRaw, percentileBps);
+    const bufferedRaw = (baseTipRaw * marginBps + 9_999n) / 10_000n;
+    const targetRaw = bufferedRaw > floorRaw ? bufferedRaw : floorRaw;
+    return { tipRaw: clampCap(targetRaw), mode: 'scaled_live' };
+  }
+
+  const scaledFallback =
+    input.scaledFallbackTipRaw ?? flopToRaw(DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP);
+  const fallbackTarget = scaledFallback > floorRaw ? scaledFallback : floorRaw;
+  return { tipRaw: clampCap(fallbackTarget), mode: 'scaled_fallback' };
 }
 
 const RETRYABLE_OPEN_ERROR_PATTERN =
@@ -2041,6 +2262,8 @@ export interface MultiTurnDirectSessionOptions {
   dossierTargetChars?: number;
   enableWarmupTurn?: boolean;
   slowTurnCutoffMs?: number;
+  /** Optional pre-sampled open priority tip (raw plancks) already reserved in preflight solvency checks. */
+  preferredOpenTipRaw?: bigint;
   beforeOpen?: (...call: Parameters<NonNullable<Parameters<typeof computeChannel.runDirectSession>[0]['beforeOpen']>>) => Promise<void>;
   onTurnVerified?: (info: {
     turnIndex: number;
@@ -2127,7 +2350,9 @@ export async function runMultiTurnDirectSession(
     tx: Parameters<NonNullable<ConstructorParameters<typeof FlopChainSubmitter>[3]>>[0]
   ) => {
     let tipRaw = 0n;
+    let tipModeLabel = 'u64::MAX saturation';
     let multRaw = 0n;
+    const openSpecVersion = api.runtimeVersion.specVersion.toNumber();
     try {
       const multCodec = await api.query.transactionPayment?.nextFeeMultiplier?.();
       multRaw = multCodec ? BigInt(multCodec.toString()) : 0n;
@@ -2137,9 +2362,11 @@ export async function runMultiTurnDirectSession(
     if (multRaw >= DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW) {
       let txRefTime = 0n;
       let blockMaxRefTime = 0n;
+      let partialFeeRaw = 0n;
       try {
         const pinfo = await tx.paymentInfo(options.signer.address);
         txRefTime = BigInt(pinfo?.weight?.refTime?.toString() ?? '0');
+        partialFeeRaw = BigInt(pinfo?.partialFee?.toString() ?? '0');
         blockMaxRefTime = BigInt(
           (
             api.consts.system?.blockWeights as unknown as {
@@ -2150,12 +2377,43 @@ export async function runMultiTurnDirectSession(
       } catch {
         // Fall through to calibrated fallback open tip
       }
-      tipRaw = computeU64MaxSaturationTipRaw({
-        txRefTime,
-        blockMaxRefTime,
-        maxCapRaw: flopToRaw(DEFAULT_OPEN_TX_MAX_TIP_FLOP),
-        fallbackTipRaw: flopToRaw(DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP),
-      });
+      if (openSpecVersion >= SCALED_TIP_PRIORITY_MIN_SPEC_VERSION) {
+        if (options.preferredOpenTipRaw !== undefined && options.preferredOpenTipRaw >= 0n) {
+          const maxScaledCap = flopToRaw(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP);
+          tipRaw =
+            options.preferredOpenTipRaw > maxScaledCap
+              ? maxScaledCap
+              : options.preferredOpenTipRaw;
+          tipModeLabel = `spec ${openSpecVersion} #6378 pre-sampled scaled`;
+        } else {
+          const recentSample = await sampleRecentBlockCallTipsRaw(api, [
+            'computeChannel.openChannelWithProfiledOffer',
+            'computeChannel.openChannelWithOffer',
+          ]);
+          const computed = computeScaledPriorityTipRaw({
+            feeMultiplierRaw: multRaw,
+            specVersion: openSpecVersion,
+            recentSample,
+            estimatedFeeRaw: partialFeeRaw,
+            txRefTime,
+            blockMaxRefTime,
+            escrowRaw: options.maxFlop,
+            maxEscrowShareBps: DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
+          });
+          tipRaw = computed.tipRaw;
+          tipModeLabel =
+            computed.mode === 'scaled_live' && recentSample
+              ? `spec ${openSpecVersion} #6378 scaled (n=${recentSample.sampleCount}, p40=${formatFlop(recentSample.p40Raw)}, med=${formatFlop(recentSample.medianRaw)})`
+              : `spec ${openSpecVersion} #6378 ${computed.mode}`;
+        }
+      } else {
+        tipRaw = computeU64MaxSaturationTipRaw({
+          txRefTime,
+          blockMaxRefTime,
+          maxCapRaw: flopToRaw(DEFAULT_OPEN_TX_MAX_TIP_FLOP),
+          fallbackTipRaw: flopToRaw(DEFAULT_OPEN_TX_FALLBACK_TIP_FLOP),
+        });
+      }
     }
 
     const signOpts: Record<string, unknown> = {};
@@ -2193,7 +2451,7 @@ export async function runMultiTurnDirectSession(
 
     if (tipRaw > 0n || birthBlockLog) {
       console.log(
-        `[multi-turn] Signing channel open with u64::MAX saturation tip=${formatFlop(tipRaw)} FLOP${birthBlockLog}...`
+        `[multi-turn] Signing channel open with ${tipModeLabel} tip=${formatFlop(tipRaw)} FLOP${birthBlockLog}...`
       );
     }
     if (isExternalSigner(options.signer)) {

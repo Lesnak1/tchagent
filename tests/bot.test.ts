@@ -92,6 +92,13 @@ import {
   DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP,
   DEFAULT_RECOVERY_TX_MAX_TIP_FLOP,
   DEFAULT_RECOVERY_TX_TIP_FLOP,
+  DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP,
+  DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
+  DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP,
+  DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP,
+  DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP,
+  DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP,
+  DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP,
   ELITE_PER_CHANNEL_CAP_GFLOPS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_BACKUP_RPC_URLS,
@@ -106,6 +113,7 @@ import {
   MIN_VIABLE_MINER_ESCROW_TO_FEE_MULTIPLE,
   PREFERRED_FAST_PER_CHANNEL_CAP_GFLOPS,
   PreflightFeeAbortError,
+  SCALED_TIP_PRIORITY_MIN_SPEC_VERSION,
   buildMultiTurnFollowUpPrompt,
   buildMultiTurnWarmupPrompt,
   buildOrganicAgentTask,
@@ -126,8 +134,10 @@ import {
   computeOpeningRequiredRaw,
   computeRecoveryGasReserveRaw,
   computeSafeAutoEscrowRaw,
+  computeScaledPriorityTipRaw,
   computeShrunkDossierCharsFromRejection,
   computeU64MaxSaturationTipRaw,
+  summarizeRecentBlockTips,
   createRefreshingSessionHeaderSource,
   estimateModelGnFactorBps,
   estimateOpenFeeFromMultiplierRaw,
@@ -506,7 +516,14 @@ test('faucet helpers: readiness, Cloudflare Error 1015 HTML sanitization, and ra
     'HTTP 429 - Cloudflare rate limited (Error 1015)'
   );
   assert.equal(sanitizeFaucetBody(cfHtml, 429), 'Cloudflare rate limited (Error 1015)');
-  assert.equal(sanitizeFaucetBody('<html><body>502 Bad Gateway</body></html>', 502), 'Non-JSON HTML error response');
+  assert.equal(
+    sanitizeFaucetBody('<html><body>502 Bad Gateway</body></html>', 502),
+    'Cloudflare bad gateway (HTTP 502)'
+  );
+  assert.equal(
+    sanitizeFaucetBody('<html><body>Unexpected upstream page</body></html>', 500),
+    'Non-JSON HTML error response'
+  );
   assert.equal(formatRawFlop('8000000000000000000'), '8');
   assert.equal(formatRawFlop('1889800000000000000'), '1.8898');
 });
@@ -2231,14 +2248,33 @@ test('rolling-24h faucet policy: qualifying post-grant refills have zero address
         `Expected ~4h remaining until 20h-old 201 FLOP grant rolls off, got ${String(capped.hoursRemaining)}`
       );
 
-      // Case D: Default Testnet 100 FLOP rolling 24h cap (Dec 17 policy) locks immediately after a 100 FLOP grant
-      assert.equal(DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP, 100);
+      // Case D: Explicit 100 FLOP cap locks at 100 FLOP; default Testnet 10,000 FLOP cap (Dec 31 2026 policy)
+      // leaves 9,900 FLOP remaining allowance and locks only once rolling 24h grants reach 10,000 FLOP.
+      assert.equal(DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP, 10_000);
       mockTxs = [makeBatchGrant(100, now - 6 * 3_600_000, '24')];
-      const capped100 = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      const capped100 = await fetchOnchainFaucetCooldown(baseUrl, ss58Address, FLOP_TESTNET_FAUCET_SIGNER, {
+        rolling24HourCapFlop: 100,
+      });
       assert.equal(capped100.checked, true);
       assert.equal(capped100.inCooldown, true);
       assert.equal(capped100.rolling24hGrantedFlop, '100');
       assert.equal(capped100.remaining24hAllowanceFlop, '0');
+
+      const openUnder10k = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(openUnder10k.checked, true);
+      assert.equal(openUnder10k.inCooldown, false);
+      assert.equal(openUnder10k.rolling24hGrantedFlop, '100');
+      assert.equal(openUnder10k.remaining24hAllowanceFlop, '9900');
+
+      mockTxs = [
+        makeBatchGrant(5_000, now - 10 * 3_600_000, '25'),
+        makeBatchGrant(5_000, now - 2 * 3_600_000, '26'),
+      ];
+      const capped10k = await fetchOnchainFaucetCooldown(baseUrl, ss58Address);
+      assert.equal(capped10k.checked, true);
+      assert.equal(capped10k.inCooldown, true);
+      assert.equal(capped10k.rolling24hGrantedFlop, '10000');
+      assert.equal(capped10k.remaining24hAllowanceFlop, '0');
     }
   );
 });
@@ -4322,6 +4358,256 @@ test('sdk@0.19.1 hardening (#4641/#4624/#4588/#4602): lease=1 head-only tagging,
       assert.equal(postOpen.checked, true);
       assert.equal(postOpen.inCooldown, false);
       assert.equal(postOpen.postGrantMinerPaidFlop, '0.85');
+    }
+  );
+});
+
+test('runtime 1014062 (#6378 scaled tip priority), sdk@0.20.0, 10,000 FLOP compounding refills, and Cloudflare 524 resilience', async () => {
+  // 1. SDK 0.20.0 admits runtime 1014062 while excluding intermediate candidates 1014059-1014061
+  assert.equal(SUPPORTED_SPEC_VERSIONS.includes(1_014_062), true);
+  assert.equal(SUPPORTED_SPEC_VERSIONS.includes(1_014_059), false);
+  assert.equal(SUPPORTED_SPEC_VERSIONS.includes(1_014_061), false);
+  assert.equal(SCALED_TIP_PRIORITY_MIN_SPEC_VERSION, 1_014_062);
+  assert.equal(DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP, 0.35);
+  assert.equal(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP, 0.75);
+  assert.equal(DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP, 0.16);
+  assert.equal(DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP, 0.35);
+  assert.equal(DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP, 0.45);
+  assert.equal(DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP, 50);
+
+  const mult100x = 100n * 10n ** 18n;
+  const mult68x = 68_470_000_000_000_000_000n;
+  const mult5x = 5n * 10n ** 18n;
+
+  // 2a. Quiet fee multiplier (< 10x) -> 0 tip
+  const quietMult = computeScaledPriorityTipRaw({
+    feeMultiplierRaw: mult5x,
+    specVersion: 1_014_062,
+  });
+  assert.equal(quietMult.tipRaw, 0n);
+  assert.equal(quietMult.mode, 'quiet');
+
+  // 2b. Legacy spec (< 1014062) preserves exact u64::MAX saturation (~0.0690 FLOP)
+  const legacyRes = computeScaledPriorityTipRaw({
+    feeMultiplierRaw: mult100x,
+    specVersion: 1_014_058,
+    txRefTime: 2_332_029_000n,
+    blockMaxRefTime: 750_000_000_000n,
+  });
+  assert.equal(legacyRes.mode, 'legacy_sat');
+  assert.ok(legacyRes.tipRaw > flopToRaw(0.0685) && legacyRes.tipRaw < flopToRaw(0.0695));
+
+  // 2c. Runtime 1014062 with >=35% untipped calls landing -> 0 tip (chain not tip-gated)
+  const untippedSample = summarizeRecentBlockTips(
+    [0n, 0n, flopToRaw(0.05), 0n, flopToRaw(0.1)],
+    6
+  );
+  assert.equal(untippedSample.zeroTipRatioBps, 6_000);
+  const quietSampleRes = computeScaledPriorityTipRaw({
+    feeMultiplierRaw: mult68x,
+    specVersion: 1_014_062,
+    recentSample: untippedSample,
+  });
+  assert.equal(quietSampleRes.tipRaw, 0n);
+  assert.equal(quietSampleRes.mode, 'quiet');
+
+  // 2d. Runtime 1014062 live Jan 1 auction (openChannelWithProfiledOffer min=0.25..max=0.90, p40=0.55)
+  const jan1OpenSample = summarizeRecentBlockTips(
+    [0.25, 0.4, 0.45, 0.5, 0.55, 0.675, 0.72, 0.77, 0.85, 0.9].map((v) => flopToRaw(v)),
+    6
+  );
+  const jan1OpenTip = computeScaledPriorityTipRaw({
+    feeMultiplierRaw: mult68x,
+    specVersion: 1_014_062,
+    recentSample: jan1OpenSample,
+    estimatedFeeRaw: flopToRaw(0.77),
+    escrowRaw: flopToRaw(3.4),
+    maxEscrowShareBps: DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
+  });
+  assert.equal(jan1OpenTip.mode, 'scaled_live');
+  // p40 (idx 3 of 10 = 0.50 FLOP) * 1.10 = 0.55 FLOP (within 0.75 hard cap and 25% * 3.4 = 0.85 escrow cap)
+  assert.equal(jan1OpenTip.tipRaw, flopToRaw(0.55));
+
+  // 2e. Whale outlier protection: even if recent opens pay 5-13 FLOP tips, cap strictly at 0.75 FLOP (and <= 25% of small escrow)
+  const whaleSample = summarizeRecentBlockTips(
+    [3.0, 5.0, 8.0, 12.0].map((v) => flopToRaw(v)),
+    6
+  );
+  const cappedWhale = computeScaledPriorityTipRaw({
+    feeMultiplierRaw: mult100x,
+    specVersion: 1_014_062,
+    recentSample: whaleSample,
+    escrowRaw: flopToRaw(4.0),
+    maxEscrowShareBps: DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
+  });
+  assert.equal(cappedWhale.tipRaw, flopToRaw(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP));
+
+  const smallEscrowCapped = computeScaledPriorityTipRaw({
+    feeMultiplierRaw: mult68x,
+    specVersion: 1_014_062,
+    recentSample: whaleSample,
+    estimatedFeeRaw: flopToRaw(0.77),
+    escrowRaw: flopToRaw(1.6), // 25% = 0.40 FLOP < 0.75 hard cap
+    maxEscrowShareBps: DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
+  });
+  assert.equal(smallEscrowCapped.tipRaw, flopToRaw(0.4));
+
+  // 2f. Sparse/empty sample falls back cleanly to 0.35 FLOP on 1014062
+  const emptyRes = computeScaledPriorityTipRaw({
+    feeMultiplierRaw: mult100x,
+    specVersion: 1_014_062,
+    recentSample: summarizeRecentBlockTips([], 6),
+    estimatedFeeRaw: flopToRaw(1.12),
+  });
+  assert.equal(emptyRes.mode, 'scaled_fallback');
+  assert.equal(emptyRes.tipRaw, flopToRaw(DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP));
+
+  // 3. Zero dead zone between faucet skip floor and auto-escrow when estimatedTipRaw is reserved on 1014062
+  const tip65 = flopToRaw(0.65);
+  const floorWithTip = computeFaucetSkipBalanceFloorRaw(mult100x, tip65);
+  assert.equal(floorWithTip - computeFaucetSkipBalanceFloorRaw(mult100x), tip65);
+  const sizingWithTip = computeSafeAutoEscrowRaw({
+    freeRaw: floorWithTip,
+    existentialDepositRaw: flopToRaw(0.01),
+    nextFeeMultiplierRaw: mult100x,
+    maxCapRaw: flopToRaw(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP),
+    estimatedTipRaw: tip65,
+    reserveRecoveryGas: true,
+  });
+  assert.equal(sizingWithTip.ok, true);
+  if (sizingWithTip.ok) {
+    assert.ok(sizingWithTip.escrowRaw >= flopToRaw(3.4));
+  }
+
+  // 4. Compounding refill unlock under 10,000 FLOP cap: unlocks at 50 FLOP settled gross spend (NOT waiting for 5,000!)
+  const compoundUnlock = shouldSkipFaucetForCurrentBatch({
+    freeRaw: flopToRaw(35),
+    nextFeeMultiplierRaw: mult68x,
+    recentSettledGross24hRaw: flopToRaw(52),
+    rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+  });
+  assert.equal(compoundUnlock.skip, false);
+  assert.equal(compoundUnlock.fullRefillGrossTargetRaw, flopToRaw(50));
+
+  // 5. Cloudflare 524 HTML sanitizer + HTTP 202 async receipt polling survives transient 524 with 0 duplicate POSTs
+  assert.equal(
+    sanitizeFaucetBody('<!DOCTYPE html><html><title>524: A timeout occurred</title></html>', 524),
+    'Cloudflare origin timeout (Error 524)'
+  );
+  const receiptHex = '0x' + 'ee'.repeat(16);
+  let postHits = 0;
+  let statusHits = 0;
+  let chainHits = 0;
+  await withMockServer(
+    (req, res) => {
+      const url = req.url || '/';
+      if (url === '/chain') {
+        chainHits += 1;
+        if (chainHits === 1) {
+          res.writeHead(524, { 'Content-Type': 'text/html' });
+          res.end('<html><title>524: A timeout occurred</title></html>');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            genesisHash: FLOP_TESTNET_GENESIS_HASH,
+            asyncClaims: true,
+          })
+        );
+        return;
+      }
+      if (url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ready: true,
+            dependencies: {
+              signer: { ok: true },
+              indexer: { ok: true },
+              signing: { held: false },
+              funding: { faucet: { status: 'open' } },
+            },
+          })
+        );
+        return;
+      }
+      if (url === '/limits') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            network: 'testnet',
+            faucet: {
+              status: 'open',
+              signer: FLOP_TESTNET_FAUCET_SIGNER,
+              agent: {
+                claimPath: '/v1/testnet/agent-claims',
+                refillSpendMultiplier: 2,
+                rolling24HourCapFlop: 10000,
+              },
+            },
+          })
+        );
+        return;
+      }
+      if (url.includes('/transactions')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (url === '/v1/testnet/agent-claims' && req.method === 'POST') {
+        postHits += 1;
+        res.writeHead(202, { 'Content-Type': 'application/json', 'Retry-After': '10' });
+        res.end(JSON.stringify({ success: false, status: 'pending', receipt: receiptHex }));
+        return;
+      }
+      if (url === '/v1/testnet/agent-claims/status' && req.method === 'GET') {
+        statusHits += 1;
+        if (statusHits === 1) {
+          res.writeHead(524, { 'Content-Type': 'text/html' });
+          res.end('<html><title>524: A timeout occurred</title></html>');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            amount: 41,
+            txHash: '0x' + '56'.repeat(32),
+            status: 'finalized',
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    },
+    async (baseUrl) => {
+      const cfg: FlopTestnetEnvConfig = {
+        network: 'testnet',
+        rpcUrl: 'wss://testnet.flop.network',
+        gatewayUrl: '',
+        faucetUrl: baseUrl,
+        explorerUrl: baseUrl,
+        roomName: 'd-lesnak1',
+        technocoreUrl: 'https://technocore.chat',
+        stateFilePath: path.join(os.tmpdir(), `flop-cf524-test-${Date.now()}.json`),
+      };
+      try {
+        const res = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg, {
+          maxAttempts: 2,
+          statusPollTimeoutMs: DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS,
+          sleepMs: async () => {},
+        });
+        assert.equal(chainHits, 2, 'Preflight /chain should politely retry transient Cloudflare 524 once');
+        assert.equal(postHits, 1, 'Must never send duplicate POST after 202 receipt');
+        assert.equal(statusHits, 2, 'Async receipt polling must survive Cloudflare 524');
+        assert.equal(res.claimed, true);
+        assert.equal(res.amount, 41);
+      } finally {
+        fs.rmSync(cfg.stateFilePath, { force: true });
+      }
     }
   );
 });

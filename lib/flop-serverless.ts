@@ -8,8 +8,9 @@ export const FLOP_TESTNET_FAUCET_SIGNER =
   '5CcDr5BcVWGqdyk7EK3S43PPd4E1yTFHPMGjtjqvRLttgXtw';
 
 const FAUCET_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-// Official faucet.flop.network Testnet default (as of Dec 17 2026); live /limits rolling24HourCapFlop overrides dynamically.
-export const DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP = 100;
+// Official faucet.flop.network Testnet default (expanded 100x from 100 -> 10,000 FLOP on Dec 31 2026);
+// live /limits rolling24HourCapFlop overrides dynamically.
+export const DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP = 10_000;
 // Official faucet.flop.network rule: near the rolling 24h cap, refills use remaining whole-FLOP allowance down to 2 FLOP.
 export const DEFAULT_MIN_REFILL_ALLOWANCE_FLOP = 2;
 // Official faucet.flop.network rule: qualifying refills require >= 0.425 FLOP finalized minerPaid spend after the previous grant.
@@ -88,6 +89,15 @@ export function sanitizeFaucetBody(raw: string, fallbackStatus: number): string 
     if (lower.includes('1015') || lower.includes('rate limited')) {
       return 'Cloudflare rate limited (Error 1015)';
     }
+    if (fallbackStatus === 524 || lower.includes('error code 524') || lower.includes('524: a timeout')) {
+      return 'Cloudflare origin timeout (Error 524)';
+    }
+    if (fallbackStatus === 502 || lower.includes('502 bad gateway')) {
+      return 'Cloudflare bad gateway (HTTP 502)';
+    }
+    if (fallbackStatus === 504 || lower.includes('504 gateway')) {
+      return 'Cloudflare gateway timeout (HTTP 504)';
+    }
     return 'Non-JSON HTML error response';
   }
   return trimmed.length > 240 ? `${trimmed.slice(0, 240)}...` : trimmed;
@@ -126,7 +136,13 @@ async function fetchJsonWithRetry<T>(
         cache: 'no-store',
       });
       if (
-        (res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429) &&
+        (res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504 ||
+          res.status === 520 ||
+          res.status === 522 ||
+          res.status === 524 ||
+          res.status === 429) &&
         attempt < attempts - 1
       ) {
         await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
@@ -235,7 +251,7 @@ export function extractFaucetGrantRawForAddress(
  * Checks finalized FLOPScan account history against the official Testnet agent faucet policy
  * (`https://faucet.flop.network/`):
  * - Qualifying refills (>= 0.425 FLOP finalized `minerPaid` spend after the previous grant)
- *   have NO address cooldown up to the rolling 24h cap (1,000 FLOP, down to 2 FLOP allowance).
+ *   have NO address cooldown up to the rolling 24h cap (10,000 FLOP, down to 2 FLOP allowance).
  * - If no qualifying post-grant spend exists yet, or rolling 24h grants reached >= (cap - 2 FLOP),
  *   returns `inCooldown: true` so ephemeral CI/serverless runners send 0 wasted POSTs.
  */
