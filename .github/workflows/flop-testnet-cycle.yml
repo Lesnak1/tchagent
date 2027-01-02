@@ -34,7 +34,7 @@ concurrency:
 jobs:
   testnet-cycle:
     runs-on: ubuntu-latest
-    timeout-minutes: 58
+    timeout-minutes: 105
 
     steps:
       - name: Check AGENT_SEED secret configured

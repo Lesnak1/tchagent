@@ -72,10 +72,13 @@ import {
   DEFAULT_SCALED_TIP_QUIET_ZERO_RATIO_BPS,
   DEFAULT_SCALED_TIP_SAMPLE_BLOCKS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
+  DEFAULT_SLIDING_WINDOW_RECENT_PAIRS,
   MIN_REALISTIC_FINALIZED_BLOCK_MS,
   SCALED_TIP_PRIORITY_MIN_SPEC_VERSION,
   type AllowancePacingWaitInput,
+  type CompactMultiTurnResult,
   type MinerLivenessProbeResult,
+  type MultiTurnChatMessage,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
@@ -88,6 +91,7 @@ import {
   buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
+  compactMultiTurnMessagesForContextWindow,
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
@@ -103,6 +107,7 @@ import {
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
   isTransientRpcCloseScanError,
+  normalizeCrossCallTipByWeightRaw,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
   sampleRecentBlockCallTipsRaw,
@@ -144,6 +149,7 @@ export {
   DEFAULT_SCALED_TIP_QUIET_ZERO_RATIO_BPS,
   DEFAULT_SCALED_TIP_SAMPLE_BLOCKS,
   DEFAULT_SESSION_CHALLENGE_TTL_MS,
+  DEFAULT_SLIDING_WINDOW_RECENT_PAIRS,
   MIN_REALISTIC_FINALIZED_BLOCK_MS,
   SCALED_TIP_PRIORITY_MIN_SPEC_VERSION,
   buildMultiTurnFollowUpPrompt,
@@ -151,6 +157,7 @@ export {
   buildOrganicLongContextDossier,
   buildRichMultiTurnInitialPrompt,
   buildSessionRouteHeaders,
+  compactMultiTurnMessagesForContextWindow,
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeMultiTurnContinuationDecision,
@@ -166,12 +173,15 @@ export {
   isRetryableMinerOpenError,
   isTransientMinerTurnRejection,
   isTransientRpcCloseScanError,
+  normalizeCrossCallTipByWeightRaw,
   probeMinerEndpointLiveness,
   runMultiTurnDirectSession,
   sampleRecentBlockCallTipsRaw,
   summarizeRecentBlockTips,
   type AllowancePacingWaitInput,
+  type CompactMultiTurnResult,
   type MinerLivenessProbeResult,
+  type MultiTurnChatMessage,
   type MultiTurnContinuationDecision,
   type MultiTurnContinuationInput,
   type MultiTurnDirectSessionResult,
@@ -331,6 +341,7 @@ export const FLOP_TESTNET_BACKUP_RPC_URLS = [
 export const FLOP_TESTNET_EXPLORER_URL = 'https://testnet.flopscan.io';
 export const FLOP_TESTNET_INDEXER_URL = 'https://hayesfloptribe.com';
 export const FLOP_TESTNET_BACKUP_INDEXER_URLS = [
+  'https://flopdoctor.xyz',
   'https://gpupark.xyz',
   'https://flopmesh.com',
 ] as const;
@@ -372,9 +383,9 @@ export const DEFAULT_FAUCET_SINGLE_REQUEST_TIMEOUT_MS = 45_000; // per-HTTP-requ
 // With organic long-context prefill dossiers (~27k-28k tokens), concise 96-token replies keep decode fast (~5-12s)
 // while compute-bound prefill delivers ~1.2M-1.85M G_n per turn across 18-32 verified turns (~25M-48M G_n/channel).
 export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 96;
-// 47-minute autonomous cycle budget inside the 58-minute GitHub Actions workflow so each deep 36-minute
-// multi-turn session receives its full turn budget plus 9m cooperative close + 11m settlement/startup headroom.
-export const DEFAULT_CYCLE_BUDGET_MS = 47 * 60_000;
+// 92-minute autonomous cycle budget inside the 105-minute GitHub Actions workflow so each deep 80-minute
+// multi-turn session receives its full turn budget plus 9m cooperative close + 3m startup/reconciliation headroom.
+export const DEFAULT_CYCLE_BUDGET_MS = 92 * 60_000;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
 // Cap per-session auto-escrow at 10.5 FLOP so 32B-FP8 offers (typically 5.75-10 FLOP minEscrow) remain selectable
 // while dense 14B/8B offers size tightly at 3x open fee (~3.5 FLOP at 100x, ~1.0-2.1 FLOP at low fees).
@@ -403,7 +414,14 @@ export const PREFERRED_FAST_PER_CHANNEL_CAP_GFLOPS = 6_000n;
 export const ELITE_PER_CHANNEL_CAP_GFLOPS = 12_000n;
 // On-chain `computeChannel.consts.maxCapacityReservationsPerMiner` default (verified live = 64).
 export const DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER = 64;
-// Prefer offers with maxDuration <= 1,800 blocks (~38-60 min) over 3,600-block (~2h) offers so a broken miner refunds faster.
+// On-chain `minerStaking` & `hwCalibration` capacity-bond constants (D-0418 / Issue #4782, verified live on 1014062):
+// requiredStake = minMinerSelfStake + floor(capGflopsPerSec * capacityStakePerGflop * calibrationLeaseBlocks * surgeStakeMultiplierPpm / 1_000_000).
+export const DEFAULT_MIN_MINER_SELF_STAKE_RAW = 10_000n * 10n ** 18n;
+export const DEFAULT_CAPACITY_STAKE_PER_GFLOP_RAW = 33_068_783_068n;
+export const DEFAULT_CALIBRATION_LEASE_BLOCKS = 604_800n;
+export const DEFAULT_SURGE_STAKE_MULTIPLIER_PPM = 1_250_000n;
+// Prefer offers with maxDuration <= 1,800 blocks (~38-60 min) over 3,600-block (~2h) offers on slower miners,
+// while allowing elite deep-session miners (>= 12k G_n/s, >= 2 free slots, maxTurns >= 32) up to 5,400 blocks with zero penalty.
 export const DEFAULT_PREFERRED_MAX_DURATION_BLOCKS = 1_800n;
 
 /**
@@ -1010,6 +1028,65 @@ function isValidDirectEndpoint(endpoint: unknown): endpoint is string {
   }
 }
 
+export interface MinerBondHealth {
+  isActive: boolean;
+  isBlacklisted: boolean;
+  selfStakeRaw: bigint;
+  sponsoredStakeRaw: bigint;
+  effectiveStakeRaw: bigint;
+  requiredStakeRaw: bigint;
+  shortfallRaw: bigint;
+  /** True when `openChannelWithProfiledOffer` will revert on-chain with `MinerUnderCapacityBonded` / inactive / slashed (#4782). */
+  isUnderCapacityBonded: boolean;
+}
+
+/**
+ * Pure evaluator for FLOP Testnet `D-0418` miner capacity-bond sufficiency (`Issue #4782`).
+ * Exact on-chain integer formula verified to 18 decimal digits against live runtime `1014062`:
+ * `requiredStake = minMinerSelfStake + (capGflopsPerSec * capacityStakePerGflop * calibrationLeaseBlocks * surgeStakeMultiplierPpm) / 1_000_000n`.
+ * Even a 1-planck slash shortfall causes `openChannelWithProfiledOffer` to revert with `MinerUnderCapacityBonded`
+ * and burn ~1.12 FLOP + tip in non-refundable gas.
+ */
+export function evaluateMinerBondHealth(input: {
+  capGflopsPerSec: bigint;
+  isActive: boolean;
+  isBlacklisted?: boolean;
+  selfStakeRaw: bigint;
+  sponsoredStakeRaw?: bigint;
+  minMinerSelfStakeRaw?: bigint;
+  capacityStakePerGflopRaw?: bigint;
+  calibrationLeaseBlocks?: bigint;
+  surgeStakeMultiplierPpm?: bigint;
+}): MinerBondHealth {
+  const cap = input.capGflopsPerSec > 0n ? input.capGflopsPerSec : 0n;
+  const selfStakeRaw = input.selfStakeRaw > 0n ? input.selfStakeRaw : 0n;
+  const sponsoredStakeRaw =
+    input.sponsoredStakeRaw !== undefined && input.sponsoredStakeRaw > 0n
+      ? input.sponsoredStakeRaw
+      : 0n;
+  const minSelf = input.minMinerSelfStakeRaw ?? DEFAULT_MIN_MINER_SELF_STAKE_RAW;
+  const stakePerGflop = input.capacityStakePerGflopRaw ?? DEFAULT_CAPACITY_STAKE_PER_GFLOP_RAW;
+  const leaseBlocks = input.calibrationLeaseBlocks ?? DEFAULT_CALIBRATION_LEASE_BLOCKS;
+  const surgePpm = input.surgeStakeMultiplierPpm ?? DEFAULT_SURGE_STAKE_MULTIPLIER_PPM;
+  const requiredStakeRaw =
+    minSelf + (cap * stakePerGflop * leaseBlocks * surgePpm) / 1_000_000n;
+  const effectiveStakeRaw = selfStakeRaw + sponsoredStakeRaw;
+  const shortfallRaw =
+    effectiveStakeRaw < requiredStakeRaw ? requiredStakeRaw - effectiveStakeRaw : 0n;
+  const isBlacklisted = input.isBlacklisted === true;
+  const isUnderCapacityBonded = !input.isActive || isBlacklisted || shortfallRaw > 0n;
+  return {
+    isActive: input.isActive,
+    isBlacklisted,
+    selfStakeRaw,
+    sponsoredStakeRaw,
+    effectiveStakeRaw,
+    requiredStakeRaw,
+    shortfallRaw,
+    isUnderCapacityBonded,
+  };
+}
+
 export interface MinerCapacityProfile {
   /** Total miner GPU burst cap from `hwCalibration.benchmarkBurstCaps` (G_n/sec). */
   burstCap: bigint;
@@ -1025,6 +1102,10 @@ export interface MinerCapacityProfile {
   freeSlots: number;
   /** True when opening another channel will immediately revert on-chain with `MinerCapacityFullyReserved` (#3973). */
   isFull: boolean;
+  /** True when miner is inactive, blacklisted, or under capacity-bond threshold (`MinerUnderCapacityBonded`, #4782). */
+  isUnderCapacityBonded?: boolean;
+  /** Exact stake shortfall in raw plancks when under-bonded (0n when compliant). */
+  bondShortfallRaw?: bigint;
 }
 
 /**
@@ -1207,6 +1288,7 @@ export function selectDirectSessionOffer(
       if (excludeSet.has(offer.miner)) continue; // Hard-skip miners that already failed or recently timed out
       const capProfile = capacityProfiles[offer.miner];
       if (capProfile?.isFull) continue; // Hard-skip full miners (#3973 MinerCapacityFullyReserved pre-flight guard)
+      if (capProfile?.isUnderCapacityBonded) continue; // Hard-skip under-bonded/inactive/blacklisted miners (#4782 MinerUnderCapacityBonded)
       if (
         usedOfferKeys &&
         typeof offer.nonce === 'string' &&
@@ -1268,11 +1350,19 @@ export function selectDirectSessionOffer(
       const totalSpendRaw = effectiveEscrowRaw + openFeeTermRaw;
       const safeDenomRaw = totalSpendRaw > 0n ? totalSpendRaw : 1n;
       const gnPerFlopScore = (BigInt(modelGnFactorBps) * 10n ** 18n * 1_000n) / safeDenomRaw;
-      const shortDurationPenalty =
-        maxDurationBlocks <= DEFAULT_PREFERRED_MAX_DURATION_BLOCKS ? 0 : 1;
       const rawBurstCap = capProfile?.burstCap ?? burstCaps[offer.miner] ?? 0n;
       const calibratedCap =
         capProfile && capProfile.perChannelCap > 0n ? capProfile.perChannelCap : rawBurstCap;
+      const deepSessionDurationEligible =
+        calibratedCap >= ELITE_PER_CHANNEL_CAP_GFLOPS &&
+        (capProfile?.freeSlots ?? 0) >= 2 &&
+        typeof offer.maxTurns === 'number' &&
+        offer.maxTurns >= 32 &&
+        maxDurationBlocks <= 5_400n;
+      const shortDurationPenalty =
+        maxDurationBlocks <= DEFAULT_PREFERRED_MAX_DURATION_BLOCKS || deepSessionDurationEligible
+          ? 0
+          : 1;
       const slowPerChannelCap =
         capProfile !== undefined &&
         capProfile.perChannelCap > 0n &&
@@ -2827,13 +2917,15 @@ export async function claimTestnetFaucetWithPacing(
     ),
     DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS
   );
-  // If FLOPScan cooldown verification failed (e.g. HTTP 503), avoid multi-shot POST retries
-  // in case the wallet is currently inside an active 24h cooldown window.
-  const maxAttempts = onchainCooldown.checked ? requestedAttempts : 1;
-  const maxOriginQueueAttempts = Math.min(maxAttempts, 3);
+  // If FLOPScan cooldown verification failed (e.g. HTTP 503), cap ORIGIN faucet retries to 1
+  // so we never spam a potentially active 24h cooldown window, while still allowing up to
+  // `requestedAttempts` same-nonce retries when the Cloudflare edge rejects with `queue="busy"`
+  // ("This attempt was not forwarded" — never reached the faucet origin).
+  const maxAttempts = requestedAttempts;
+  const maxOriginQueueAttempts = onchainCooldown.checked ? Math.min(requestedAttempts, 3) : 1;
   if (!onchainCooldown.checked) {
     console.log(
-      `[cycle 1/2] Warning: FLOPScan cooldown check unavailable (${onchainCooldown.error ?? 'unknown'}); capping faucet POST attempts to 1.`
+      `[cycle 1/2] Warning: FLOPScan cooldown check unavailable (${onchainCooldown.error ?? 'unknown'}); capping origin faucet POST retries to 1 (unforwarded edge queue=busy still allowed up to ${maxAttempts} same-nonce retries).`
     );
   }
   const minDelaySec =
@@ -3574,6 +3666,7 @@ const ESCROW_STEP_RAW = 10n ** BigInt(FLOP_DECIMALS - 1); // 0.1 FLOP increments
 export type PreflightFeeAbortCode =
   | 'ENDPOINT_UNHEALTHY'
   | 'MINER_CAPACITY_FULL'
+  | 'MINER_UNDER_BONDED'
   | 'FEE_SPIKE'
   | 'INSUFFICIENT_BALANCE'
   | 'OFFER_EXPIRING'
@@ -4803,15 +4896,40 @@ async function fetchMinerCapacityProfiles(
             toJSON?: () => unknown;
           }>;
         };
+        minerStaking?: {
+          miners?: (miner: string) => Promise<{
+            isSome?: boolean;
+            unwrap?: () => {
+              selfStake?: { toString(): string };
+              isActive?: { isTrue?: boolean } | boolean;
+            };
+          }>;
+          sponsoredStakeByMiner?: (miner: string) => Promise<{
+            toString?: () => string;
+          }>;
+        };
+        minerSlashing?: {
+          blacklist?: (miner: string) => Promise<{
+            isSome?: boolean;
+          }>;
+        };
       };
       consts?: {
         hwCalibration?: { calibrationLeaseBlocks?: { toString(): string } };
         computeChannel?: { maxCapacityReservationsPerMiner?: { toString(): string } };
+        minerStaking?: {
+          minMinerSelfStake?: { toString(): string };
+          capacityStakePerGflop?: { toString(): string };
+          surgeStakeMultiplierPpm?: { toString(): string };
+        };
       };
     };
     const burstQueryFn = at.query?.hwCalibration?.benchmarkBurstCaps;
     const rateQueryFn = at.query?.computeChannel?.minerCapacityReservationRate;
     const resQueryFn = at.query?.computeChannel?.minerCapacityReservations;
+    const stakingMinersQueryFn = at.query?.minerStaking?.miners;
+    const sponsoredStakeQueryFn = at.query?.minerStaking?.sponsoredStakeByMiner;
+    const blacklistQueryFn = at.query?.minerSlashing?.blacklist;
     if (typeof burstQueryFn !== 'function' && typeof rateQueryFn !== 'function') {
       return { burstCaps, profiles };
     }
@@ -4822,10 +4940,26 @@ async function fetchMinerCapacityProfiles(
       maxResRaw && /^\d+$/.test(maxResRaw)
         ? Math.max(1, Number(maxResRaw))
         : DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER;
+    const minSelfRawStr = at.consts?.minerStaking?.minMinerSelfStake?.toString();
+    const minMinerSelfStakeRaw =
+      minSelfRawStr && /^\d+$/.test(minSelfRawStr)
+        ? BigInt(minSelfRawStr)
+        : DEFAULT_MIN_MINER_SELF_STAKE_RAW;
+    const stakePerGflopStr = at.consts?.minerStaking?.capacityStakePerGflop?.toString();
+    const capacityStakePerGflopRaw =
+      stakePerGflopStr && /^\d+$/.test(stakePerGflopStr)
+        ? BigInt(stakePerGflopStr)
+        : DEFAULT_CAPACITY_STAKE_PER_GFLOP_RAW;
+    const surgePpmStr = at.consts?.minerStaking?.surgeStakeMultiplierPpm?.toString();
+    const surgeStakeMultiplierPpm =
+      surgePpmStr && /^\d+$/.test(surgePpmStr)
+        ? BigInt(surgePpmStr)
+        : DEFAULT_SURGE_STAKE_MULTIPLIER_PPM;
+    const bondLeaseBlocks = lease > 0n ? lease : DEFAULT_CALIBRATION_LEASE_BLOCKS;
     const unique = Array.from(new Set(miners)).slice(0, 90);
-    // Chunk into 10 miners (30 storage reads) per batch so community backup RPCs (e.g. PublicNode)
-    // never drop the WebSocket with `1013:: Internal Error` on a 270-query burst.
-    const minerBatchSize = 10;
+    // Chunk into 8 miners per batch so community backup RPCs (e.g. PublicNode)
+    // never drop the WebSocket with `1013:: Internal Error` under parallel storage bursts.
+    const minerBatchSize = 8;
     await withBoundedTimeout(
       (async () => {
         for (let offset = 0; offset < unique.length; offset += minerBatchSize) {
@@ -4833,11 +4967,21 @@ async function fetchMinerCapacityProfiles(
           await Promise.all(
             batch.map(async (miner) => {
               try {
-                const [burstOpt, rateRes, resListRes] = await Promise.all([
-                  typeof burstQueryFn === 'function' ? burstQueryFn(miner).catch(() => null) : Promise.resolve(null),
-                  typeof rateQueryFn === 'function' ? rateQueryFn(miner).catch(() => null) : Promise.resolve(null),
-                  typeof resQueryFn === 'function' ? resQueryFn(miner).catch(() => null) : Promise.resolve(null),
-                ]);
+                const [burstOpt, rateRes, resListRes, minerStakeOpt, sponsoredRes, blacklistOpt] =
+                  await Promise.all([
+                    typeof burstQueryFn === 'function' ? burstQueryFn(miner).catch(() => null) : Promise.resolve(null),
+                    typeof rateQueryFn === 'function' ? rateQueryFn(miner).catch(() => null) : Promise.resolve(null),
+                    typeof resQueryFn === 'function' ? resQueryFn(miner).catch(() => null) : Promise.resolve(null),
+                    typeof stakingMinersQueryFn === 'function'
+                      ? stakingMinersQueryFn(miner).catch(() => null)
+                      : Promise.resolve(null),
+                    typeof sponsoredStakeQueryFn === 'function'
+                      ? sponsoredStakeQueryFn(miner).catch(() => null)
+                      : Promise.resolve(null),
+                    typeof blacklistQueryFn === 'function'
+                      ? blacklistQueryFn(miner).catch(() => null)
+                      : Promise.resolve(null),
+                  ]);
 
                 let burstCap = 0n;
                 if (burstOpt?.isSome && typeof burstOpt.unwrap === 'function') {
@@ -4887,14 +5031,56 @@ async function fetchMinerCapacityProfiles(
                     )
                   : [];
 
-                if (burstCap > 0n || reservationRate > 0n || reservations.length > 0) {
-                  profiles[miner] = evaluateMinerCapacityProfile({
+                let bondHealth: MinerBondHealth | undefined;
+                if (minerStakeOpt !== null) {
+                  const isSome = minerStakeOpt.isSome === true && typeof minerStakeOpt.unwrap === 'function';
+                  const mInfo = isSome ? minerStakeOpt.unwrap!() : null;
+                  const selfStakeStr = mInfo?.selfStake?.toString();
+                  const selfStakeRaw = selfStakeStr && /^\d+$/.test(selfStakeStr) ? BigInt(selfStakeStr) : 0n;
+                  const rawActive = mInfo?.isActive;
+                  const isActive =
+                    isSome &&
+                    (rawActive === true ||
+                      (typeof rawActive === 'object' && rawActive !== null && rawActive.isTrue === true));
+                  const sponsoredStr = sponsoredRes?.toString?.();
+                  const sponsoredStakeRaw =
+                    sponsoredStr && /^\d+$/.test(sponsoredStr) ? BigInt(sponsoredStr) : 0n;
+                  const isBlacklisted = blacklistOpt?.isSome === true;
+                  bondHealth = evaluateMinerBondHealth({
+                    capGflopsPerSec: burstCap,
+                    isActive,
+                    isBlacklisted,
+                    selfStakeRaw,
+                    sponsoredStakeRaw,
+                    minMinerSelfStakeRaw,
+                    capacityStakePerGflopRaw,
+                    calibrationLeaseBlocks: bondLeaseBlocks,
+                    surgeStakeMultiplierPpm,
+                  });
+                }
+
+                if (
+                  burstCap > 0n ||
+                  reservationRate > 0n ||
+                  reservations.length > 0 ||
+                  bondHealth?.isUnderCapacityBonded === true
+                ) {
+                  const baseProfile = evaluateMinerCapacityProfile({
                     burstCap,
                     reservationRate,
                     reservations,
                     currentBlock: finalizedBlock,
                     maxReservations,
                   });
+                  profiles[miner] = {
+                    ...baseProfile,
+                    ...(bondHealth !== undefined
+                      ? {
+                          isUnderCapacityBonded: bondHealth.isUnderCapacityBonded,
+                          bondShortfallRaw: bondHealth.shortfallRaw,
+                        }
+                      : {}),
+                  };
                 }
               } catch {
                 // Skip individual miner capacity lookup failure
@@ -4903,7 +5089,7 @@ async function fetchMinerCapacityProfiles(
           );
         }
       })(),
-      12_000,
+      14_000,
       'minerCapacityProfiles'
     );
   } catch {
@@ -5499,6 +5685,8 @@ export async function spendTestnetCompute(
 
         // Fetch all candidate indexers in parallel and probe SDK `?miner=&model=0x...` compatibility
         // so indexers with broken hex model-hash filtering (e.g. returning 0 rows to SDK) never stall failovers.
+        // Guard against false positives on leased mailboxes (`X-Flop-Offer-Lease: leased`): prefer non-leased
+        // `data[1..]` samples and require 2 distinct 0-row probes when multiple offers exist before blacklisting.
         const offerResults = await Promise.all(
           indexerCandidates.map(async (candidateIndexer) => {
             const res = await fetchIndexerSessionOffers(candidateIndexer, {
@@ -5506,7 +5694,7 @@ export async function spendTestnetCompute(
             });
             let sdkFilterBroken = false;
             if (res.ok && res.offers.length > 0) {
-              const sample = res.offers.find(
+              const validSamples = res.offers.filter(
                 (row) =>
                   row?.offer &&
                   !row.offer.forward &&
@@ -5515,13 +5703,39 @@ export async function spendTestnetCompute(
                   typeof row.offer.modelHash === 'string' &&
                   row.offer.modelHash.startsWith('0x')
               );
-              if (sample) {
-                const probe = await probeIndexerSdkModelHashFilter(candidateIndexer, {
-                  miner: sample.offer.miner,
-                  modelHash: sample.offer.modelHash,
+              // Prefer unleased rows first so we never probe the exact offer we just leased on `data[0]`.
+              const probePool = [
+                ...validSamples.filter((row) => row.serverLeased !== true),
+                ...validSamples.filter((row) => row.serverLeased === true),
+              ];
+              const distinctSamples: IndexerSessionOfferRow[] = [];
+              const seenProbeKeys = new Set<string>();
+              for (const row of probePool) {
+                const key = `${row.offer.miner}:${row.offer.modelHash}`;
+                if (seenProbeKeys.has(key)) continue;
+                seenProbeKeys.add(key);
+                distinctSamples.push(row);
+                if (distinctSamples.length >= 2) break;
+              }
+              const onlyLeasedTinyPool =
+                res.leased === true && res.offers.length <= 2 && distinctSamples.every((r) => r.serverLeased === true);
+              if (distinctSamples.length > 0 && !onlyLeasedTinyPool) {
+                const firstProbe = await probeIndexerSdkModelHashFilter(candidateIndexer, {
+                  miner: distinctSamples[0].offer.miner,
+                  modelHash: distinctSamples[0].offer.modelHash,
                 });
-                if (!probe.compatible && probe.status === 200 && probe.matchedCount === 0) {
-                  sdkFilterBroken = true;
+                if (!firstProbe.compatible && firstProbe.status === 200 && firstProbe.matchedCount === 0) {
+                  if (distinctSamples.length >= 2) {
+                    const secondProbe = await probeIndexerSdkModelHashFilter(candidateIndexer, {
+                      miner: distinctSamples[1].offer.miner,
+                      modelHash: distinctSamples[1].offer.modelHash,
+                    });
+                    if (!secondProbe.compatible && secondProbe.status === 200 && secondProbe.matchedCount === 0) {
+                      sdkFilterBroken = true;
+                    }
+                  } else if (res.leased !== true) {
+                    sdkFilterBroken = true;
+                  }
                 }
               }
             }
@@ -5530,6 +5744,7 @@ export async function spendTestnetCompute(
         );
 
         const mergedOffers: IndexerSessionOfferRow[] = [];
+        const truncatedLeasedIndexers: string[] = [];
         for (const item of offerResults) {
           if (!item.res.ok) {
             indexerErrors.push(`${item.indexerUrl}: ${item.res.error ?? `HTTP ${item.res.status}`}`);
@@ -5542,59 +5757,12 @@ export async function spendTestnetCompute(
             indexerErrors.push(`${item.indexerUrl}: SDK ?model=0x filter returned 0 rows`);
             continue;
           }
+          if (item.res.leased === true && item.res.offers.length > 0 && item.res.offers.length <= 15) {
+            truncatedLeasedIndexers.push(item.indexerUrl);
+          }
           for (const row of item.res.offers) {
             mergedOffers.push({ ...row, indexerUrl: item.indexerUrl });
           }
-        }
-        const totalOffersInspected = mergedOffers.length;
-        offersInspectedCount = totalOffersInspected;
-        const excludeSetForCaps = new Set(options.excludeMiners ?? []);
-        const candidateRows = mergedOffers.filter((row) => {
-          if (
-            typeof row?.offer?.miner !== 'string' ||
-            row.offer.miner.length === 0 ||
-            row.offer.miner === identity.ss58Address ||
-            excludeSetForCaps.has(row.offer.miner) ||
-            row.offer.forward
-          ) {
-            return false;
-          }
-          try {
-            if (BigInt(row.offer.minEscrow) > maxFlopRaw) return false;
-            if (BigInt(row.offer.expiry) <= liveRefBlock + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS) {
-              return false;
-            }
-          } catch {
-            return false;
-          }
-          return true;
-        });
-        // Prioritize highest-G_n dense models (Tier 0: 32B-FP8 / 27B / 14B) first so 100% of
-        // eligible Tier 0 miners always receive on-chain capacity & reservation profiling.
-        const prioritizedCandidateRows = [...candidateRows].sort((a, b) => {
-          const modelA = String(a.model_slug ?? a.model ?? '').toLowerCase();
-          const modelB = String(b.model_slug ?? b.model ?? '').toLowerCase();
-          const tierDiff = classifyModelGnTier(modelA) - classifyModelGnTier(modelB);
-          if (tierDiff !== 0) return tierDiff;
-          return estimateModelGnFactorBps(modelB) - estimateModelGnFactorBps(modelA);
-        });
-        const candidateMinersForCaps = prioritizedCandidateRows.map((row) => row.offer.miner);
-        const [capacityData, usedOfferKeys] = await Promise.all([
-          fetchMinerCapacityProfiles(atFin, candidateMinersForCaps, finalizedBlock),
-          fetchUsedOfferNonceKeys(atBest, prioritizedCandidateRows),
-        ]);
-        const minerBurstCaps = capacityData.burstCaps;
-        const minerCapacityProfiles = capacityData.profiles;
-        const fullCapacityCount = Object.values(minerCapacityProfiles).filter((p) => p.isFull).length;
-        if (fullCapacityCount > 0) {
-          console.log(
-            `[direct-channel] Filtered ${fullCapacityCount} capacity-full miner(s) on-chain (MinerCapacityFullyReserved pre-flight guard).`
-          );
-        }
-        if (usedOfferKeys.size > 0) {
-          console.log(
-            `[direct-channel] Filtered ${usedOfferKeys.size} already-consumed offer nonce(s) on-chain before selection.`
-          );
         }
         const adaptiveEffectiveFloorRaw = options.autoEscrow
           ? (() => {
@@ -5607,23 +5775,121 @@ export async function spendTestnetCompute(
               return floor > maxFlopRaw ? maxFlopRaw : floor;
             })()
           : undefined;
-        const selected = selectDirectSessionOffer(mergedOffers, {
-          agentAddress: identity.ss58Address,
-          maxFlopRaw,
-          minExpiryBlock: liveRefBlock,
-          modelId: targetModel,
-          minerAddress: targetMiner,
-          minerUrl: targetEndpoint,
-          avoidMiners: recentMiners,
-          excludeMiners: options.excludeMiners,
-          preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
-          minerBurstCaps,
-          minerCapacityProfiles,
-          minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
-          estimatedOpenFeeRaw,
-          usedOfferKeys,
-          randomizeTies: true,
-        });
+        const excludeSetForCaps = new Set(options.excludeMiners ?? []);
+        const profileAndSelectOffers = async (offersPool: IndexerSessionOfferRow[]) => {
+          const candidateRows = offersPool.filter((row) => {
+            if (
+              typeof row?.offer?.miner !== 'string' ||
+              row.offer.miner.length === 0 ||
+              row.offer.miner === identity.ss58Address ||
+              excludeSetForCaps.has(row.offer.miner) ||
+              row.offer.forward
+            ) {
+              return false;
+            }
+            try {
+              if (BigInt(row.offer.minEscrow) > maxFlopRaw) return false;
+              if (BigInt(row.offer.expiry) <= liveRefBlock + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS) {
+                return false;
+              }
+            } catch {
+              return false;
+            }
+            return true;
+          });
+          // Prioritize highest-G_n dense models (Tier 0: 32B-FP8 / 27B / 14B) first so 100% of
+          // eligible Tier 0 miners always receive on-chain capacity, bond, and reservation profiling.
+          const prioritizedCandidateRows = [...candidateRows].sort((a, b) => {
+            const modelA = String(a.model_slug ?? a.model ?? '').toLowerCase();
+            const modelB = String(b.model_slug ?? b.model ?? '').toLowerCase();
+            const tierDiff = classifyModelGnTier(modelA) - classifyModelGnTier(modelB);
+            if (tierDiff !== 0) return tierDiff;
+            return estimateModelGnFactorBps(modelB) - estimateModelGnFactorBps(modelA);
+          });
+          const candidateMinersForCaps = prioritizedCandidateRows.map((row) => row.offer.miner);
+          const [capacityData, usedOfferKeys] = await Promise.all([
+            fetchMinerCapacityProfiles(atFin, candidateMinersForCaps, finalizedBlock),
+            fetchUsedOfferNonceKeys(atBest, prioritizedCandidateRows),
+          ]);
+          const minerBurstCaps = capacityData.burstCaps;
+          const minerCapacityProfiles = capacityData.profiles;
+          const fullCapacityCount = Object.values(minerCapacityProfiles).filter((p) => p.isFull).length;
+          if (fullCapacityCount > 0) {
+            console.log(
+              `[direct-channel] Filtered ${fullCapacityCount} capacity-full miner(s) on-chain (MinerCapacityFullyReserved pre-flight guard).`
+            );
+          }
+          const underBondedCount = Object.values(minerCapacityProfiles).filter(
+            (p) => p.isUnderCapacityBonded === true
+          ).length;
+          if (underBondedCount > 0) {
+            console.log(
+              `[direct-channel] Filtered ${underBondedCount} under-bonded/inactive/blacklisted miner(s) on-chain (#4782 MinerUnderCapacityBonded pre-flight guard).`
+            );
+          }
+          if (usedOfferKeys.size > 0) {
+            console.log(
+              `[direct-channel] Filtered ${usedOfferKeys.size} already-consumed offer nonce(s) on-chain before selection.`
+            );
+          }
+          return selectDirectSessionOffer(offersPool, {
+            agentAddress: identity.ss58Address,
+            maxFlopRaw,
+            minExpiryBlock: liveRefBlock,
+            modelId: targetModel,
+            minerAddress: targetMiner,
+            minerUrl: targetEndpoint,
+            avoidMiners: recentMiners,
+            excludeMiners: options.excludeMiners,
+            preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
+            minerBurstCaps,
+            minerCapacityProfiles,
+            minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
+            estimatedOpenFeeRaw,
+            usedOfferKeys,
+            randomizeTies: true,
+          });
+        };
+
+        let selected = await profileAndSelectOffers(mergedOffers);
+        // If leased indexers returned a truncated slice (e.g. flopdoctor.xyz returns 8 rows on ?lease=1 vs 45+ unleased)
+        // and we found no eligible offer (or only lower-tier <14B models), expand with one unleased fetch.
+        if (
+          truncatedLeasedIndexers.length > 0 &&
+          (!selected || (!targetModel && classifyModelGnTier(selected.model) > 0))
+        ) {
+          const seenKeys = new Set(
+            mergedOffers.map((r) => `${r.indexerUrl ?? ''}:${r.offer?.miner ?? ''}:${r.offer?.nonce ?? ''}`)
+          );
+          const unleasedFetches = await Promise.all(
+            truncatedLeasedIndexers.map(async (idxUrl) => ({
+              indexerUrl: idxUrl,
+              res: await fetchIndexerSessionOffers(idxUrl, {
+                minExpiryBlock: minOfferQueryBlock,
+                lease: false,
+              }),
+            }))
+          );
+          let addedCount = 0;
+          for (const item of unleasedFetches) {
+            if (!item.res.ok) continue;
+            for (const row of item.res.offers) {
+              const key = `${item.indexerUrl}:${row.offer?.miner ?? ''}:${row.offer?.nonce ?? ''}`;
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              mergedOffers.push({ ...row, indexerUrl: item.indexerUrl });
+              addedCount++;
+            }
+          }
+          if (addedCount > 0) {
+            console.log(
+              `[direct-channel] Expanded truncated leased catalog with +${addedCount} unleased offer(s) from [${truncatedLeasedIndexers.join(', ')}] to find Tier-0 high-G_n miners.`
+            );
+            selected = await profileAndSelectOffers(mergedOffers);
+          }
+        }
+        const totalOffersInspected = mergedOffers.length;
+        offersInspectedCount = totalOffersInspected;
 
         if (!selected) {
           return {
@@ -5823,8 +6089,8 @@ export async function spendTestnetCompute(
             }
           }
 
-          // Issue #3973 last-millisecond capacity re-check at best head so a race for a miner's
-          // final reservation slot never burns ~1.0 FLOP open gas on `MinerCapacityFullyReserved`.
+          // Issue #3973 + #4782 last-millisecond capacity & bond re-check at best head so a race for a miner's
+          // final reservation slot or a sudden slash deficit never burns ~1.12 FLOP open gas on-chain.
           const liveCapCheck = await fetchMinerCapacityProfiles(
             curAtBest,
             [offerIdentity.miner],
@@ -5835,6 +6101,12 @@ export async function spendTestnetCompute(
             throw new PreflightFeeAbortError(
               'MINER_CAPACITY_FULL',
               `Miner ${offerIdentity.miner} has 0 free capacity slots at best #${curBestBlock.toString()} (active=${liveProfile.activeReservations}/${liveProfile.maxReservations}, reserved=${liveProfile.reservedRateSum.toString()}/${liveProfile.burstCap.toString()} G/s, rate=${liveProfile.perChannelCap.toString()} G/s); aborted cleanly before submit (0 FLOP burned) to prevent MinerCapacityFullyReserved.`
+            );
+          }
+          if (liveProfile?.isUnderCapacityBonded) {
+            throw new PreflightFeeAbortError(
+              'MINER_UNDER_BONDED',
+              `Miner ${offerIdentity.miner} is under capacity-bonded, inactive, or blacklisted at best #${curBestBlock.toString()} (shortfall=${formatFlop(liveProfile.bondShortfallRaw ?? 0n)} FLOP); aborted cleanly before submit (0 FLOP burned) to prevent #4782 MinerUnderCapacityBonded.`
             );
           }
         }
@@ -6921,6 +7193,7 @@ export async function runAutonomousTestnetCycle(
             if (
               sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY' ||
               sRes.details?.abortCode === 'MINER_CAPACITY_FULL' ||
+              sRes.details?.abortCode === 'MINER_UNDER_BONDED' ||
               sRes.details?.abortCode === 'OFFER_EXPIRING' ||
               sRes.details?.abortCode === 'OFFER_NONCE_USED'
             ) {
@@ -6932,9 +7205,11 @@ export async function runAutonomousTestnetCycle(
                   ? 'EndpointLiveness'
                   : sRes.details?.abortCode === 'MINER_CAPACITY_FULL'
                     ? 'MinerCapacityFull'
-                    : sRes.details?.abortCode === 'OFFER_NONCE_USED'
-                      ? 'OfferNonceUsed'
-                      : 'OfferExpired';
+                    : sRes.details?.abortCode === 'MINER_UNDER_BONDED'
+                      ? 'MinerUnderBonded'
+                      : sRes.details?.abortCode === 'OFFER_NONCE_USED'
+                        ? 'OfferNonceUsed'
+                        : 'OfferExpired';
               console.log(
                 `[cycle 2/2] Pre-submit ${guardLabel} guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? sRes.details?.abortCode)}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this cycle.'}`
               );

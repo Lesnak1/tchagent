@@ -44,6 +44,8 @@ import {
   type MinerCapacityProfile,
   type ResolvedMortalEraOptions,
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
+  DEFAULT_CALIBRATION_LEASE_BLOCKS,
+  DEFAULT_CAPACITY_STAKE_PER_GFLOP_RAW,
   DEFAULT_CYCLE_BUDGET_MS,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC,
@@ -65,6 +67,7 @@ import {
   DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_USED_OFFER_NONCE_CHECKS,
   DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE,
+  DEFAULT_MIN_MINER_SELF_STAKE_RAW,
   DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS,
   DEFAULT_MULTI_TURN_ALLOWANCE_PACING_MAX_WAIT_MS,
   DEFAULT_MULTI_TURN_BUDGET_MS,
@@ -99,6 +102,8 @@ import {
   DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP,
   DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP,
   DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP,
+  DEFAULT_SLIDING_WINDOW_RECENT_PAIRS,
+  DEFAULT_SURGE_STAKE_MULTIPLIER_PPM,
   ELITE_PER_CHANNEL_CAP_GFLOPS,
   FLOP_TESTNET_BACKUP_INDEXER_URLS,
   FLOP_TESTNET_BACKUP_RPC_URLS,
@@ -124,6 +129,7 @@ import {
   buildTestnetRpcCandidates,
   claimTestnetFaucetWithPacing,
   classifyHistoricalMiners,
+  compactMultiTurnMessagesForContextWindow,
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeDynamicFeeReserveRaw,
@@ -143,6 +149,7 @@ import {
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
   evaluateHighFeeSpendGate,
+  evaluateMinerBondHealth,
   evaluateMinerCapacityProfile,
   evaluateRecoveryProfitability,
   evaluateRpcNodeFreshness,
@@ -158,6 +165,8 @@ import {
   isContextLengthTurnRejection,
   isLowPriorityPoolError,
   isMinerProfitableEscrow,
+  normalizeCrossCallTipByWeightRaw,
+  sampleRecentBlockCallTipsRaw,
   isRetirementConflictCloseError,
   isRetryableMinerCloseError,
   isRetryableMinerOpenError,
@@ -394,23 +403,27 @@ test('offer selection: enforces anti-self-deal, expiry, budget, high-G_n prefere
 test('offer-guard: backup indexer list, server minExpiry query, and beforeOpen offer expiry extraction', async () => {
   assert.equal(FLOP_TESTNET_INDEXER_URL, 'https://hayesfloptribe.com');
   assert.deepEqual(FLOP_TESTNET_BACKUP_INDEXER_URLS, [
+    'https://flopdoctor.xyz',
     'https://gpupark.xyz',
     'https://flopmesh.com',
   ]);
   assert.deepEqual(FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS, ['https://flopmesh.com']);
   assert.deepEqual(buildTestnetIndexerCandidates('https://hayesfloptribe.com/', 'testnet'), [
     'https://hayesfloptribe.com',
+    'https://flopdoctor.xyz',
     'https://gpupark.xyz',
     'https://flopmesh.com',
   ]);
   assert.deepEqual(buildTestnetIndexerCandidates('https://gpupark.xyz/', 'testnet'), [
     'https://gpupark.xyz',
     'https://hayesfloptribe.com',
+    'https://flopdoctor.xyz',
     'https://flopmesh.com',
   ]);
   assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com/', 'testnet'), [
     'https://flopmesh.com',
     'https://hayesfloptribe.com',
+    'https://flopdoctor.xyz',
     'https://gpupark.xyz',
   ]);
   assert.deepEqual(buildTestnetIndexerCandidates('https://flopmesh.com', 'devnet'), [
@@ -747,6 +760,7 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
   let scenario:
     | 'succeed_on_3'
     | 'edge_queue_busy_reuses_nonce'
+    | 'tx_503_degraded_edge_queue_busy'
     | 'cf_429'
     | 'unknown_502'
     | 'cooldown'
@@ -806,7 +820,11 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
       }
       if (url.includes('/transactions')) {
         txGets++;
-        if (scenario === 'tx_503_degraded' || (scenario === 'tx_503_recovers_to_cooldown' && txGets <= 2)) {
+        if (
+          scenario === 'tx_503_degraded' ||
+          scenario === 'tx_503_degraded_edge_queue_busy' ||
+          (scenario === 'tx_503_recovers_to_cooldown' && txGets <= 2)
+        ) {
           res.writeHead(503, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'temporary overload' }));
           return;
@@ -859,7 +877,11 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
             res.end('<html>502 Bad Gateway</html>');
             return;
           }
-          if (scenario === 'edge_queue_busy_reuses_nonce' && postedNonces.length < 3) {
+          if (
+            (scenario === 'edge_queue_busy_reuses_nonce' ||
+              scenario === 'tx_503_degraded_edge_queue_busy') &&
+            postedNonces.length < 3
+          ) {
             res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '24' });
             res.end(
               JSON.stringify({
@@ -1043,6 +1065,30 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
         }
       } finally {
         fs.rmSync(cfg7.stateFilePath, { force: true });
+      }
+
+      // 8. Persistent FLOPScan 503 STILL allows same-nonce retries on unforwarded edge queue="busy" (while capping origin retries to 1)
+      scenario = 'tx_503_degraded_edge_queue_busy';
+      txGets = 0;
+      postedNonces.length = 0;
+      const sleeps8: number[] = [];
+      const cfg8 = makeTempConfig(baseUrl);
+      try {
+        const r8 = await claimTestnetFaucetWithPacing(TEST_SEED_A, cfg8, {
+          maxAttempts: DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS,
+          sleepMs: async (ms) => {
+            sleeps8.push(ms);
+          },
+        });
+        assert.equal(r8.claimed, true);
+        assert.equal(r8.attempts, 3);
+        assert.equal(postedNonces.length, 3);
+        assert.equal(postedNonces[1], postedNonces[0]);
+        assert.equal(postedNonces[2], postedNonces[0]);
+        assert.equal(sleeps8[0], 2_500);
+        assert.equal(sleeps8.length, 3);
+      } finally {
+        fs.rmSync(cfg8.stateFilePath, { force: true });
       }
     }
   );
@@ -1786,14 +1832,14 @@ test('ambiguous settlement reconciliation: confirms settled channels after SDK R
   assert.equal(resTimedout.outcome, 'timedout');
 });
 
-test('settlement throughput tuning: 96-token fast-reply 32-turn 36m deep default, 148k context cap, 47m cycle budget, 10.5 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
+test('settlement throughput tuning: 96-token fast-reply 96-turn 80m deep default, 148k context cap, 92m cycle budget, 10.5 FLOP cap, 48-slice adaptive escrow, P_active value density, unused-nonce filter, and burst-cap ranking', () => {
   assert.equal(DEFAULT_DIRECT_SESSION_MAX_TOKENS, 96);
-  assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 32);
-  assert.equal(DEFAULT_MULTI_TURN_BUDGET_MS, 2_160_000);
-  assert.equal(DEFAULT_CYCLE_BUDGET_MS, 47 * 60_000);
+  assert.equal(DEFAULT_MULTI_TURN_MAX_TURNS, 96);
+  assert.equal(DEFAULT_MULTI_TURN_BUDGET_MS, 4_800_000);
+  assert.equal(DEFAULT_CYCLE_BUDGET_MS, 92 * 60_000);
   assert.ok(
     DEFAULT_CYCLE_BUDGET_MS - DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS >= DEFAULT_MULTI_TURN_BUDGET_MS,
-    'Cycle budget minus close timeout must preserve the full 36m deep session turn budget'
+    'Cycle budget minus close timeout must preserve the full 80m deep session turn budget'
   );
   assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 148_000);
   assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 10.5);
@@ -4610,4 +4656,209 @@ test('runtime 1014062 (#6378 scaled tip priority), sdk@0.20.0, 10,000 FLOP compo
       }
     }
   );
+});
+
+test('deep 96-turn sliding-window, #4782 capacity-bond guard, #4361 cross-call tip normalization, and elite 3600b deep-session selection', async () => {
+  // 1. Issue #4782 D-0418 exact integer bond formula (verified against live RPC #2,298,000)
+  assert.equal(DEFAULT_MIN_MINER_SELF_STAKE_RAW, 10_000n * 10n ** 18n);
+  assert.equal(DEFAULT_CAPACITY_STAKE_PER_GFLOP_RAW, 33_068_783_068n);
+  assert.equal(DEFAULT_CALIBRATION_LEASE_BLOCKS, 604_800n);
+  assert.equal(DEFAULT_SURGE_STAKE_MULTIPLIER_PPM, 1_250_000n);
+
+  const exactRequired133965 = 13_349_124_999_920_692_720_000n;
+  const slashedMiner = evaluateMinerBondHealth({
+    capGflopsPerSec: 133_965n,
+    isActive: true,
+    isBlacklisted: false,
+    selfStakeRaw: exactRequired133965 - 4_300_000_000_000_000n, // -0.0043 FLOP live slash deficit
+    sponsoredStakeRaw: 0n,
+  });
+  assert.equal(slashedMiner.requiredStakeRaw, exactRequired133965);
+  assert.equal(slashedMiner.isUnderCapacityBonded, true);
+  assert.equal(slashedMiner.shortfallRaw, 4_300_000_000_000_000n);
+
+  // Even 1 planck below requiredStake fails closed; exact equality or sponsored top-up passes
+  const onePlanckShort = evaluateMinerBondHealth({
+    capGflopsPerSec: 133_965n,
+    isActive: true,
+    selfStakeRaw: exactRequired133965 - 1n,
+  });
+  assert.equal(onePlanckShort.isUnderCapacityBonded, true);
+  assert.equal(onePlanckShort.shortfallRaw, 1n);
+
+  const exactBondedWithSponsor = evaluateMinerBondHealth({
+    capGflopsPerSec: 133_965n,
+    isActive: true,
+    selfStakeRaw: 10_000n * 10n ** 18n,
+    sponsoredStakeRaw: exactRequired133965 - 10_000n * 10n ** 18n,
+  });
+  assert.equal(exactBondedWithSponsor.isUnderCapacityBonded, false);
+  assert.equal(exactBondedWithSponsor.shortfallRaw, 0n);
+
+  const blacklistedButRich = evaluateMinerBondHealth({
+    capGflopsPerSec: 133_965n,
+    isActive: true,
+    isBlacklisted: true,
+    selfStakeRaw: 50_000n * 10n ** 18n,
+  });
+  assert.equal(blacklistedButRich.isUnderCapacityBonded, true);
+
+  const inactiveButRich = evaluateMinerBondHealth({
+    capGflopsPerSec: 133_965n,
+    isActive: false,
+    selfStakeRaw: 50_000n * 10n ** 18n,
+  });
+  assert.equal(inactiveButRich.isUnderCapacityBonded, true);
+
+  // selectDirectSessionOffer hard-skips under-bonded miners even if faster and cheaper
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const mSlashed = '5SlashedFast111111111111111111111111111111111111';
+  const mHealthy = '5HealthyBond111111111111111111111111111111111111';
+  const curBlk = 2_318_880n;
+  const bondOffers: IndexerSessionOfferRow[] = [
+    makeOffer({ miner: mSlashed, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0, expiry: (curBlk + 900n).toString() }),
+    makeOffer({ miner: mHealthy, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5, expiry: (curBlk + 900n).toString() }),
+  ];
+  const bondPick = selectDirectSessionOffer(bondOffers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10.5),
+    minExpiryBlock: curBlk,
+    minerCapacityProfiles: {
+      [mSlashed]: {
+        ...evaluateMinerCapacityProfile({ burstCap: 400_000n, reservationRate: 18_000n, currentBlock: curBlk }),
+        isUnderCapacityBonded: true,
+        bondShortfallRaw: 4_300_000_000_000_000n,
+      },
+      [mHealthy]: {
+        ...evaluateMinerCapacityProfile({ burstCap: 250_000n, reservationRate: 11_000n, currentBlock: curBlk }),
+        isUnderCapacityBonded: false,
+        bondShortfallRaw: 0n,
+      },
+    },
+  });
+  assert.equal(bondPick?.miner, mHealthy);
+
+  // 2. Prefix-preserving sliding window keeps system + warmup + 104k dossier byte-identical across 96 turns
+  assert.equal(DEFAULT_SLIDING_WINDOW_RECENT_PAIRS, 6);
+  const pinnedMsgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    { role: 'system', content: 'SYS_PROMPT' },
+    { role: 'user', content: 'WARMUP_USER' },
+    { role: 'assistant', content: 'WARMUP_ASST' },
+    { role: 'user', content: 'D'.repeat(104_000) },
+    { role: 'assistant', content: 'DOSSIER_REPLY' },
+  ];
+  let rolling = [...pinnedMsgs];
+  let compactions = 0;
+  const distinctPrompts = new Set<string>();
+  for (let t = 1; t <= 94; t++) {
+    const prompt = buildMultiTurnFollowUpPrompt('compute-channel-settlement', t, `Reply #${t} cites M01 and 148000.`);
+    distinctPrompts.add(prompt);
+    const res = compactMultiTurnMessagesForContextWindow({
+      messages: rolling,
+      nextUserPrompt: prompt,
+      maxContextChars: DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
+      pinnedPrefixCount: 5,
+      keepRecentPairs: DEFAULT_SLIDING_WINDOW_RECENT_PAIRS,
+    });
+    assert.ok(res.totalChars <= DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, `Turn ${t} exceeded context ceiling`);
+    // Exact byte-identical prefix preserved for vLLM automatic prefix caching
+    for (let i = 0; i < 5; i++) {
+      assert.equal(res.messages[i]?.content, pinnedMsgs[i].content);
+    }
+    if (res.compacted) compactions++;
+    rolling = [...res.messages, { role: 'assistant', content: `Compact structured answer #${t}: ` + 'A'.repeat(420) }];
+  }
+  assert.ok(compactions > 0, 'Sliding window must engage before turn 96 so turns 33-96 continue cleanly');
+  assert.equal(distinctPrompts.size, 94, 'All 94 follow-up prompts across a 96-turn session must be distinct');
+
+  // 3. Issue #4361 weight-normalized cross-call tip conversion (1014062 #6378 priority formula)
+  // registerSessionEvidence (refTime=1.1e9 -> n=681) paying 0.30 FLOP equals openChannel (refTime=2.332e9 -> n=321) paying ~0.636 FLOP
+  const equivOpenTip = normalizeCrossCallTipByWeightRaw({
+    otherTipRaw: flopToRaw(0.3),
+    otherRefTime: 1_100_000_000n,
+    otherBytes: 380n,
+    selfRefTime: 2_332_029_000n,
+    selfBytes: 550n,
+  });
+  assert.ok(
+    equivOpenTip > flopToRaw(0.63) && equivOpenTip < flopToRaw(0.65),
+    `Expected ~0.636 FLOP equivalent open tip, got ${equivOpenTip.toString()}`
+  );
+  // Mock RPC with 0 openChannel calls and 4 registerSessionEvidence calls triggers cross_call_normalized fallback
+  const makeMockRpc = (extrinsics: Array<{ section: string; method: string; tip: string }>) => ({
+    rpc: {
+      chain: {
+        getFinalizedHead: async () => '0xhead',
+        getHeader: async () => ({ number: { toString: () => '100' } }),
+        getBlockHash: async (b: number) => `0xh${b}`,
+        getBlock: async () => ({
+          block: {
+            extrinsics: extrinsics.map((e) => ({
+              isSigned: true,
+              method: { section: e.section, method: e.method },
+              tip: { toString: () => e.tip },
+            })),
+          },
+        }),
+      },
+    },
+  });
+  const crossRpc = makeMockRpc([
+    { section: 'computeChannel', method: 'registerSessionEvidence', tip: flopToRaw(0.25).toString() },
+    { section: 'computeChannel', method: 'registerSessionEvidence', tip: flopToRaw(0.3).toString() },
+  ]);
+  const crossSample = await sampleRecentBlockCallTipsRaw(
+    crossRpc as unknown as Parameters<typeof sampleRecentBlockCallTipsRaw>[0],
+    ['computeChannel.openChannelWithProfiledOffer'],
+    { blocksToSample: 2 }
+  );
+  assert.equal(crossSample?.source, 'cross_call_normalized');
+  assert.equal(crossSample?.sampleCount, 4);
+  assert.ok((crossSample?.p40Raw ?? 0n) > flopToRaw(0.52));
+
+  // Direct calls (>= 2) still take precedence over cross-call fallback
+  const directRpc = makeMockRpc([
+    { section: 'computeChannel', method: 'openChannelWithProfiledOffer', tip: flopToRaw(0.42).toString() },
+    { section: 'computeChannel', method: 'registerSessionEvidence', tip: flopToRaw(0.9).toString() },
+  ]);
+  const directSample = await sampleRecentBlockCallTipsRaw(
+    directRpc as unknown as Parameters<typeof sampleRecentBlockCallTipsRaw>[0],
+    ['computeChannel.openChannelWithProfiledOffer'],
+    { blocksToSample: 2 }
+  );
+  assert.equal(directSample?.source, 'direct');
+  assert.equal(directSample?.sampleCount, 2);
+  assert.equal(directSample?.medianRaw, flopToRaw(0.42));
+
+  // 4. Elite fast (>=12k G/s, >=2 slots, maxTurns>=32) 3,600-block miner gets zero shortDurationPenalty
+  const mElite3600 = '5EliteDeep36001111111111111111111111111111111111';
+  const mElite1440 = '5EliteShort1441111111111111111111111111111111111';
+  const deepOffers: IndexerSessionOfferRow[] = [
+    {
+      ...makeOffer({ miner: mElite1440, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5, expiry: (curBlk + 900n).toString() }),
+      offer: {
+        ...makeOffer({ miner: mElite1440, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5, expiry: (curBlk + 900n).toString() }).offer,
+        maxDuration: '1440',
+        maxTurns: 20,
+      },
+    },
+    {
+      ...makeOffer({ miner: mElite3600, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5, expiry: (curBlk + 900n).toString() }),
+      offer: {
+        ...makeOffer({ miner: mElite3600, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5, expiry: (curBlk + 900n).toString() }).offer,
+        maxDuration: '3600',
+        maxTurns: 64,
+      },
+    },
+  ];
+  const elitePick = selectDirectSessionOffer(deepOffers, {
+    agentAddress: agent,
+    maxFlopRaw: flopToRaw(10.5),
+    minExpiryBlock: curBlk,
+    minerCapacityProfiles: {
+      [mElite1440]: evaluateMinerCapacityProfile({ burstCap: 360_000n, reservationRate: 14_000n, currentBlock: curBlk }),
+      [mElite3600]: evaluateMinerCapacityProfile({ burstCap: 500_000n, reservationRate: 18_500n, currentBlock: curBlk }),
+    },
+  });
+  assert.equal(elitePick?.miner, mElite3600, 'Faster 18.5k G/s 3600-block deep-session miner must not be penalized behind 1440-block miner');
 });

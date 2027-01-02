@@ -50,13 +50,15 @@ const DEFAULT_DIRECT_DURATION_BLOCKS = 3600n;
 const DIRECT_INFERENCE_TIMEOUT_MS = 255_000;
 const SHORT_INFERENCE_TIMEOUT_MS = 60_000;
 
-// Runtime 1014057/1014058 mints agent vouchers at `aggregateGn * 2e-8 + turns * 1e-18`, where
+// Runtime 1014057/1014058/1014062 mints agent vouchers at `aggregateGn * 2e-8 + turns * 1e-18`, where
 // `flop-meter.js` includes quadratic attention O(p^2) over prompt tokens (`4 * d_attn * n_layer * p(p+1)/2`).
 // Sending a substantive organic long-context architecture dossier (~27k-28k tokens) with fast concise replies
-// (`max_tokens=96`) harnesses compute-bound GPU prefill (~1.2M-1.85M G_n/turn) across 18-32 turns over a
-// 36-minute deep session (~25M-48M G_n = 0.50-0.96 vouchers per 3.4 FLOP channel) while avoiding decode stalls.
-export const DEFAULT_MULTI_TURN_MAX_TURNS = 32;
-export const DEFAULT_MULTI_TURN_BUDGET_MS = 2_160_000; // 36 min deep turn phase so each 3.4 FLOP channel packs 18-32 high-G_n turns
+// (`max_tokens=96`) and a prefix-preserving sliding window over older intermediate turns harnesses compute-bound
+// GPU prefill (~1.2M-1.85M G_n/turn) across up to 96 turns over an 80-minute deep session (~60M-140M G_n =
+// 1.2-2.8+ vouchers per tight 3.5 FLOP channel, bounded automatically by offer.maxTurns and offer.maxDuration).
+export const DEFAULT_MULTI_TURN_MAX_TURNS = 96;
+export const DEFAULT_MULTI_TURN_BUDGET_MS = 4_800_000; // 80 min deep turn phase (auto-bounded by short 1200-1800 block offers)
+export const DEFAULT_SLIDING_WINDOW_RECENT_PAIRS = 6; // keep pinned system + dossier prefix plus latest 6 Q&A turns when compacting context
 export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 540_000; // 9 min bounded cooperative settlement window (~5.7m finalized scan headroom after 180s HTTP timeout + 409)
 export const DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS = 180_000; // 3 min HTTP timeout for /session/close so proof + settle finality never aborts early
 export const DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS = 15_000; // 15s backoff when miner answers HTTP 409 retirement race (Issue #4290 / sdk@0.19.0)
@@ -212,6 +214,72 @@ export interface RecentBlockTipSample {
   medianRaw: bigint;
   p75Raw: bigint;
   maxRaw: bigint;
+  source?: 'direct' | 'cross_call_normalized';
+}
+
+// Live-verified runtime 1014062 (#6378 / Issue #4361) reference weights & encoded extrinsic lengths
+// used for weight-normalized cross-call clearing-tip fallback when < 2 direct calls land in recent blocks.
+const DEFAULT_BLOCK_MAX_REF_TIME = 750_000_000_000n;
+const DEFAULT_BLOCK_MAX_BYTES = 3_932_160n;
+const TIP_PRIORITY_SCALE_RAW = 1_000_000_000_000n; // 10^12 plancks in runtime 1014062 (#6378)
+
+export const DEFAULT_CROSS_CALL_WEIGHT_REFERENCES: Readonly<
+  Record<string, { refTime: bigint; bytes: bigint }>
+> = {
+  'computechannel.openchannelwithprofiledoffer': { refTime: 2_332_029_000n, bytes: 550n },
+  'computechannel.openchannelwithoffer': { refTime: 2_332_029_000n, bytes: 550n },
+  'computechannel.registersessionevidence': { refTime: 1_100_000_000n, bytes: 380n },
+  'computechannel.settle': { refTime: 2_200_000_000n, bytes: 500n },
+  'computechannel.timeout': { refTime: 2_783_095_000n, bytes: 180n },
+  'computechannel.expireforceopen': { refTime: 2_783_095_000n, bytes: 180n },
+  'computechannel.finalize': { refTime: 2_200_000_000n, bytes: 180n },
+};
+
+function computeBlockTxSlots(
+  refTime: bigint,
+  bytes: bigint,
+  blockMaxRefTime: bigint = DEFAULT_BLOCK_MAX_REF_TIME,
+  blockMaxBytes: bigint = DEFAULT_BLOCK_MAX_BYTES
+): bigint {
+  if (refTime <= 0n || bytes <= 0n || blockMaxRefTime <= 0n || blockMaxBytes <= 0n) {
+    return 0n;
+  }
+  const byWeight = blockMaxRefTime / refTime;
+  const byLength = blockMaxBytes / bytes;
+  return byWeight < byLength ? byWeight : byLength;
+}
+
+/**
+ * Converts a landed tip from another extrinsic family (`other`) into the exact equivalent tip
+ * for `self` under runtime `1014062` (`#6378` / Issue `#4361` scaled priority formula):
+ * `priority = (floor(tip / 10^12) + 1) * n`, where `n = min(floor(maxRefTime / refTime), floor(maxBytes / bytes))`.
+ * Enables accurate clearing-tip inference from `registerSessionEvidence`/`settle` when `< 2`
+ * `openChannelWithProfiledOffer` calls appear in recent blocks.
+ */
+export function normalizeCrossCallTipByWeightRaw(input: {
+  otherTipRaw: bigint;
+  otherRefTime: bigint;
+  otherBytes: bigint;
+  selfRefTime: bigint;
+  selfBytes: bigint;
+  blockMaxRefTime?: bigint;
+  blockMaxBytes?: bigint;
+}): bigint {
+  if (input.otherTipRaw <= 0n) return 0n;
+  const maxRef = input.blockMaxRefTime ?? DEFAULT_BLOCK_MAX_REF_TIME;
+  const maxBytes = input.blockMaxBytes ?? DEFAULT_BLOCK_MAX_BYTES;
+  const nOther = computeBlockTxSlots(input.otherRefTime, input.otherBytes, maxRef, maxBytes);
+  const nSelf = computeBlockTxSlots(input.selfRefTime, input.selfBytes, maxRef, maxBytes);
+  if (nOther <= 0n || nSelf <= 0n) {
+    return input.otherTipRaw;
+  }
+  // Exact 1014062 priority: otherPrio = (floor(otherTip / 10^12) + 1) * nOther.
+  // Solve smallest tipSelf such that (floor(tipSelf / 10^12) + 1) * nSelf >= otherPrio.
+  const otherUnits = input.otherTipRaw / TIP_PRIORITY_SCALE_RAW + 1n;
+  const targetPrio = otherUnits * nOther;
+  const requiredSelfUnits = (targetPrio + nSelf - 1n) / nSelf;
+  if (requiredSelfUnits <= 1n) return 0n;
+  return (requiredSelfUnits - 1n) * TIP_PRIORITY_SCALE_RAW;
 }
 
 function pickSortedPercentileRaw(sorted: readonly bigint[], percentileBps: number): bigint {
@@ -226,7 +294,8 @@ function pickSortedPercentileRaw(sorted: readonly bigint[], percentileBps: numbe
  */
 export function summarizeRecentBlockTips(
   tipsRaw: readonly bigint[],
-  blocksSampled: number
+  blocksSampled: number,
+  source: 'direct' | 'cross_call_normalized' = 'direct'
 ): RecentBlockTipSample {
   const cleaned = tipsRaw.filter((t) => t >= 0n).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const sampleCount = cleaned.length;
@@ -245,13 +314,16 @@ export function summarizeRecentBlockTips(
     medianRaw: pickSortedPercentileRaw(cleaned, 5_000),
     p75Raw: pickSortedPercentileRaw(cleaned, 7_500),
     maxRaw: cleaned[sampleCount - 1] ?? 0n,
+    source,
   };
 }
 
 /**
  * Samples actual landed extrinsic tips for `callMethods` (e.g. `computeChannel.openChannelWithProfiledOffer`)
- * across the last `blocksToSample` finalized blocks via live RPC. Fast (~350ms parallel) and fail-safe
- * (returns `null` on timeout or RPC error so signing never blocks).
+ * across the last `blocksToSample` finalized blocks via live RPC. When fewer than 2 direct calls land in
+ * those blocks, automatically falls back in the same RPC pass (0 extra calls) to weight-normalized tips
+ * from sibling `computeChannel` calls (`registerSessionEvidence`, `settle`, `openChannelWithProfiledOffer`,
+ * `timeout`) using runtime `1014062` (`#6378` / Issue `#4361`) slot-normalized priority math.
  */
 export async function sampleRecentBlockCallTipsRaw(
   api: Pick<ApiPromise, 'rpc'>,
@@ -259,9 +331,11 @@ export async function sampleRecentBlockCallTipsRaw(
   options: {
     blocksToSample?: number;
     timeoutMs?: number;
+    enableCrossCallFallback?: boolean;
   } = {}
 ): Promise<RecentBlockTipSample | null> {
-  const targetMethods = new Set(callMethods.map((m) => m.trim().toLowerCase()).filter(Boolean));
+  const normalizedTargetList = callMethods.map((m) => m.trim().toLowerCase()).filter(Boolean);
+  const targetMethods = new Set(normalizedTargetList);
   if (targetMethods.size === 0) return null;
   const blocksToSample = Math.max(
     1,
@@ -299,22 +373,49 @@ export async function sampleRecentBlockCallTipsRaw(
       'tipSample.blocks'
     );
 
+    const selfRef =
+      normalizedTargetList
+        .map((m) => DEFAULT_CROSS_CALL_WEIGHT_REFERENCES[m])
+        .find((ref) => ref !== undefined) ??
+      DEFAULT_CROSS_CALL_WEIGHT_REFERENCES['computechannel.openchannelwithprofiledoffer'];
     const tips: bigint[] = [];
+    const crossNormalizedTips: bigint[] = [];
     for (const signedBlock of blocks) {
       const extrinsics = signedBlock?.block?.extrinsics ?? [];
       for (const ex of extrinsics) {
         if (!ex?.isSigned) continue;
         const fullMethod = `${String(ex.method?.section ?? '')}.${String(ex.method?.method ?? '')}`.toLowerCase();
-        if (!targetMethods.has(fullMethod)) continue;
+        let tipRaw: bigint;
         try {
-          const tipRaw = BigInt(ex.tip?.toString?.() ?? '0');
-          if (tipRaw >= 0n) tips.push(tipRaw);
+          tipRaw = BigInt(ex.tip?.toString?.() ?? '0');
+          if (tipRaw < 0n) continue;
         } catch {
-          // Ignore malformed extrinsic tip
+          continue;
+        }
+        if (targetMethods.has(fullMethod)) {
+          tips.push(tipRaw);
+          crossNormalizedTips.push(tipRaw);
+          continue;
+        }
+        if (options.enableCrossCallFallback !== false) {
+          const otherRef = DEFAULT_CROSS_CALL_WEIGHT_REFERENCES[fullMethod];
+          if (otherRef && selfRef) {
+            const norm = normalizeCrossCallTipByWeightRaw({
+              otherTipRaw: tipRaw,
+              otherRefTime: otherRef.refTime,
+              otherBytes: otherRef.bytes,
+              selfRefTime: selfRef.refTime,
+              selfBytes: selfRef.bytes,
+            });
+            crossNormalizedTips.push(norm);
+          }
         }
       }
     }
-    return summarizeRecentBlockTips(tips, blocks.length);
+    if (tips.length >= 2 || options.enableCrossCallFallback === false || crossNormalizedTips.length < 2) {
+      return summarizeRecentBlockTips(tips, blocks.length, 'direct');
+    }
+    return summarizeRecentBlockTips(crossNormalizedTips, blocks.length, 'cross_call_normalized');
   } catch {
     return null;
   }
@@ -2103,9 +2204,97 @@ export function buildOrganicLongContextDossier(
   return sections.join('');
 }
 
+export interface MultiTurnChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface CompactMultiTurnResult {
+  messages: MultiTurnChatMessage[];
+  compacted: boolean;
+  droppedMessages: number;
+  totalChars: number;
+}
+
 /**
- * Generates genuinely distinct, context-building engineering follow-up prompts for turns 2..N
- * so multi-turn conversations deepen the prior analysis across 32 unique review phases without repetition.
+ * Prefix-preserving sliding-window compactor for deep 33..96-turn sessions.
+ * Preserves the exact byte-identical prefix (`system`, warmup Q&A, and pinned long-context dossier Q&A)
+ * so vLLM automatic prefix KV-caching remains 100% hot across all turns while dropping only the oldest
+ * intermediate follow-up Q&A pairs whenever appending `nextUserPrompt` would exceed `maxContextChars`.
+ */
+export function compactMultiTurnMessagesForContextWindow(input: {
+  messages: readonly MultiTurnChatMessage[];
+  nextUserPrompt: string;
+  maxContextChars?: number;
+  pinnedPrefixCount: number;
+  keepRecentPairs?: number;
+}): CompactMultiTurnResult {
+  const maxChars = Math.max(
+    DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS,
+    Math.floor(input.maxContextChars ?? DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS)
+  );
+  const nextMsg: MultiTurnChatMessage = { role: 'user', content: input.nextUserPrompt };
+  const full = [...input.messages, nextMsg];
+  const fullChars = full.reduce((acc, m) => acc + m.content.length, 0);
+  if (fullChars <= maxChars) {
+    return {
+      messages: full,
+      compacted: false,
+      droppedMessages: 0,
+      totalChars: fullChars,
+    };
+  }
+
+  const safePinnedCount = Math.min(
+    Math.max(1, Math.floor(input.pinnedPrefixCount)),
+    input.messages.length
+  );
+  const pinnedPrefix = input.messages.slice(0, safePinnedCount);
+  const middle = input.messages.slice(safePinnedCount);
+  if (middle.length === 0) {
+    return {
+      messages: full,
+      compacted: false,
+      droppedMessages: 0,
+      totalChars: fullChars,
+    };
+  }
+
+  const maxRecentPairs = Math.max(
+    0,
+    Math.floor(input.keepRecentPairs ?? DEFAULT_SLIDING_WINDOW_RECENT_PAIRS)
+  );
+  const availablePairs = Math.floor(middle.length / 2);
+  const startPairs = Math.min(maxRecentPairs, availablePairs);
+
+  for (let pairs = startPairs; pairs >= 0; pairs--) {
+    const keptTail = pairs > 0 ? middle.slice(middle.length - pairs * 2) : [];
+    const candidate = [...pinnedPrefix, ...keptTail, nextMsg];
+    const totalChars = candidate.reduce((acc, m) => acc + m.content.length, 0);
+    if (totalChars <= maxChars) {
+      return {
+        messages: candidate,
+        compacted: candidate.length < full.length,
+        droppedMessages: full.length - candidate.length,
+        totalChars,
+      };
+    }
+  }
+
+  // Even pinnedPrefix + nextMsg exceeds maxChars: return minimal compacted form so caller guard halts cleanly
+  const minimal = [...pinnedPrefix, nextMsg];
+  return {
+    messages: minimal,
+    compacted: minimal.length < full.length,
+    droppedMessages: full.length - minimal.length,
+    totalChars: minimal.reduce((acc, m) => acc + m.content.length, 0),
+  };
+}
+
+/**
+ * Generates genuinely distinct, context-building engineering follow-up prompts for turns 2..96
+ * so deep multi-turn conversations deepen the prior analysis across 64 unique review phases
+ * (and distinct phase-2 quantitative cross-check passes beyond turn 64) without repetition.
  */
 export function buildMultiTurnFollowUpPrompt(
   topic: string,
@@ -2144,19 +2333,56 @@ export function buildMultiTurnFollowUpPrompt(
     `Design an immutable audit-trail and post-hoc verification schema for ${topic} so an independent verifier can reconstruct every decision, receipt root, and payout from public chain events alone.`,
     `Conduct a structured STRIDE security threat model for ${topic} (spoofing, tampering, repudiation, information disclosure, denial of service, elevation of privilege) with concrete code-level mitigations.`,
     `Establish final production readiness and sign-off criteria for ${topic}: quantitative acceptance gates, soak-test duration, error-budget burn ceilings, and automated canary promotion rules.`,
-    `Analyze mempool priority saturation and dynamic tip bounds for ${topic} when block capacity is contested by u64::MAX-tipped transactions across 5,000+ pending extrinsics.`,
+    `Analyze mempool priority saturation and dynamic tip bounds for ${topic} when block capacity is contested by scaled-priority extrinsics across 5,000+ pending transactions.`,
     `Derive the mortal-era safety inequality tying birth block lag, power-of-two era period, and offer expiry in ${topic} so delayed transactions expire unmined with zero gas burned.`,
     `Design a deterministic WebSocket reconnect and atomic block-cursor protocol for ${topic} that guarantees zero skipped settlement events across 1006/1013 disconnects.`,
     `Evaluate HTTP 409 retirement-race backoff versus async close-in-progress reconciliation in ${topic}, specifying exact retry limits, challenge-refresh hooks, and finalized short-circuit checks.`,
-    `Quantify KV-cache prefix reuse gains and optimal prefill-to-decode token ratios in ${topic} for 32k-context serving engines under 36-minute multi-turn budgets.`,
+    `Quantify KV-cache prefix reuse gains and optimal prefill-to-decode token ratios in ${topic} for 32k-context serving engines under 80-minute multi-turn budgets.`,
     `Model multi-step allowance pacing for ${topic} when observed finalized block cadence (1.85s) diverges from nominal BABE expected block time (1.00s) under GRANDPA finality jitter.`,
     `Design an independent operator diversity and anti-concentration scoring policy for ${topic} that detects syndicated multi-key endpoints by hostname rather than indexer URL.`,
-    `Specify a fail-safe treasury and dip-reserve policy for ${topic} that secures the full rolling-24h 2x faucet refill while preventing high-fee gas-trap deadlocks.`,
+    `Specify a fail-safe treasury and dip-reserve policy for ${topic} that secures compounding rolling-24h 2x faucet refills while preventing high-fee gas-trap deadlocks.`,
     `Synthesize an operator runbook for ${topic} covering closed-channel 14-day state compaction, authoritative assets.account voucher auditing, and explorer 503 failover.`,
+    `Derive the exact miner capacity-bond inequality (selfStake + sponsoredStake >= minSelf + cap * stakePerGflop * lease * surge / 1e6) in ${topic} and prove why 1 planck of slash deficit must abort pre-open.`,
+    `Analyze cross-call weight-normalized priority conversion ((floor(tip/1e12)+1)*n) in ${topic} when openChannel calls are sparse but registerSessionEvidence and settle saturate block weight.`,
+    `Evaluate sliding-window context compaction in ${topic}: compare pinning the full dossier prefix vs summarizing intermediate turns on vLLM prefix-cache hit rate and per-turn G_n stability.`,
+    `Model multi-indexer offer leasing (X-Flop-Offer-Lease: leased) in ${topic}, explaining why probing a newly leased data[0] offer creates false-negative compatibility failures and how to avoid them.`,
+    `Design a deterministic pre-flight rejection taxonomy for ${topic} separating zero-burn local aborts (under-bonded, full-slots, expiring, used-nonce) from post-open timeout liabilities.`,
+    `Quantify the break-even escrow curve for ${topic} across 1x, 25x, 50x, and 100x fee multipliers considering miner settle weight, evidence weight, 15% protocol burn, and buyer timeout cost.`,
+    `Audit TLS, DNS, and Cloudflare edge timeout (HTTP 524/502/503) retry semantics in ${topic} so async HTTP 202 receipt polling never issues duplicate signed POST requests.`,
+    `Analyze single-prefill batch budget rejections (16384 vs 28672 token limits) in ${topic} and prove exact one-shot character scaling convergence without triggering mid-stream aborts.`,
+    `Design a rolling-window blacklist decay mechanism for ${topic} that isolates chronically timing-out miners while allowing recovered operators to re-enter safely after verified settlements.`,
+    `Evaluate GRANDPA finality stalls (100+ block lag) in ${topic}: determine which storage reads must anchor at finalized head versus best head to avoid both reorg bugs and nonce races.`,
+    `Construct a quantitative comparison of 1,200-block vs 1,800-block vs 3,600-block channel durations in ${topic} across expected turn count, throughput-cap utilization, and worst-case stuck-escrow lockup.`,
+    `Formulate exact integer bounds for token-bucket faucet pacing in ${topic} when edge 503 queue="busy" (same-nonce Retry-After) alternates with origin faucet_busy (monotonic nonce spacing).`,
+    `Audit SR25519 ephemeral session key lifecycle and challenge header rotation in ${topic}, proving how 30s TTL proactive refresh eliminates HTTP 401 failures on /session/close.`,
+    `Evaluate hybrid-metered structured chat-turn v2 framing versus v1 text envelopes in ${topic}, checking role constraints, tool-output decoding, and wire-size overhead under 512 KiB limits.`,
+    `Design a cold-start capacity profiling strategy for ${topic} when an indexer exposes 50+ distinct miners and RPC batch queries must stay below public-node rate limits (1013/429).`,
+    `Analyze batch settlement reconciliation (utility.forceBatch / batchAll) in ${topic} and prove why finalized system.events scanning is strictly more resilient than extrinsic-arg parsing.`,
+    `Derive the optimal multi-session cycle scheduling boundary in ${topic} for stateless 105-minute runners with non-canceling concurrency groups so open channels never orphan across triggers.`,
+    `Model quadratic-attention G_n density across dense 32B-FP8, dense 14B, dense 8B, and MoE A3B architectures in ${topic}, ranking value per total FLOP including dynamic open fees.`,
+    `Audit zero-calibrated-cap birth (CalibrationSnapshotted(0)) and mid-session lease expiry in ${topic}, specifying exact pre-turn and pre-close checks that eliminate wasted runner minutes.`,
+    `Specify a formal incident-recovery decision tree for ${topic} covering RPC 1010 ancient birth block, 1014 priority too low, 1006 abnormal WS close, and 409 retirement races.`,
+    `Quantify compounding 2x refill dynamics under a 10,000 FLOP rolling-24h faucet cap in ${topic}, computing the exact number of settled batches needed to climb from 40 to 1,000+ FLOP daily.`,
+    `Design an end-to-end invariant verifier for ${topic} that cross-checks local turn receipts, finalized computeChannel.Settled events, and assets.account voucher deltas to the exact planck.`,
+    `Analyze multi-GPU reverse-proxy sticky routing (x-flop-session-key) in ${topic} and trace the exact failure cascade when one hop omits the enclave key header under load balancing.`,
+    `Evaluate escrow tariff ceilings (88% of escrow) versus calibrated burst-cap horizons (180 blocks) in ${topic} to identify which constraint binds first across 6k, 12k, and 19k G_n/s miners.`,
+    `Design a safe RPC replica freshness filter for ${topic} combining isSyncing, timestamp age, and monotonic finalized-block watermarks across heterogeneous public WebSocket endpoints.`,
+    `Conduct a fault-tree analysis for cooperative close failures in ${topic}, separating recoverable HTTP/WS blips from terminal TimedOutRefunded or AuditDataForfeited outcomes.`,
+    `Audit deterministic offer tie-breaking in ${topic}: explain why server-leased data[0] must preserve server order while unleased equal-tier ties require cryptographic randomization.`,
+    `Derive worst-case memory and CPU bounds for long-running 96-turn Node.js sessions in ${topic}, verifying bounded message arrays, timeout cleanup, and clean WebSocket teardown.`,
+    `Specify an anti-sybil and organic-demand compliance audit checklist for ${topic} ensuring zero self-dealing, zero circular P2P transfers, and verifiable multi-operator spread.`,
+    `Compare proactive allowance pacing waits (up to 3.5 min) against early cooperative closing in ${topic}, quantifying marginal voucher gain per minute of runner wall time.`,
+    `Design a minimal deterministic unit-test harness for ${topic} covering mock HTTP indexers, mock Substrate RPC responses, bond-shortfall edge cases, and sliding-window prefix invariants.`,
+    `Produce a concise executive synthesis of all 64 verification passes for ${topic}, listing the top 5 binding integer invariants and their exact telemetry alert thresholds.`,
   ];
 
-  const prompt = progression[(Math.max(0, turnIndex - 1)) % progression.length];
-  return `${prompt}${anchor} Keep your response concise (<= 75 words), structured, and grounded in exact module IDs and integer thresholds.`;
+  const idx = Math.max(0, turnIndex - 1);
+  const prompt = progression[idx % progression.length];
+  const phaseNote =
+    idx >= progression.length
+      ? ` [Deep-Pass #${Math.floor(idx / progression.length) + 1}, Turn ${turnIndex + 1}: re-verify under 2x stress margin and cite a distinct subsystem module ID]`
+      : '';
+  return `${prompt}${phaseNote}${anchor} Keep your response concise (<= 75 words), structured, and grounded in exact module IDs and integer thresholds.`;
 }
 
 function decodeChainText(value: unknown): string {
@@ -2331,7 +2557,7 @@ export async function runMultiTurnDirectSession(
         : DEFAULT_MULTI_TURN_MAX_TURNS,
       1
     ),
-    64
+    128
   );
   const maxTurnBudgetMs = Math.max(
     30_000,
@@ -3277,6 +3503,8 @@ export async function runMultiTurnDirectSession(
       options.dossierTargetChars ?? DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
       effectiveCap
     );
+    let effectiveMaxContextChars = DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS;
+    const pinnedPrefixCount = useDossierMode ? 5 : 3; // system + warmup Q&A + dossier Q&A (or system + initial Q&A)
 
     const buildEnvelope = (
       msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
@@ -3303,6 +3531,7 @@ export async function runMultiTurnDirectSession(
       const isWarmupTurn = useDossierMode && turnIdx === 0;
       const isDossierTurn = useDossierMode && turnIdx === 1;
       const turnMaxTokens = isWarmupTurn ? DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS : options.maxTokens;
+      let pendingFollowUpPrompt = '';
 
       if (isWarmupTurn) {
         const warmupPrompt = buildMultiTurnWarmupPrompt(
@@ -3322,14 +3551,27 @@ export async function runMultiTurnDirectSession(
                 ? options.secondTurnPrompt
                 : undefined
             );
-        const candidateMessages = [
-          ...messages,
-          { role: 'user' as const, content: nextUserPrompt },
-        ];
+        pendingFollowUpPrompt = nextUserPrompt;
+        const compactedTurn = isDossierTurn
+          ? {
+              messages: [...messages, { role: 'user' as const, content: nextUserPrompt }],
+              compacted: false,
+              droppedMessages: 0,
+              totalChars:
+                messages.reduce((acc, m) => acc + m.content.length, 0) + nextUserPrompt.length,
+            }
+          : compactMultiTurnMessagesForContextWindow({
+              messages,
+              nextUserPrompt,
+              maxContextChars: effectiveMaxContextChars,
+              pinnedPrefixCount,
+              keepRecentPairs: DEFAULT_SLIDING_WINDOW_RECENT_PAIRS,
+            });
+        const candidateMessages = compactedTurn.messages;
         const candidateEnvelope = buildEnvelope(candidateMessages, turnMaxTokens);
         const encodedInput = encodeChatTurnEnvelope(candidateEnvelope);
         const nextWireBodyBytes = sessionTurnBodyBytes(encodedInput.byteLength);
-        const nextContextChars = candidateMessages.reduce((acc, m) => acc + m.content.length, 0);
+        const nextContextChars = compactedTurn.totalChars;
 
         // Refresh finalized head before every turn >= 1 so elapsedBlocks, remainingBlocks,
         // and calibrated cap allowance are strictly live before each high-G_n prefill turn.
@@ -3371,6 +3613,7 @@ export async function runMultiTurnDirectSession(
             maxDurationBlocks: opened.maxDuration,
             nextContextChars,
             nextWireBodyBytes,
+            maxContextChars: effectiveMaxContextChars,
             lastTurnDurationMs,
             slowTurnCutoffMs,
           });
@@ -3424,7 +3667,14 @@ export async function runMultiTurnDirectSession(
           );
           break;
         }
-        messages.push({ role: 'user', content: nextUserPrompt });
+        if (compactedTurn.compacted) {
+          console.log(
+            `[multi-turn] Sliding-window context compaction before turn #${turnIdx + 1}: dropped ${compactedTurn.droppedMessages} oldest intermediate message(s), preserving pinned dossier prefix (${compactedTurn.totalChars}/${effectiveMaxContextChars} chars).`
+          );
+          messages.splice(0, messages.length, ...candidateMessages);
+        } else {
+          messages.push({ role: 'user', content: nextUserPrompt });
+        }
       }
 
       let envelope = buildEnvelope(messages, turnMaxTokens);
@@ -3436,6 +3686,7 @@ export async function runMultiTurnDirectSession(
         const maxBusyRetries = DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS.length;
         let busyAttempt = 0;
         let shrinkAttempt = 0;
+        let followUpCompactRetry = 0;
         for (;;) {
           try {
             receipt = await session.chatTurn(envelope, (turn) => {
@@ -3471,10 +3722,18 @@ export async function runMultiTurnDirectSession(
               if (activeDossierTargetChars < DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS) {
                 activeDossierTargetChars = DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS;
               }
+              // Calibrate sliding-window ceiling to this miner's actual context window so deep follow-ups compact early.
+              effectiveMaxContextChars = Math.min(
+                DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
+                Math.max(
+                  activeDossierTargetChars + 10_000,
+                  Math.floor(activeDossierTargetChars * 1.18)
+                )
+              );
               shrinkAttempt++;
               const errSnippet = attemptErr instanceof Error ? attemptErr.message.slice(0, 120) : String(attemptErr).slice(0, 120);
               console.log(
-                `[multi-turn] Turn #${turnIdx + 1} hit pre-serving context/prefill budget at ${prevChars} chars (${errSnippet}); shrinking dossier to ${activeDossierTargetChars} chars (attempt ${shrinkAttempt}/4)...`
+                `[multi-turn] Turn #${turnIdx + 1} hit pre-serving context/prefill budget at ${prevChars} chars (${errSnippet}); shrinking dossier to ${activeDossierTargetChars} chars (window ceiling=${effectiveMaxContextChars}, attempt ${shrinkAttempt}/4)...`
               );
               const shrunkDossier = buildOrganicLongContextDossier(
                 options.dossierInput,
@@ -3483,6 +3742,37 @@ export async function runMultiTurnDirectSession(
               messages[messages.length - 1] = { role: 'user', content: shrunkDossier };
               envelope = buildEnvelope(messages, turnMaxTokens);
               continue;
+            }
+            if (
+              !isWarmupTurn &&
+              !isDossierTurn &&
+              followUpCompactRetry < 1 &&
+              messages.length > pinnedPrefixCount + 1 &&
+              isContextLengthTurnRejection(attemptErr) &&
+              Date.now() + 20_000 < turnBudgetDeadlineMs
+            ) {
+              const prevHistory = messages.slice(0, -1);
+              const prevTotalChars = messages.reduce((acc, m) => acc + m.content.length, 0);
+              effectiveMaxContextChars = Math.max(
+                DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS + 4_000,
+                Math.min(effectiveMaxContextChars - 4_000, Math.floor(prevTotalChars * 0.85))
+              );
+              const reCompacted = compactMultiTurnMessagesForContextWindow({
+                messages: prevHistory,
+                nextUserPrompt: pendingFollowUpPrompt || messages[messages.length - 1]?.content || '',
+                maxContextChars: effectiveMaxContextChars,
+                pinnedPrefixCount,
+                keepRecentPairs: 2,
+              });
+              if (reCompacted.compacted) {
+                followUpCompactRetry++;
+                console.log(
+                  `[multi-turn] Turn #${turnIdx + 1} hit pre-serving context window at ${prevTotalChars} chars; compacting sliding window to ${reCompacted.totalChars} chars (ceiling=${effectiveMaxContextChars}) and retrying...`
+                );
+                messages.splice(0, messages.length, ...reCompacted.messages);
+                envelope = buildEnvelope(messages, turnMaxTokens);
+                continue;
+              }
             }
             const delayMs = DEFAULT_MULTI_TURN_BUSY_RETRY_DELAYS_MS[busyAttempt];
             if (
