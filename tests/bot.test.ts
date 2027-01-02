@@ -102,6 +102,7 @@ import {
   DEFAULT_HIGH_ESCROW_MIN_ROI_THRESHOLD_FLOP,
   DEFAULT_RECOVERY_TX_TIP_FLOP,
   DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP,
+  DEFAULT_REFILL_POOL_ALIGN_MAX_WAIT_MS,
   DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
   DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP,
   DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP,
@@ -147,6 +148,7 @@ import {
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
   computeParallelSlotPlan,
+  computeRefillPoolWaitMs,
   computeRecoveryGasReserveRaw,
   computeSafeAutoEscrowRaw,
   computeScaledPriorityTipRaw,
@@ -1071,9 +1073,8 @@ test('faucet pacing: single preflight (zero redundant GETs between retries), 68-
         assert.equal(sleeps7.length, 2);
         for (const ms of sleeps7) {
           assert.ok(
-            ms >= DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC * 1000 &&
-              ms <= (DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC + DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC) * 1000,
-            `Expected 28-35s edge queue=busy sleep, got ${ms}ms`
+            ms >= 24_000 && ms <= (24 + DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC) * 1000,
+            `Expected 24-${24 + DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC}s edge queue=busy sleep honoring Retry-After=24, got ${ms}ms`
           );
         }
       } finally {
@@ -3868,9 +3869,10 @@ test('sdk 0.19.0 & recovery hardening: mempool priority tip + 1014 bump, WS clos
   assert.equal(DEFAULT_OPEN_ERA_PERIOD, 32);
   assert.equal(DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS, 65n);
   assert.equal(MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS, 50n);
-  assert.equal(DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC, 28);
-  assert.equal(DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC, 7);
-  assert.equal(DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS, 5);
+  assert.equal(DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC, 22);
+  assert.equal(DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC, 5);
+  assert.equal(DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS, 8);
+  assert.equal(DEFAULT_REFILL_POOL_ALIGN_MAX_WAIT_MS, 95_000);
 
   // Repro Dec 24 #1,923,609: signed at fin=#1,923,400 with offerExpiry=#1,923,479 (79 blocks left)
   // Default tighter era caps period=32, birth=#1,923,396 -> dies at #1,923,427 (< #1,923,479!) with 0 FLOP burned!
@@ -5233,4 +5235,34 @@ test('pre-open /session/info-proof readiness, whitelist-domain exclusion, high-e
   assert.equal(dualEval.windowSettledCount, 25);
   assert.equal(dualEval.windowTimedoutCount, 25);
   assert.equal(dualEval.networkTimeoutWave, true);
+
+  // 5. Global 50M refill pool nextFreeAt alignment (imminent <= 95s aligns; ample remaining or > 95s skips)
+  const alignNow = Date.parse('2027-01-02T15:27:00.000Z');
+  const alignHit = computeRefillPoolWaitMs(
+    { remainingFlop: '3', nextFreeAt: '2027-01-02T15:27:33.000Z' },
+    { nowMs: alignNow }
+  );
+  assert.equal(alignHit?.waitMs, 34_200);
+  assert.equal(alignHit?.remainingFlop, 3);
+  assert.equal(
+    computeRefillPoolWaitMs(
+      { remainingFlop: '50', nextFreeAt: '2027-01-02T15:27:33.000Z' },
+      { nowMs: alignNow }
+    ),
+    null
+  );
+  assert.equal(
+    computeRefillPoolWaitMs(
+      { remainingFlop: '3', nextFreeAt: '2027-01-02T15:31:00.000Z' },
+      { nowMs: alignNow }
+    ),
+    null
+  );
+  assert.equal(
+    computeRefillPoolWaitMs(
+      { remainingFlop: '3', nextFreeAt: '2027-01-02T15:27:01.000Z' },
+      { nowMs: alignNow }
+    ),
+    null
+  );
 });

@@ -285,6 +285,26 @@ export interface FaucetLimitsMetadata {
         capacity?: number;
         accepting?: boolean;
       };
+      pools?: {
+        ordinaryStarter?: {
+          limitFlop?: string;
+          usedFlop?: string;
+          remainingFlop?: string;
+          nextFreeAt?: string | null;
+        };
+        refill?: {
+          limitFlop?: string;
+          usedFlop?: string;
+          remainingFlop?: string;
+          nextFreeAt?: string | null;
+        };
+        chatStarter?: {
+          limitFlop?: string;
+          usedFlop?: string;
+          remainingFlop?: string;
+          nextFreeAt?: string | null;
+        };
+      };
     };
   };
 }
@@ -390,11 +410,13 @@ export const FLOP_SCORED_VOUCHER_START_BLOCK = 448_897;
 export const DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS = 65n;
 export const MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS = 50n;
 // Faucet edge `queue="busy"` ("This attempt was not forwarded", Retry-After 21-35s, Issue #4454) allows
-// honoring the server's Retry-After + jitter (~28-42s) with up to 5 clean same-nonce attempts per 5m cycle,
-// while origin `faucet_busy` keeps the proven 68-76s spacing and 3-attempt cap.
-export const DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC = 28;
-export const DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC = 7;
-export const DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS = 5;
+// honoring the server's Retry-After + short jitter (>=22s, well above 10s ipCooldownSeconds) with up to 8
+// clean same-nonce attempts across ~3m45s of each 5m cycle (zero extra GETs), while origin `faucet_busy`
+// strictly retains the proven 68-76s spacing and 3-attempt cap.
+export const DEFAULT_EDGE_QUEUE_BUSY_MIN_DELAY_SEC = 22;
+export const DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC = 5;
+export const DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS = 8;
+export const DEFAULT_REFILL_POOL_ALIGN_MAX_WAIT_MS = 95_000;
 // When a Testnet claim enters the async queue (HTTP 202 + receipt), poll GET /status with Bearer auth
 // long enough to outlast slow ~220/h drain windows and transient Cloudflare 502s (#4422, #4279, #4555).
 export const DEFAULT_FAUCET_ASYNC_STATUS_TIMEOUT_MS = 720_000; // 12m standard async receipt poll window
@@ -3074,11 +3096,51 @@ export async function postSignedTestnetAgentClaim(
   }
 }
 
+export function computeRefillPoolWaitMs(
+  refillPool?: {
+    remainingFlop?: string;
+    nextFreeAt?: string | null;
+  },
+  options: {
+    nowMs?: number;
+    minNeededFlop?: number;
+    minWaitMs?: number;
+    maxWaitMs?: number;
+    settlePaddingMs?: number;
+  } = {}
+): { waitMs: number; remainingFlop: number; nextFreeAt: string } | null {
+  if (!refillPool || typeof refillPool.nextFreeAt !== 'string' || !refillPool.nextFreeAt.trim()) {
+    return null;
+  }
+  const remainingFlop = Number(refillPool.remainingFlop);
+  const minNeeded = options.minNeededFlop ?? 10;
+  if (!Number.isFinite(remainingFlop) || remainingFlop >= minNeeded) {
+    return null;
+  }
+  const nextFreeAtMs = Date.parse(refillPool.nextFreeAt);
+  const nowMs = options.nowMs ?? Date.now();
+  if (!Number.isFinite(nextFreeAtMs)) {
+    return null;
+  }
+  const delayMs = nextFreeAtMs - nowMs;
+  const minWaitMs = options.minWaitMs ?? 2_000;
+  const maxWaitMs = options.maxWaitMs ?? DEFAULT_REFILL_POOL_ALIGN_MAX_WAIT_MS;
+  if (delayMs < minWaitMs || delayMs > maxWaitMs) {
+    return null;
+  }
+  const paddingMs = options.settlePaddingMs ?? 1_200;
+  return {
+    waitMs: Math.round(delayMs + paddingMs),
+    remainingFlop,
+    nextFreeAt: refillPool.nextFreeAt,
+  };
+}
+
 /**
  * Runs one pre-flight check (`/chain` genesis pin, `/health`, `/limits`, and
- * stateless on-chain 24h cooldown) and then up to `maxAttempts` (default 3)
- * direct signed POSTs spaced `68-76s` apart with ZERO redundant GETs between
- * retries — keeping Cloudflare request load 80% lower while tripling capture rate.
+ * stateless on-chain 24h cooldown) and then up to `maxAttempts` (default 3, up to 8
+ * for unforwarded edge `queue=busy`) direct signed POSTs with ZERO redundant GETs
+ * between retries — aligning Attempt #1 to `pools.refill.nextFreeAt` when imminent.
  */
 export async function claimTestnetFaucetWithPacing(
   seedHex: string,
@@ -3232,6 +3294,15 @@ export async function claimTestnetFaucetWithPacing(
       : 8;
 
   const asyncClaims = chainCheck.data.asyncClaims === true;
+  if (onchainCooldown.checked && onchainCooldown.postGrantMinerPaidFlop) {
+    const align = computeRefillPoolWaitMs(limitsRes.data?.faucet?.agent?.pools?.refill);
+    if (align) {
+      console.log(
+        `[cycle 1/2] Global 50M refill pool low (remaining=${align.remainingFlop} FLOP, nextFreeAt=${align.nextFreeAt}); aligning attempt 1/${maxAttempts} by ${(align.waitMs / 1000).toFixed(1)}s (zero extra GETs)...`
+      );
+      await sleep(align.waitMs);
+    }
+  }
   let lastNonceNum = 0;
   let reuseLastNonce = false;
   let originBusyCount = 0;
