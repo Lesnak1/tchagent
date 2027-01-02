@@ -4861,4 +4861,23 @@ test('deep 96-turn sliding-window, #4782 capacity-bond guard, #4361 cross-call t
     },
   });
   assert.equal(elitePick?.miner, mElite3600, 'Faster 18.5k G/s 3600-block deep-session miner must not be penalized behind 1440-block miner');
+
+  // 5. Mixed-case model_slug from indexers like flopdoctor.xyz ("Qwen/Qwen3-32B-FP8", "Qwen/Qwen3-14B")
+  //    must canonicalize to lowercase OpenRouter slug matching miner /session/info requestedSlug.
+  const mixedCasePick = selectDirectSessionOffer(
+    [
+      makeOffer({
+        miner: mHealthy,
+        model: 'Qwen/Qwen3-32B-FP8',
+        minEscrowFlop: 5.8,
+        expiry: (curBlk + 900n).toString(),
+      }),
+    ],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10.5),
+      minExpiryBlock: curBlk,
+    }
+  );
+  assert.equal(mixedCasePick?.model, 'qwen/qwen3-32b-fp8');
 });

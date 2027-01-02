@@ -1304,7 +1304,10 @@ export function selectDirectSessionOffer(
           : typeof row.model === 'string' && row.model.trim().length > 0
             ? row.model.trim()
             : '';
-      const modelSlug = rawModel;
+      // Canonicalize OpenRouter model slug to lowercase: indexers like flopdoctor.xyz advertise
+      // mixed-case (`Qwen/Qwen3-14B`, `Qwen/Qwen3-32B-FP8`) while miners' `/session/info` and
+      // `@flop-labs/sdk` strictly use lowercase `requestedSlug` (`qwen/qwen3-14b`).
+      const modelSlug = rawModel.toLowerCase();
       if (!modelSlug) continue;
 
       const minEscrowRaw = BigInt(offer.minEscrow);

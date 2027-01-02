@@ -3393,19 +3393,42 @@ export async function runMultiTurnDirectSession(
     ) {
       throw new Error('miner /session/info enclave key or miner mismatch');
     }
-    if (
-      !advertised ||
-      !info.isReady ||
-      advertised.requestedSlug !== options.model ||
-      advertised.registryModel !== identity.registryModel ||
-      advertised.registryVersion !== identity.registryVersion ||
-      !u8aEq(advertised.modelHash, identity.modelHash) ||
-      !u8aEq(advertised.measuredRoot, identity.measuredRoot) ||
-      !u8aEq(advertised.decodePolicyHash, identity.decodePolicyHash) ||
-      advertised.precision !== identity.precision
-    ) {
-      throw new Error('miner /session/info model identity mismatch or not ready');
+    const canonicalExpectedModel = options.model.trim().toLowerCase();
+    const mismatchReasons: string[] = [];
+    if (!advertised) {
+      mismatchReasons.push('missing_modelIdentity');
+    } else {
+      if (!info.isReady) mismatchReasons.push('isReady=false');
+      if (advertised.requestedSlug.trim().toLowerCase() !== canonicalExpectedModel) {
+        mismatchReasons.push(
+          `requestedSlug(${advertised.requestedSlug}!=${canonicalExpectedModel})`
+        );
+      }
+      if (advertised.registryModel !== identity.registryModel) {
+        mismatchReasons.push(
+          `registryModel(${advertised.registryModel}!=${identity.registryModel})`
+        );
+      }
+      if (advertised.registryVersion !== identity.registryVersion) {
+        mismatchReasons.push(
+          `registryVersion(${advertised.registryVersion}!=${identity.registryVersion})`
+        );
+      }
+      if (!u8aEq(advertised.modelHash, identity.modelHash)) mismatchReasons.push('modelHash');
+      if (!u8aEq(advertised.measuredRoot, identity.measuredRoot)) mismatchReasons.push('measuredRoot');
+      if (!u8aEq(advertised.decodePolicyHash, identity.decodePolicyHash)) {
+        mismatchReasons.push('decodePolicyHash');
+      }
+      if (advertised.precision !== identity.precision) {
+        mismatchReasons.push(`precision(${advertised.precision}!=${identity.precision})`);
+      }
     }
+    if (mismatchReasons.length > 0) {
+      throw new Error(
+        `miner /session/info model identity mismatch or not ready (${mismatchReasons.join(', ')})`
+      );
+    }
+    const canonicalEnvelopeModel = advertised!.requestedSlug || canonicalExpectedModel;
 
     const initialRemainingBlocks = opened.openedAt + opened.maxDuration - openedFinBlock;
     const transport = new HttpSessionTransport(endpoint, 60_000, {
@@ -3514,14 +3537,14 @@ export async function runMultiTurnDirectSession(
         assertStructuredMessages(msgs);
         return {
           version: STRUCTURED_CHAT_TURN_VERSION as 'flop.chat-turn.v2',
-          model: options.model,
+          model: canonicalEnvelopeModel,
           messages: msgs,
           max_tokens: turnMaxTokens,
         };
       }
       return {
         version: 'flop.chat-turn.v1' as const,
-        model: options.model,
+        model: canonicalEnvelopeModel,
         messages: msgs,
         max_tokens: turnMaxTokens,
       };
