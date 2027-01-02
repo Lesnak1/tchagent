@@ -31,6 +31,7 @@ const {
   fetchMinerSessionInfo,
   forceSettlePayable,
   modelPrecisionCode,
+  newSessionOfferFeeProfile,
   notifyMinerClose,
   notifyMinerOpen,
   offerOpenCall,
@@ -39,10 +40,12 @@ const {
   resolveChannelPricePerGn,
   runtimePinsChannelPrice,
   sameSessionAccount,
+  sessionOfferMessage,
   sessionTurnBodyBytes,
   signOfferAcceptance,
   signSessionRequest,
   u8aEq,
+  verify: verifySessionSignature,
 } = computeChannel;
 
 const PRECISIONS = ['FP32', 'FP16', 'BF16', 'INT8', 'INT4', 'Mixed'] as const;
@@ -95,7 +98,7 @@ export const DEFAULT_OPEN_TX_MAX_TIP_FLOP = 0.12; // hard ceiling on legacy <=10
 // ~p40*1.10 during congestion, strictly bounded by economic ceilings).
 export const SCALED_TIP_PRIORITY_MIN_SPEC_VERSION = 1_014_062;
 export const DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP = 0.35; // fallback on >=1014062 when live block sample is unavailable/sparse
-export const DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP = 0.75; // hard ceiling on >=1014062 dynamic open priority tip
+export const DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP = 1.0; // hard ceiling on >=1014062 dynamic open priority tip (still bounded <=25% of escrow)
 export const DEFAULT_SCALED_OPEN_TIP_PERCENTILE_BPS = 4_000; // target p40 of recent landed offer-open tips
 export const DEFAULT_SCALED_OPEN_TIP_MARGIN_BPS = 11_000n; // +10% above p40 to win block-1 inclusion without chasing whale outliers
 export const DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS = 2_500n; // cap open tip <= 25% of session escrow when escrow is known
@@ -2490,6 +2493,8 @@ export interface MultiTurnDirectSessionOptions {
   slowTurnCutoffMs?: number;
   /** Optional pre-sampled open priority tip (raw plancks) already reserved in preflight solvency checks. */
   preferredOpenTipRaw?: bigint;
+  /** Invoked right after `openChannelWithOffer` succeeds on-chain (before turns) so parallel slots can release the shared signing mutex cleanly. */
+  onChannelOpened?: (info: { channelIdHex: string; miner: string }) => void;
   beforeOpen?: (...call: Parameters<NonNullable<Parameters<typeof computeChannel.runDirectSession>[0]['beforeOpen']>>) => Promise<void>;
   onTurnVerified?: (info: {
     turnIndex: number;
@@ -2534,6 +2539,128 @@ export interface MultiTurnDirectSessionResult {
  *    `computeChannel.settle` and miner `utility.forceBatch` extrinsics (fixing SDK 0.17.2's
  *    `call.args[5].isSome` TypeError crash on batched settlements).
  */
+/**
+ * Requests a fresh signed spot offer directly from a miner's `POST /session/offer` endpoint
+ * and cryptographically verifies its signature, fee profile, expiry, model/precision, escrow cap,
+ * and unused nonce against finalized chain state — matching `@flop-labs/sdk`'s `verifiedDirectOffers`.
+ * Acts as a zero-lag fallback when offer indexers are stale or a leased offer disappears before open.
+ */
+export async function fetchDirectMinerSignedOffer(input: {
+  api: ApiPromise;
+  endpoint: string;
+  miner: string;
+  modelHash: Uint8Array;
+  precision: number;
+  maxFlop: bigint;
+  headers?: Record<string, string>;
+  fetchImpl?: typeof fetch;
+}): Promise<Awaited<ReturnType<typeof listDirectSessionOffers>>['offers'][number] | null> {
+  const fetchFn = input.fetchImpl ?? fetch;
+  const base = input.endpoint.replace(/\/+$/, '');
+  try {
+    await ready();
+    const res = await fetchFn(`${base}/session/offer`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...(input.headers ?? {}),
+      },
+      body: '{}',
+      redirect: 'error',
+      credentials: 'omit',
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const rawText = await res.text();
+    if (!rawText || rawText.length > 32_768) return null;
+    const row = JSON.parse(rawText) as {
+      offer?: Record<string, unknown>;
+      minerSignature?: string;
+      miner_signature?: string;
+    };
+    const rawOffer = row?.offer;
+    const sigHex =
+      typeof row?.minerSignature === 'string'
+        ? row.minerSignature
+        : typeof row?.miner_signature === 'string'
+          ? row.miner_signature
+          : '';
+    if (!rawOffer || !sigHex || !sigHex.startsWith('0x') || rawOffer.forward) {
+      return null;
+    }
+
+    const head = await input.api.rpc.chain.getFinalizedHead();
+    const [at, header] = await Promise.all([
+      input.api.at(head),
+      input.api.rpc.chain.getHeader(head),
+    ]);
+    const block = BigInt(header.number.toString());
+    const feeProfile = await newSessionOfferFeeProfile(at);
+    const maxSettlementTurns = Number(
+      at.consts.computeChannel.maxSettlementTurns.toString()
+    );
+    const genesis = input.api.genesisHash.toU8a();
+    const minerKey = decodeAddress(input.miner);
+
+    const parsedOffer = {
+      ...(rawOffer.feeProfile !== undefined
+        ? { feeProfile: Number(rawOffer.feeProfile) as 1 }
+        : rawOffer.fee_profile !== undefined
+          ? { feeProfile: Number(rawOffer.fee_profile) as 1 }
+          : {}),
+      miner: String(rawOffer.miner ?? ''),
+      modelHash: hexToU8a(String(rawOffer.modelHash ?? rawOffer.model_hash ?? '')),
+      precision:
+        typeof rawOffer.precision === 'number'
+          ? rawOffer.precision
+          : modelPrecisionCode(String(rawOffer.precision ?? '')),
+      enclaveKey: hexToU8a(String(rawOffer.enclaveKey ?? rawOffer.enclave_key ?? '')),
+      minEscrow: BigInt(String(rawOffer.minEscrow ?? rawOffer.min_escrow ?? '0')),
+      maxTurns: Number(rawOffer.maxTurns ?? rawOffer.max_turns ?? 0),
+      maxDuration: BigInt(String(rawOffer.maxDuration ?? rawOffer.max_duration ?? '0')),
+      reattestEvery: Number(rawOffer.reattestEvery ?? rawOffer.reattest_every ?? 0),
+      capacityHint: Number(rawOffer.capacityHint ?? rawOffer.capacity_hint ?? 1),
+      expiry: BigInt(String(rawOffer.expiry ?? '0')),
+      nonce: BigInt(String(rawOffer.nonce ?? '0')),
+    };
+    const minerSignature = hexToU8a(sigHex);
+
+    if (
+      parsedOffer.feeProfile !== feeProfile ||
+      !sameSessionAccount(parsedOffer.miner, input.miner) ||
+      parsedOffer.expiry <= block + 20n ||
+      parsedOffer.maxTurns < 1 ||
+      parsedOffer.maxTurns > maxSettlementTurns ||
+      parsedOffer.maxDuration <= 0n ||
+      parsedOffer.minEscrow > input.maxFlop ||
+      !u8aEq(parsedOffer.modelHash, input.modelHash) ||
+      parsedOffer.precision !== input.precision ||
+      !verifySessionSignature(
+        minerKey,
+        sessionOfferMessage(genesis, parsedOffer),
+        minerSignature
+      )
+    ) {
+      return null;
+    }
+
+    const used = (await at.query.computeChannel.usedOfferNonces(
+      input.miner,
+      parsedOffer.nonce
+    )) as unknown as { isSome?: boolean };
+    if (used?.isSome !== false) {
+      return null;
+    }
+    return { offer: parsedOffer, minerSignature };
+  } catch {
+    return null;
+  }
+}
+
 export async function runMultiTurnDirectSession(
   options: MultiTurnDirectSessionOptions
 ): Promise<MultiTurnDirectSessionResult> {
@@ -2808,7 +2935,12 @@ export async function runMultiTurnDirectSession(
     precision: identity.precision,
     maxFlop: options.maxFlop,
     indexerUrl: options.indexerUrl,
-  });
+  }).catch(() => ({
+    indexerUrl: options.indexerUrl,
+    finalizedHash: '',
+    finalizedBlock: initial.block,
+    offers: [] as Awaited<ReturnType<typeof listDirectSessionOffers>>['offers'],
+  }));
   const matchingSignedOffers = listing.offers
     .filter(
       ({ offer }) =>
@@ -2822,6 +2954,36 @@ export async function runMultiTurnDirectSession(
     .sort((a, b) =>
       a.offer.expiry > b.offer.expiry ? -1 : a.offer.expiry < b.offer.expiry ? 1 : 0
     );
+  // Direct quote fallback (`POST ${endpoint}/session/offer`): recovers cleanly when an indexer
+  // lags behind the miner or its leased offer disappeared, and upgrades short-fuse offers (< 150b).
+  const bestIndexerExpiry = matchingSignedOffers[0]?.offer.expiry ?? 0n;
+  if (
+    matchingSignedOffers.length === 0 ||
+    bestIndexerExpiry < initial.block + 150n
+  ) {
+    const directQuote = await fetchDirectMinerSignedOffer({
+      api,
+      endpoint,
+      miner: options.miner,
+      modelHash: identity.modelHash,
+      precision: identity.precision,
+      maxFlop: options.maxFlop,
+      headers: options.headers,
+    });
+    if (
+      directQuote &&
+      (options.maxDurationSeconds === undefined || directQuote.offer.maxDuration >= maxDuration) &&
+      !matchingSignedOffers.some((m) => m.offer.nonce === directQuote.offer.nonce)
+    ) {
+      console.log(
+        `[multi-turn] Obtained verified direct signed offer from ${endpoint}/session/offer (nonce=${directQuote.offer.nonce.toString()}, expiry=#${directQuote.offer.expiry.toString()}, maxTurns=${directQuote.offer.maxTurns}).`
+      );
+      matchingSignedOffers.push(directQuote);
+      matchingSignedOffers.sort((a, b) =>
+        a.offer.expiry > b.offer.expiry ? -1 : a.offer.expiry < b.offer.expiry ? 1 : 0
+      );
+    }
+  }
   const signed = matchingSignedOffers[0];
   if (!signed) {
     throw new Error(
@@ -2884,6 +3046,7 @@ export async function runMultiTurnDirectSession(
   }
 
   const channelIdHex = u8aToHex(channelId);
+  options.onChannelOpened?.({ channelIdHex, miner: options.miner });
   const channelOpenedAtMs = Date.now();
   const turnBudgetDeadlineMs = channelOpenedAtMs + maxTurnBudgetMs;
   const routeHeaders = buildSessionRouteHeaders(options.headers, signed.offer.enclaveKey);

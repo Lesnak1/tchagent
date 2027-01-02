@@ -46,6 +46,7 @@ import {
   DEFAULT_ADAPTIVE_CLEAR_DIVISOR,
   DEFAULT_CALIBRATION_LEASE_BLOCKS,
   DEFAULT_CAPACITY_STAKE_PER_GFLOP_RAW,
+  DEFAULT_COMPOUNDING_MAX_AUTO_ESCROW_FLOP,
   DEFAULT_CYCLE_BUDGET_MS,
   DEFAULT_DIRECT_SESSION_MAX_TOKENS,
   DEFAULT_EDGE_QUEUE_BUSY_JITTER_MAX_SEC,
@@ -60,9 +61,11 @@ import {
   DEFAULT_MAX_AUTO_SPEND_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_CAPACITY_RESERVATIONS_PER_MINER,
   DEFAULT_MAX_EDGE_QUEUE_BUSY_ATTEMPTS,
+  DEFAULT_MAX_FINALITY_LAG_BLOCKS,
   DEFAULT_MAX_FINALIZE_FEE_SHARE_BPS,
   DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS,
   DEFAULT_MAX_OPEN_FEE_FLOP,
+  DEFAULT_MAX_PARALLEL_SESSIONS,
   DEFAULT_MAX_REFUND_FEE_SHARE_BPS,
   DEFAULT_MAX_SDK_FEE_MULTIPLIER_RAW,
   DEFAULT_MAX_USED_OFFER_NONCE_CHECKS,
@@ -133,24 +136,29 @@ import {
   computeAllowancePacingWaitMs,
   computeCapAdjustedDossierChars,
   computeDynamicFeeReserveRaw,
+  computeEffectiveAutoEscrowCapFlop,
   computeFaucetSkipBalanceFloorRaw,
   computeMultiTurnContinuationDecision,
   computeOfferBoundedMortalEra,
   computeOfferTightEscrowRaw,
   computeOpeningRequiredRaw,
+  computeParallelSlotPlan,
   computeRecoveryGasReserveRaw,
   computeSafeAutoEscrowRaw,
   computeScaledPriorityTipRaw,
   computeShrunkDossierCharsFromRejection,
   computeU64MaxSaturationTipRaw,
+  createAsyncMutex,
   summarizeRecentBlockTips,
   createRefreshingSessionHeaderSource,
   estimateModelGnFactorBps,
   estimateOpenFeeFromMultiplierRaw,
   estimateRecoveryFeeFromMultiplierRaw,
+  evaluateChainFinalityGate,
   evaluateHighFeeSpendGate,
   evaluateMinerBondHealth,
   evaluateMinerCapacityProfile,
+  evaluateNetworkMinerHealth,
   evaluateRecoveryProfitability,
   evaluateRpcNodeFreshness,
   extractOfferExpiryFromOpenArgs,
@@ -3303,6 +3311,7 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
   assert.deepEqual(FLOP_TESTNET_BACKUP_RPC_URLS, [
     'wss://flop-testnet-rpc.publicnode.com',
     'wss://flop-testnet-rpc.rubynodes.io',
+    'wss://flop.rpc.testnet.cumulo.me',
   ]);
   const testnetRpcs = buildTestnetRpcCandidates('wss://testnet.flop.network/', {
     expectedGenesisHash: D10_FAUCET_GENESIS_HASH,
@@ -3311,6 +3320,7 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
     'wss://testnet.flop.network',
     'wss://flop-testnet-rpc.publicnode.com',
     'wss://flop-testnet-rpc.rubynodes.io',
+    'wss://flop.rpc.testnet.cumulo.me',
   ]);
   // Loopback URLs and non-Testnet genesis hashes must NOT silently append public Testnet endpoints
   assert.deepEqual(
@@ -4415,7 +4425,7 @@ test('runtime 1014062 (#6378 scaled tip priority), sdk@0.20.0, 10,000 FLOP compo
   assert.equal(SUPPORTED_SPEC_VERSIONS.includes(1_014_061), false);
   assert.equal(SCALED_TIP_PRIORITY_MIN_SPEC_VERSION, 1_014_062);
   assert.equal(DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP, 0.35);
-  assert.equal(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP, 0.75);
+  assert.equal(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP, 1.0);
   assert.equal(DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP, 0.16);
   assert.equal(DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP, 0.35);
   assert.equal(DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP, 0.45);
@@ -4880,4 +4890,164 @@ test('deep 96-turn sliding-window, #4782 capacity-bond guard, #4361 cross-call t
     }
   );
   assert.equal(mixedCasePick?.model, 'qwen/qwen3-32b-fp8');
+});
+
+test('parallel multi-slot engine, AsyncMutex, 2h FLOPScan health scoring, finality lag gate, compounding escrow cap, and DeepSeek Tier-0 priority', async () => {
+  // 1. AsyncMutex enforces strict FIFO exclusion across concurrent single-wallet open submissions
+  const mutex = createAsyncMutex();
+  const events: string[] = [];
+  let active = 0;
+  await Promise.all(
+    [1, 2, 3].map((id) =>
+      mutex.runExclusive(async () => {
+        active += 1;
+        assert.equal(active, 1, 'AsyncMutex must never permit overlapping critical sections');
+        events.push(`enter-${id}`);
+        await new Promise((r) => setTimeout(r, 10));
+        events.push(`exit-${id}`);
+        active -= 1;
+      })
+    )
+  );
+  assert.deepEqual(events, ['enter-1', 'exit-1', 'enter-2', 'exit-2', 'enter-3', 'exit-3']);
+
+  // 2. Parallel slot planner scales safely with balance, existing active opens, and network timeout waves
+  assert.equal(DEFAULT_MAX_PARALLEL_SESSIONS, 4);
+  assert.equal(DEFAULT_COMPOUNDING_MAX_AUTO_ESCROW_FLOP, 20.0);
+  const mult100x = 100n * 10n ** 18n;
+  const plan34With1Open = computeParallelSlotPlan({
+    freeRaw: flopToRaw(34),
+    nextFeeMultiplierRaw: mult100x,
+    estimatedTipRaw: flopToRaw(1.0),
+    activeOpenCount: 1,
+    maxConcurrency: 4,
+    maxSessions: 4,
+  });
+  assert.equal(plan34With1Open.slotCount, 3, '34 FLOP with 1 active open should cleanly launch 3 parallel slots');
+
+  const plan45With0Open = computeParallelSlotPlan({
+    freeRaw: flopToRaw(45),
+    nextFeeMultiplierRaw: mult100x,
+    estimatedTipRaw: flopToRaw(1.0),
+    activeOpenCount: 0,
+    maxConcurrency: 4,
+    maxSessions: 4,
+  });
+  assert.equal(plan45With0Open.slotCount, 4);
+
+  const planTimeoutWave = computeParallelSlotPlan({
+    freeRaw: flopToRaw(100),
+    nextFeeMultiplierRaw: mult100x,
+    estimatedTipRaw: flopToRaw(1.0),
+    activeOpenCount: 0,
+    maxConcurrency: 4,
+    maxSessions: 4,
+    networkTimeoutWave: true,
+  });
+  assert.equal(planTimeoutWave.slotCount, 1, 'Network-wide timeout wave must throttle concurrency down to 1');
+
+  const planAtCap = computeParallelSlotPlan({
+    freeRaw: flopToRaw(100),
+    nextFeeMultiplierRaw: mult100x,
+    activeOpenCount: 4,
+    maxConcurrency: 4,
+    maxSessions: 4,
+  });
+  assert.equal(planAtCap.slotCount, 0);
+
+  const planDeadlock = computeParallelSlotPlan({
+    freeRaw: flopToRaw(100),
+    nextFeeMultiplierRaw: mult100x,
+    activeOpenCount: 1,
+    maxConcurrency: 4,
+    maxSessions: 4,
+    hasGasStarvedDeadlock: true,
+  });
+  assert.equal(planDeadlock.slotCount, 0);
+
+  // 3. Compounding auto-escrow cap scales cleanly as wallet compounds past 80/160 FLOP
+  assert.equal(computeEffectiveAutoEscrowCapFlop(flopToRaw(45)), 10.5);
+  assert.equal(computeEffectiveAutoEscrowCapFlop(flopToRaw(110)), 15.0);
+  assert.equal(computeEffectiveAutoEscrowCapFlop(flopToRaw(220)), 20.0);
+  assert.equal(computeEffectiveAutoEscrowCapFlop(flopToRaw(220), 8.0), 8.0);
+
+  // 4. Finality-lag safety gate matches FLOPScan warn threshold (30 blocks) & safeMode
+  assert.equal(DEFAULT_MAX_FINALITY_LAG_BLOCKS, 30n);
+  assert.equal(
+    evaluateChainFinalityGate({ bestBlock: 2_320_890n, finalizedBlock: 2_320_886n }).healthy,
+    true
+  );
+  const lagBlocked = evaluateChainFinalityGate({ bestBlock: 2_320_950n, finalizedBlock: 2_320_900n });
+  assert.equal(lagBlocked.healthy, false);
+  assert.equal(lagBlocked.lagBlocks, 50n);
+  assert.equal(
+    evaluateChainFinalityGate({ bestBlock: 2_320_890n, finalizedBlock: 2_320_889n, safeMode: true }).healthy,
+    false
+  );
+
+  // 5. FLOPScan 2h network miner health scoring + selectDirectSessionOffer exclusion/penalty
+  const now = 1_798_884_000_000;
+  const mSevere = '5SevereBroken11111111111111111111111111111111111';
+  const mFlaky = '5FlakyMiner1111111111111111111111111111111111111';
+  const mSolid = '5SolidMiner1111111111111111111111111111111111111';
+  const health = evaluateNetworkMinerHealth(
+    [
+      { miner: mSevere, status: 'timedout', updatedAt: now - 300_000 },
+      { miner: mSevere, status: 'timedout', updatedAt: now - 600_000 },
+      { miner: mSevere, status: 'expired', updatedAt: now - 900_000 },
+      { miner: mFlaky, status: 'timedout', updatedAt: now - 300_000 },
+      { miner: mFlaky, status: 'timedout', updatedAt: now - 500_000 },
+      { miner: mFlaky, status: 'settled', updatedAt: now - 700_000 },
+      { miner: mSolid, status: 'settled', updatedAt: now - 200_000 },
+      { miner: mSolid, status: 'settled', updatedAt: now - 400_000 },
+      // Stale (> 2h old) timeout must be ignored
+      { miner: mSolid, status: 'timedout', updatedAt: now - 4 * 3_600_000 },
+    ],
+    { nowMs: now }
+  );
+  assert.deepEqual(health.severeUnhealthyMiners, [mSevere]);
+  assert.equal(health.unhealthyMiners.includes(mFlaky), true);
+  assert.deepEqual(health.provenMiners, [mSolid]);
+  assert.equal(health.networkTimeoutWave, false);
+
+  const waveRows = [
+    ...Array.from({ length: 16 }, (_, i) => ({ miner: `5Bad${i}`, status: 'timedout', updatedAt: now - 60_000 })),
+    ...Array.from({ length: 5 }, (_, i) => ({ miner: `5Ok${i}`, status: 'settled', updatedAt: now - 60_000 })),
+  ];
+  assert.equal(evaluateNetworkMinerHealth(waveRows, { nowMs: now }).networkTimeoutWave, true);
+
+  const agent = '5AgentSelf11111111111111111111111111111111111111';
+  const blk = 2_320_900n;
+  const pickHealthy = selectDirectSessionOffer(
+    [
+      makeOffer({ miner: mSevere, model: 'qwen/qwen3-14b', minEscrowFlop: 1.0, expiry: (blk + 900n).toString() }),
+      makeOffer({ miner: mFlaky, model: 'qwen/qwen3-14b', minEscrowFlop: 1.5, expiry: (blk + 900n).toString() }),
+      makeOffer({ miner: mSolid, model: 'qwen/qwen3-14b', minEscrowFlop: 3.5, expiry: (blk + 900n).toString() }),
+    ],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10.5),
+      minExpiryBlock: blk,
+      preferredProvenMiners: health.provenMiners,
+      unhealthyMiners: health.unhealthyMiners,
+      severeUnhealthyMiners: health.severeUnhealthyMiners,
+    }
+  );
+  assert.equal(pickHealthy?.miner, mSolid);
+
+  // 6. DeepSeek-V4.1-Flash-1017 promoted to Tier-0 (2,350 bps > 14B 1,000 bps)
+  assert.equal(estimateModelGnFactorBps('deepseek-ai/deepseek-v4.1-flash-1017'), 2_350);
+  const pickDeepSeek = selectDirectSessionOffer(
+    [
+      makeOffer({ miner: mFlaky, model: 'qwen/qwen3-14b', minEscrowFlop: 4.0, expiry: (blk + 900n).toString() }),
+      makeOffer({ miner: mSolid, model: 'deepseek-ai/DeepSeek-V4.1-Flash-1017', minEscrowFlop: 4.0, expiry: (blk + 900n).toString() }),
+    ],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10.5),
+      minExpiryBlock: blk,
+    }
+  );
+  assert.equal(pickDeepSeek?.miner, mSolid);
+  assert.equal(pickDeepSeek?.model, 'deepseek-ai/deepseek-v4.1-flash-1017');
 });

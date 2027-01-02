@@ -581,6 +581,132 @@ export async function fetchRecentSettledMiners(
   };
 }
 
+export interface NetworkMinerHealthRow {
+  miner?: string;
+  status?: string;
+  openedAt?: number;
+  updatedAt?: number;
+}
+
+export interface NetworkMinerHealthSummary {
+  ok: boolean;
+  /** Miners with >= 1 settled session in window and settled >= timedout. */
+  provenMiners: string[];
+  /** Miners whose recent timeouts exceed settlements (soft-penalized). */
+  unhealthyMiners: string[];
+  /** Miners with >= 3 timeouts and 0 settlements in the window (hard-excluded). */
+  severeUnhealthyMiners: string[];
+  /** True when >= 70% of >= 20 terminal network channels timed out in the window. */
+  networkTimeoutWave: boolean;
+  windowSettledCount: number;
+  windowTimedoutCount: number;
+  error?: string;
+}
+
+export const DEFAULT_NETWORK_MINER_HEALTH_WINDOW_MS = 2 * 3_600_000; // 2 hours
+
+/**
+ * Pure evaluator over recent FLOPScan `/api/compute-channels` rows computing per-miner
+ * 2-hour settlement reliability and detecting network-wide timeout waves before opening channels.
+ */
+export function evaluateNetworkMinerHealth(
+  rows: readonly NetworkMinerHealthRow[],
+  options: { nowMs?: number; windowMs?: number } = {}
+): NetworkMinerHealthSummary {
+  const nowMs = options.nowMs ?? Date.now();
+  const windowMs = Math.max(60_000, options.windowMs ?? DEFAULT_NETWORK_MINER_HEALTH_WINDOW_MS);
+  const cutoffMs = nowMs - windowMs;
+
+  const stats = new Map<string, { settled: number; timedout: number }>();
+  let windowSettledCount = 0;
+  let windowTimedoutCount = 0;
+
+  for (const row of rows) {
+    const miner = typeof row?.miner === 'string' ? row.miner.trim() : '';
+    if (!miner) continue;
+    const st = typeof row?.status === 'string' ? row.status.trim().toLowerCase() : '';
+    const isSettled = st === 'settled';
+    const isTimedout = st === 'timedout' || st === 'timed_out' || st === 'expired';
+    if (!isSettled && !isTimedout) continue;
+
+    const ts =
+      typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) && row.updatedAt > 0
+        ? row.updatedAt
+        : typeof row.openedAt === 'number' && Number.isFinite(row.openedAt) && row.openedAt > 0
+          ? row.openedAt
+          : nowMs;
+    if (ts < cutoffMs) continue;
+
+    const cur = stats.get(miner) ?? { settled: 0, timedout: 0 };
+    if (isSettled) {
+      cur.settled += 1;
+      windowSettledCount += 1;
+    } else {
+      cur.timedout += 1;
+      windowTimedoutCount += 1;
+    }
+    stats.set(miner, cur);
+  }
+
+  const provenMiners: string[] = [];
+  const unhealthyMiners: string[] = [];
+  const severeUnhealthyMiners: string[] = [];
+  for (const [miner, s] of stats.entries()) {
+    if (s.timedout >= 3 && s.settled === 0) {
+      severeUnhealthyMiners.push(miner);
+      unhealthyMiners.push(miner);
+    } else if (s.timedout >= 2 && s.timedout > s.settled) {
+      unhealthyMiners.push(miner);
+    } else if (s.settled >= 1 && s.settled >= s.timedout) {
+      provenMiners.push(miner);
+    }
+  }
+
+  const totalTerminal = windowSettledCount + windowTimedoutCount;
+  const timedoutRatioBps =
+    totalTerminal > 0 ? Math.round((windowTimedoutCount * 10_000) / totalTerminal) : 0;
+  const networkTimeoutWave = totalTerminal >= 20 && timedoutRatioBps >= 7_000;
+
+  return {
+    ok: true,
+    provenMiners,
+    unhealthyMiners,
+    severeUnhealthyMiners,
+    networkTimeoutWave,
+    windowSettledCount,
+    windowTimedoutCount,
+  };
+}
+
+/**
+ * Fetches the latest 100 network-wide compute channels from FLOPScan in ONE request to compute
+ * 2-hour per-miner settlement/timeout reliability and detect network-wide timeout waves.
+ */
+export async function fetchNetworkMinerHealth(
+  explorerUrl: string,
+  options: { limit?: number; windowMs?: number } = {}
+): Promise<NetworkMinerHealthSummary> {
+  const base = explorerUrl.replace(/\/+$/, '');
+  const safeLimit = Math.min(Math.max(Math.floor(options.limit ?? 100), 10), 100);
+  const res = await fetchJsonWithRetry<{ data?: NetworkMinerHealthRow[] }>(
+    `${base}/api/compute-channels?limit=${safeLimit}`
+  );
+  if (!res.ok || !res.data) {
+    return {
+      ok: false,
+      provenMiners: [],
+      unhealthyMiners: [],
+      severeUnhealthyMiners: [],
+      networkTimeoutWave: false,
+      windowSettledCount: 0,
+      windowTimedoutCount: 0,
+      error: res.error ?? `HTTP ${res.status}`,
+    };
+  }
+  const rows = Array.isArray(res.data.data) ? res.data.data : [];
+  return evaluateNetworkMinerHealth(rows, { windowMs: options.windowMs });
+}
+
 /**
  * Pure-JS, zero-WASM, zero-filesystem Testnet Agent Faucet claim suitable for
  * Vercel Serverless Hobby Cron (`/api/faucet-cron`). Enforces genesis pin,

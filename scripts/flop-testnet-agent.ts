@@ -40,6 +40,7 @@ function parseArgs(argv: string[]) {
   const autoEscrow = rawEscrow?.toLowerCase() === 'auto';
   const rawMaxEscrow = getValue('--max-escrow');
   const rawMaxSessions = getValue('--max-sessions');
+  const rawConcurrency = getValue('--concurrency');
   const rawMaxFaucetAttempts = getValue('--max-faucet-attempts');
 
   return {
@@ -59,6 +60,7 @@ function parseArgs(argv: string[]) {
     autoEscrow,
     maxAutoEscrowFlop: rawMaxEscrow ? Number(rawMaxEscrow) : undefined,
     maxSessions: rawMaxSessions ? Number(rawMaxSessions) : undefined,
+    maxConcurrency: rawConcurrency ? Number(rawConcurrency) : undefined,
     maxFaucetBusyAttempts: rawMaxFaucetAttempts ? Number(rawMaxFaucetAttempts) : undefined,
     escrowFlop: rawEscrow && !autoEscrow ? Number(rawEscrow) : undefined,
   };
@@ -85,6 +87,7 @@ async function main() {
     const cycleRes = await runAutonomousTestnetCycle(seedHex, config, {
       maxAutoEscrowFlop: args.maxAutoEscrowFlop,
       maxSessions: args.maxSessions,
+      maxConcurrency: args.maxConcurrency,
       maxFaucetBusyAttempts: args.maxFaucetBusyAttempts,
       maxTokens: args.maxTokens,
       maxTurns: args.maxTurns,

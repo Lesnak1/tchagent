@@ -21,7 +21,12 @@ on:
       max_sessions:
         description: 'Max inference sessions in cycle mode (1-8)'
         required: false
-        default: '1'
+        default: '4'
+        type: string
+      max_concurrency:
+        description: 'Max parallel independent-miner slots on single wallet (1-6)'
+        required: false
+        default: '4'
         type: string
 
 permissions:
@@ -78,8 +83,9 @@ jobs:
         run: |
           MODE="${{ github.event.inputs.mode || 'cycle' }}"
           if [ "$MODE" = "cycle" ]; then
-            MAX_SESSIONS="${{ github.event.inputs.max_sessions || '1' }}"
-            npx tsx scripts/flop-testnet-agent.ts --cycle --max-sessions "$MAX_SESSIONS"
+            MAX_SESSIONS="${{ github.event.inputs.max_sessions || '4' }}"
+            MAX_CONCURRENCY="${{ github.event.inputs.max_concurrency || '4' }}"
+            npx tsx scripts/flop-testnet-agent.ts --cycle --max-sessions "$MAX_SESSIONS" --concurrency "$MAX_CONCURRENCY"
           else
             npx tsx scripts/flop-testnet-agent.ts "--${MODE}"
           fi

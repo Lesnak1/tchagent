@@ -32,8 +32,13 @@ import {
   verifyRoomMessage,
 } from './crypto';
 import {
+  DEFAULT_NETWORK_MINER_HEALTH_WINDOW_MS,
   DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+  type NetworkMinerHealthRow,
+  type NetworkMinerHealthSummary,
   type OnchainChannelSummary,
+  evaluateNetworkMinerHealth,
+  fetchNetworkMinerHealth,
   fetchOnchainAccountChannels,
   fetchOnchainAccountVouchers,
   fetchOnchainFaucetCooldown,
@@ -100,6 +105,7 @@ import {
   computeShrunkDossierCharsFromRejection,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
+  fetchDirectMinerSignedOffer,
   isCloseAlreadyInProgressError,
   isContextLengthTurnRejection,
   isRetirementConflictCloseError,
@@ -166,7 +172,13 @@ export {
   computeShrunkDossierCharsFromRejection,
   computeU64MaxSaturationTipRaw,
   createRefreshingSessionHeaderSource,
+  evaluateNetworkMinerHealth,
+  fetchDirectMinerSignedOffer,
+  fetchNetworkMinerHealth,
   isCloseAlreadyInProgressError,
+  DEFAULT_NETWORK_MINER_HEALTH_WINDOW_MS,
+  type NetworkMinerHealthRow,
+  type NetworkMinerHealthSummary,
   isContextLengthTurnRejection,
   isRetirementConflictCloseError,
   isRetryableMinerCloseError,
@@ -337,6 +349,7 @@ export const FLOP_TESTNET_GENESIS_HASH = D10_FAUCET_GENESIS_HASH;
 export const FLOP_TESTNET_BACKUP_RPC_URLS = [
   'wss://flop-testnet-rpc.publicnode.com',
   'wss://flop-testnet-rpc.rubynodes.io',
+  'wss://flop.rpc.testnet.cumulo.me',
 ] as const;
 export const FLOP_TESTNET_EXPLORER_URL = 'https://testnet.flopscan.io';
 export const FLOP_TESTNET_INDEXER_URL = 'https://hayesfloptribe.com';
@@ -386,6 +399,14 @@ export const DEFAULT_DIRECT_SESSION_MAX_TOKENS = 96;
 // 92-minute autonomous cycle budget inside the 105-minute GitHub Actions workflow so each deep 80-minute
 // multi-turn session receives its full turn budget plus 9m cooperative close + 3m startup/reconciliation headroom.
 export const DEFAULT_CYCLE_BUDGET_MS = 92 * 60_000;
+// Single-wallet parallel independent-miner concurrency (strictly serialized on-chain opens via AsyncMutex so
+// Substrate nonces never collide, while 2-4 distinct independent miners run deep multi-turn sessions concurrently).
+export const DEFAULT_MAX_PARALLEL_SESSIONS = 4;
+// Once bankroll compounds >= 80 FLOP under the 10,000 FLOP/24h rolling cap, expand per-session auto-escrow cap
+// smoothly up to 20.0 FLOP so elite 25k-35k G_n/s 32B-FP8/14B/DeepSeek offers remain selectable.
+export const DEFAULT_COMPOUNDING_MAX_AUTO_ESCROW_FLOP = 20.0;
+// Finality-lag safety ceiling matching FLOPScan's official `finality.thresholds.warnBlocks = 30`.
+export const DEFAULT_MAX_FINALITY_LAG_BLOCKS = 30n;
 export const DEFAULT_MIN_TIGHT_ESCROW_FLOP = 1.0;
 // Cap per-session auto-escrow at 10.5 FLOP so 32B-FP8 offers (typically 5.75-10 FLOP minEscrow) remain selectable
 // while dense 14B/8B offers size tightly at 3x open fee (~3.5 FLOP at 100x, ~1.0-2.1 FLOP at low fees).
@@ -432,12 +453,12 @@ export const DEFAULT_PREFERRED_MAX_DURATION_BLOCKS = 1_800n;
  * Future dense/MoE models are parsed automatically via `-a(\d+)b` / `(\d+)b` fallback.
  */
 const KNOWN_MODEL_GN_FACTOR_BPS: Readonly<Record<string, number>> = {
+  'deepseek-ai/deepseek-v4.1-flash-1017': 2_350,
   'qwen/qwen3-32b-fp8': 2_250,
   'qwen/qwen3.8-27b': 1_850,
   'nousresearch/arete-27b': 1_850,
   'qwen/qwen3-14b': 1_000,
   'qwen/qwen2.5-14b-instruct': 1_000,
-  'deepseek-ai/deepseek-v4.1-flash-1017': 650,
   'qwen/qwen3-8b': 560,
   'qwen/qwen2.5-7b-instruct': 500,
   'qwen/qwen2.5-coder-7b-instruct': 500,
@@ -1185,6 +1206,215 @@ export function evaluateMinerCapacityProfile(input: {
   };
 }
 
+export interface AsyncMutex {
+  acquire(): Promise<() => void>;
+  runExclusive<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * Lightweight FIFO async mutex serializing single-wallet on-chain `openChannelWithProfiledOffer`
+ * submissions across concurrent independent-miner slots so Substrate nonces and balance checks
+ * never race while 80-minute multi-turn inference loops run 100% in parallel.
+ */
+export function createAsyncMutex(): AsyncMutex {
+  let locked = false;
+  const waiters: Array<() => void> = [];
+
+  const release = () => {
+    const next = waiters.shift();
+    if (next) {
+      next();
+    } else {
+      locked = false;
+    }
+  };
+
+  const acquire = (): Promise<() => void> => {
+    if (!locked) {
+      locked = true;
+      return Promise.resolve(release);
+    }
+    return new Promise((resolve) => {
+      waiters.push(() => resolve(release));
+    });
+  };
+
+  return {
+    acquire,
+    async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+      const done = await acquire();
+      try {
+        return await fn();
+      } finally {
+        done();
+      }
+    },
+  };
+}
+
+export interface ChainFinalityGateResult {
+  healthy: boolean;
+  lagBlocks: bigint;
+  reason?: string;
+}
+
+/**
+ * Finality-lag safety gate preventing new channel opens while GRANDPA finality is lagging
+ * (`bestBlock - finalizedBlock > 30` blocks, matching FLOPScan's official warn threshold) or safe mode is active.
+ */
+export function evaluateChainFinalityGate(input: {
+  bestBlock: bigint;
+  finalizedBlock: bigint;
+  safeMode?: boolean;
+  maxLagBlocks?: bigint;
+}): ChainFinalityGateResult {
+  const maxLag = input.maxLagBlocks ?? DEFAULT_MAX_FINALITY_LAG_BLOCKS;
+  const lagBlocks =
+    input.bestBlock > input.finalizedBlock ? input.bestBlock - input.finalizedBlock : 0n;
+  if (input.safeMode === true) {
+    return {
+      healthy: false,
+      lagBlocks,
+      reason: `Chain finality safeMode is active (lag=${lagBlocks.toString()}b); pausing new channel opens with 0 FLOP burned.`,
+    };
+  }
+  if (lagBlocks > maxLag) {
+    return {
+      healthy: false,
+      lagBlocks,
+      reason: `Chain finality lag (${lagBlocks.toString()} blocks > ${maxLag.toString()} block ceiling; best=#${input.bestBlock.toString()}, fin=#${input.finalizedBlock.toString()}); pausing new opens with 0 FLOP burned.`,
+    };
+  }
+  return { healthy: true, lagBlocks };
+}
+
+/**
+ * Scales the per-session auto-escrow ceiling smoothly as the wallet bankroll compounds under
+ * the 10,000 FLOP/24h rolling faucet cap: keeps 10.5 FLOP tight below 80 FLOP free, and ramps
+ * up cleanly to 20.0 FLOP when free >= 80 FLOP so elite 25k-35k G_n/s offers become selectable.
+ */
+export function computeEffectiveAutoEscrowCapFlop(
+  freeRaw: bigint,
+  explicitCapFlop?: number
+): number {
+  if (
+    typeof explicitCapFlop === 'number' &&
+    Number.isFinite(explicitCapFlop) &&
+    explicitCapFlop > 0
+  ) {
+    return explicitCapFlop;
+  }
+  const freeFlop = Number(freeRaw / 10n ** 15n) / 1000;
+  if (!Number.isFinite(freeFlop) || freeFlop < 80) {
+    return DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
+  }
+  if (freeFlop < 160) {
+    return 15.0;
+  }
+  return DEFAULT_COMPOUNDING_MAX_AUTO_ESCROW_FLOP;
+}
+
+export interface ParallelSlotPlan {
+  slotCount: number;
+  reason: string;
+  perSlotBudgetRaw: bigint;
+  recoveryReserveRaw: bigint;
+}
+
+/**
+ * Computes the safe number of concurrent independent-miner sessions (`0..maxConcurrency`)
+ * a single legal wallet can run simultaneously without starving recovery gas, violating dip-reserve
+ * rules, or exceeding the total open-channel ceiling (`activeOpenCount + slotCount <= maxConcurrency`).
+ */
+export function computeParallelSlotPlan(input: {
+  freeRaw: bigint;
+  nextFeeMultiplierRaw: bigint;
+  estimatedTipRaw?: bigint;
+  activeOpenCount: number;
+  maxConcurrency?: number;
+  maxSessions: number;
+  networkTimeoutWave?: boolean;
+  hasGasStarvedDeadlock?: boolean;
+  reserveFloorRaw?: bigint;
+}): ParallelSlotPlan {
+  const maxConc = Math.min(
+    Math.max(
+      typeof input.maxConcurrency === 'number' && Number.isFinite(input.maxConcurrency)
+        ? Math.floor(input.maxConcurrency)
+        : DEFAULT_MAX_PARALLEL_SESSIONS,
+      1
+    ),
+    6
+  );
+  const maxSessions = Math.min(Math.max(Math.floor(input.maxSessions), 1), 8);
+  const activeOpen = Math.max(0, Math.floor(input.activeOpenCount));
+  const estOpenFee = estimateOpenFeeFromMultiplierRaw(input.nextFeeMultiplierRaw);
+  const estRecoveryFee = estimateRecoveryFeeFromMultiplierRaw(input.nextFeeMultiplierRaw);
+  const tipRaw = input.estimatedTipRaw !== undefined && input.estimatedTipRaw > 0n ? input.estimatedTipRaw : 0n;
+  const minEscrowFloor =
+    estOpenFee * DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE > flopToRaw(DEFAULT_MIN_TIGHT_ESCROW_FLOP)
+      ? estOpenFee * DEFAULT_MIN_ESCROW_TO_FEE_MULTIPLE
+      : flopToRaw(DEFAULT_MIN_TIGHT_ESCROW_FLOP);
+  const perSlotRecoveryCushion = (estRecoveryFee * 125n) / 100n;
+  const perSlotBudgetRaw = minEscrowFloor + estOpenFee + tipRaw + perSlotRecoveryCushion;
+  const existingOpenRecoveryReserve = BigInt(activeOpen) * perSlotRecoveryCushion;
+  const reserveFloorRaw =
+    (input.reserveFloorRaw ?? flopToRaw(0.5)) + existingOpenRecoveryReserve;
+
+  if (input.hasGasStarvedDeadlock) {
+    return {
+      slotCount: 0,
+      reason: 'Gas-starved recovery deadlock active; refusing new opens until recovery completes.',
+      perSlotBudgetRaw,
+      recoveryReserveRaw: reserveFloorRaw,
+    };
+  }
+  const effectiveMaxConc =
+    input.networkTimeoutWave === true ? 1 : Math.min(maxConc, maxSessions);
+  const headroomSlots = effectiveMaxConc - activeOpen;
+  if (headroomSlots <= 0) {
+    return {
+      slotCount: 0,
+      reason: `Active open channels (${activeOpen}/${effectiveMaxConc}) already at concurrency limit; refusing overlap.`,
+      perSlotBudgetRaw,
+      recoveryReserveRaw: reserveFloorRaw,
+    };
+  }
+  const availableForSlots =
+    input.freeRaw > reserveFloorRaw ? input.freeRaw - reserveFloorRaw : 0n;
+  if (availableForSlots < perSlotBudgetRaw) {
+    const minSingleRaw = minEscrowFloor + estOpenFee + tipRaw + flopToRaw(0.35);
+    if (activeOpen === 0 && input.freeRaw >= minSingleRaw) {
+      return {
+        slotCount: 1,
+        reason: `Single-slot balance envelope (${formatFlop(input.freeRaw)} FLOP free).`,
+        perSlotBudgetRaw,
+        recoveryReserveRaw: reserveFloorRaw,
+      };
+    }
+    return {
+      slotCount: 0,
+      reason: `Free balance (${formatFlop(input.freeRaw)} FLOP) insufficient for additional parallel slot after reserving ${formatFlop(reserveFloorRaw)} FLOP for ${activeOpen} active open channel(s).`,
+      perSlotBudgetRaw,
+      recoveryReserveRaw: reserveFloorRaw,
+    };
+  }
+
+  const affordableSlotsBig = availableForSlots / perSlotBudgetRaw;
+  const affordableSlots =
+    affordableSlotsBig > BigInt(headroomSlots) ? headroomSlots : Number(affordableSlotsBig);
+  const slotCount = Math.max(1, Math.min(affordableSlots, headroomSlots));
+  return {
+    slotCount,
+    reason:
+      slotCount > 1
+        ? `Launching ${slotCount} parallel independent-miner slots (free=${formatFlop(input.freeRaw)} FLOP, activeOpen=${activeOpen}/${effectiveMaxConc}, perSlot~${formatFlop(perSlotBudgetRaw)} FLOP).`
+        : `Launching 1 slot (free=${formatFlop(input.freeRaw)} FLOP, activeOpen=${activeOpen}/${effectiveMaxConc}${input.networkTimeoutWave ? ', capped=1 due to networkTimeoutWave' : ''}).`,
+    perSlotBudgetRaw,
+    recoveryReserveRaw: reserveFloorRaw,
+  };
+}
+
 export function selectDirectSessionOffer(
   offers: IndexerSessionOfferRow[],
   options: {
@@ -1198,6 +1428,10 @@ export function selectDirectSessionOffer(
     avoidMiners?: string[];
     excludeMiners?: string[];
     preferredProvenMiners?: string[];
+    /** Miners with elevated 2h network timeout ratios (soft-penalized behind healthy miners). */
+    unhealthyMiners?: string[];
+    /** Miners with severe 2h network timeout rates (>=3 timeouts, 0 settles -> hard-excluded). */
+    severeUnhealthyMiners?: string[];
     /** Optional on-chain `hwCalibration.benchmarkBurstCaps` map (`miner -> capGflopsPerSec`) for fast-settlement ranking. */
     minerBurstCaps?: Record<string, bigint>;
     /** Optional reservation-aware on-chain capacity profiles (`#3960` per-channel cap + `#3973` full-slot exclusion). */
@@ -1230,7 +1464,11 @@ export function selectDirectSessionOffer(
   serverLeased?: boolean;
 } | null {
   const avoidSet = new Set(options.avoidMiners ?? []);
-  const excludeSet = new Set(options.excludeMiners ?? []);
+  const excludeSet = new Set([
+    ...(options.excludeMiners ?? []),
+    ...(options.severeUnhealthyMiners ?? []),
+  ]);
+  const unhealthySet = new Set(options.unhealthyMiners ?? []);
   const provenSet = new Set(options.preferredProvenMiners ?? []);
   const burstCaps = options.minerBurstCaps ?? {};
   const capacityProfiles = options.minerCapacityProfiles ?? {};
@@ -1275,6 +1513,7 @@ export function selectDirectSessionOffer(
     shortDurationPenalty: number;
     multiTurnPenalty: number;
     provenRank: number;
+    unhealthyPenalty: number;
     avoidPenalty: number;
     serverLeasedPenalty: number;
   }> = [];
@@ -1430,6 +1669,7 @@ export function selectDirectSessionOffer(
         shortDurationPenalty,
         multiTurnPenalty: typeof offer.maxTurns === 'number' && offer.maxTurns >= 4 ? 0 : 1,
         provenRank: provenSet.size > 0 ? (provenSet.has(offer.miner) ? 0 : 1) : 0,
+        unhealthyPenalty: unhealthySet.has(offer.miner) ? 1 : 0,
         avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
         serverLeasedPenalty: row.serverLeased === true ? 0 : 1,
       });
@@ -1439,6 +1679,7 @@ export function selectDirectSessionOffer(
   }
 
   candidates.sort((a, b) => {
+    if (a.unhealthyPenalty !== b.unhealthyPenalty) return a.unhealthyPenalty - b.unhealthyPenalty;
     if (a.avoidPenalty !== b.avoidPenalty) return a.avoidPenalty - b.avoidPenalty;
     if (a.indexerPenalty !== b.indexerPenalty) return a.indexerPenalty - b.indexerPenalty;
     if (a.modelGnTier !== b.modelGnTier) return a.modelGnTier - b.modelGnTier;
@@ -5429,6 +5670,18 @@ export async function spendTestnetCompute(
     minFinalizedBlock?: bigint;
     /** Optional caller-owned fresh RPC connection to reuse across balance checks and sessions. */
     sharedApi?: FlopApi;
+    /** Optional FIFO mutex serializing balance check + offer claim + on-chain open across parallel single-wallet slots. */
+    openSubmitMutex?: AsyncMutex;
+    /** Optional pre-fetched 2h FLOPScan network miner health summary shared across parallel slots. */
+    networkHealth?: NetworkMinerHealthSummary;
+    /** Optional live callback returning dynamically excluded miners (including other in-flight parallel slots). */
+    getDynamicExcludeMiners?: () => string[];
+    /** Invoked synchronously inside `openSubmitMutex` as soon as a miner is selected for this slot. */
+    onMinerClaimed?: (miner: string) => void;
+    /** Invoked if a claimed miner fails before opening an on-chain channel. */
+    onMinerReleased?: (miner: string) => void;
+    /** Optional slot tag (e.g. `slot 2/3`) for structured logs. */
+    slotLabel?: string;
   } = {}
 ): Promise<{ spent: boolean; rail: string; details: Record<string, unknown> }> {
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
@@ -5485,19 +5738,68 @@ export async function spendTestnetCompute(
       }
     }
 
+    let releaseOpenLock: (() => void) | null = null;
+    const releaseOpenLockOnce = () => {
+      if (releaseOpenLock) {
+        const fn = releaseOpenLock;
+        releaseOpenLock = null;
+        fn();
+      }
+    };
+    let claimedMinerForSlot: string | undefined;
+    let channelOpenedOnChain = false;
+    const logTag = options.slotLabel ? `[direct-channel ${options.slotLabel}]` : '[direct-channel]';
+
     try {
-      const [finHead, bestHead] = await Promise.all([
+      if (options.openSubmitMutex) {
+        releaseOpenLock = await options.openSubmitMutex.acquire();
+      }
+
+      let [finHead, bestHead] = await Promise.all([
         api.rpc.chain.getFinalizedHead(),
         api.rpc.chain.getBlockHash(),
       ]);
-      const [finHeader, bestHeader, atFin, atBest] = await Promise.all([
+      let [finHeader, bestHeader, atFin, atBest] = await Promise.all([
         api.rpc.chain.getHeader(finHead),
         api.rpc.chain.getHeader(bestHead),
         api.at(finHead),
         api.at(bestHead),
       ]);
-      const finalizedBlock = BigInt(finHeader.number.toString());
-      const bestBlock = BigInt(bestHeader.number.toString());
+      let finalizedBlock = BigInt(finHeader.number.toString());
+      let bestBlock = BigInt(bestHeader.number.toString());
+      // Finality-lag safety gate (wait up to 2 x 20s if GRANDPA lags > 30 blocks before burning fees)
+      for (let lagWait = 0; lagWait < 2; lagWait++) {
+        const finGate = evaluateChainFinalityGate({ bestBlock, finalizedBlock });
+        if (finGate.healthy) break;
+        console.log(`${logTag} ${finGate.reason} Waiting 20s for finality (${lagWait + 1}/2)...`);
+        await new Promise((r) => setTimeout(r, 20_000));
+        [finHead, bestHead] = await Promise.all([
+          api.rpc.chain.getFinalizedHead(),
+          api.rpc.chain.getBlockHash(),
+        ]);
+        [finHeader, bestHeader, atFin, atBest] = await Promise.all([
+          api.rpc.chain.getHeader(finHead),
+          api.rpc.chain.getHeader(bestHead),
+          api.at(finHead),
+          api.at(bestHead),
+        ]);
+        finalizedBlock = BigInt(finHeader.number.toString());
+        bestBlock = BigInt(bestHeader.number.toString());
+      }
+      const finalFinGate = evaluateChainFinalityGate({ bestBlock, finalizedBlock });
+      if (!finalFinGate.healthy) {
+        return {
+          spent: false,
+          rail: 'direct-compute-channel',
+          details: {
+            abortedBeforeSubmit: true,
+            abortCode: 'STALE_RPC_REPLICA',
+            reason: finalFinGate.reason ?? 'Chain finality lag exceeded safe ceiling',
+            observedBestBlock: bestBlock.toString(),
+            observedFinalizedBlock: finalizedBlock.toString(),
+          },
+        };
+      }
       const liveRefBlock = bestBlock > finalizedBlock ? bestBlock : finalizedBlock;
 
       const [finAcct, bestAcct, finMultRaw, bestMultRaw] = await Promise.all([
@@ -5682,7 +5984,19 @@ export async function spendTestnetCompute(
           };
         }
 
-        const provenRes = await fetchRecentSettledMiners(config.explorerUrl, 100);
+        const networkHealth =
+          options.networkHealth ?? (await fetchNetworkMinerHealth(config.explorerUrl, { limit: 100 }));
+        const provenRes =
+          networkHealth.ok && networkHealth.provenMiners.length > 0
+            ? { ok: true, miners: networkHealth.provenMiners }
+            : await fetchRecentSettledMiners(config.explorerUrl, 100);
+        const liveExcludeMiners = Array.from(
+          new Set([
+            ...(options.excludeMiners ?? []),
+            ...(options.getDynamicExcludeMiners?.() ?? []),
+            ...(networkHealth.ok ? networkHealth.severeUnhealthyMiners : []),
+          ])
+        );
         const indexerErrors: string[] = [];
         const minOfferQueryBlock = liveRefBlock + DEFAULT_MIN_OFFER_EXPIRY_MARGIN_BLOCKS;
 
@@ -5778,7 +6092,7 @@ export async function spendTestnetCompute(
               return floor > maxFlopRaw ? maxFlopRaw : floor;
             })()
           : undefined;
-        const excludeSetForCaps = new Set(options.excludeMiners ?? []);
+        const excludeSetForCaps = new Set(liveExcludeMiners);
         const profileAndSelectOffers = async (offersPool: IndexerSessionOfferRow[]) => {
           const candidateRows = offersPool.filter((row) => {
             if (
@@ -5843,8 +6157,10 @@ export async function spendTestnetCompute(
             minerAddress: targetMiner,
             minerUrl: targetEndpoint,
             avoidMiners: recentMiners,
-            excludeMiners: options.excludeMiners,
+            excludeMiners: liveExcludeMiners,
             preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
+            unhealthyMiners: networkHealth.ok ? networkHealth.unhealthyMiners : undefined,
+            severeUnhealthyMiners: networkHealth.ok ? networkHealth.severeUnhealthyMiners : undefined,
             minerBurstCaps,
             minerCapacityProfiles,
             minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
@@ -5916,6 +6232,8 @@ export async function spendTestnetCompute(
         targetEnclaveKey = selected.enclaveKey;
         selectedCalibratedCap = selected.calibratedCap;
         selectedFreeSlots = selected.freeSlots;
+        claimedMinerForSlot = targetMiner;
+        options.onMinerClaimed?.(targetMiner);
         if (selected.indexerUrl) {
           activeIndexerUrl = selected.indexerUrl;
         }
@@ -6219,6 +6537,13 @@ export async function spendTestnetCompute(
               liveSpecVersion >= SCALED_TIP_PRIORITY_MIN_SPEC_VERSION
                 ? estimatedOpenTipRaw
                 : undefined,
+            onChannelOpened: (info) => {
+              channelOpenedOnChain = true;
+              console.log(
+                `${logTag} Channel ${info.channelIdHex} opened on-chain (miner=${info.miner}); releasing open mutex for parallel slots.`
+              );
+              releaseOpenLockOnce();
+            },
             beforeOpen: beforeOpenGuard,
             onTurnVerified: (info) => {
               verifiedTurns++;
@@ -6441,6 +6766,10 @@ export async function spendTestnetCompute(
         },
       };
     } finally {
+      releaseOpenLockOnce();
+      if (claimedMinerForSlot && !channelOpenedOnChain) {
+        options.onMinerReleased?.(claimedMinerForSlot);
+      }
       if (!reuseSharedApi) {
         await withBoundedTimeout(api.disconnect(), 5_000, 'api.disconnect').catch(() => {});
       }
@@ -6590,6 +6919,7 @@ export async function runAutonomousTestnetCycle(
   options: {
     maxAutoEscrowFlop?: number;
     maxSessions?: number;
+    maxConcurrency?: number;
     maxMinerAttemptsPerSession?: number;
     maxFaucetBusyAttempts?: number;
     maxTokens?: number;
@@ -6610,11 +6940,25 @@ export async function runAutonomousTestnetCycle(
   const identity = await deriveAgentSubstrateIdentity(seedHex, config.substrateUri);
   const refunds: Array<Record<string, unknown>> = [];
   let activeOpenChannelId: string | null = null;
+  const activeOpenChannelIds = new Set<string>();
+  const activeOpenMiners = new Set<string>();
   const recoveryGasBlockedChannelIds: string[] = [];
   const recoveryGasBlockedMiners = new Map<string, string>();
   const nonGasBlockedChannelIds: string[] = [];
   const avoidMiners = new Set<string>();
   const failedMiners = new Set<string>();
+  const envConcurrency = Number(process.env.FLOP_MAX_CONCURRENCY);
+  const maxConcurrency = Math.min(
+    Math.max(
+      typeof options.maxConcurrency === 'number' && Number.isFinite(options.maxConcurrency)
+        ? Math.floor(options.maxConcurrency)
+        : Number.isFinite(envConcurrency) && envConcurrency > 0
+          ? Math.floor(envConcurrency)
+          : DEFAULT_MAX_PARALLEL_SESSIONS,
+      1
+    ),
+    6
+  );
 
   const maxSessions = Math.min(
     Math.max(
@@ -6712,6 +7056,8 @@ export async function runAutonomousTestnetCycle(
             }
             if (isBlockingChannelRecoveryOutcome(ref, st)) {
               activeOpenChannelId = ch.channelId;
+              activeOpenChannelIds.add(ch.channelId);
+              if (ch.miner) activeOpenMiners.add(ch.miner);
               nonGasBlockedChannelIds.push(ch.channelId);
             } else if (st === 'settling' && !ref.refunded && ref.action === 'not_expired_yet') {
               console.log(
@@ -6744,6 +7090,8 @@ export async function runAutonomousTestnetCycle(
             }
             if (st !== 'settling') {
               activeOpenChannelId = ch.channelId;
+              activeOpenChannelIds.add(ch.channelId);
+              if (ch.miner) activeOpenMiners.add(ch.miner);
               if (err instanceof PreflightFeeAbortError && err.code === 'INSUFFICIENT_BALANCE') {
                 recoveryGasBlockedChannelIds.push(ch.channelId);
                 recoveryGasBlockedMiners.set(ch.channelId, ch.miner);
@@ -6754,6 +7102,8 @@ export async function runAutonomousTestnetCycle(
           }
         } else {
           activeOpenChannelId = ch.channelId;
+          activeOpenChannelIds.add(ch.channelId);
+          if (ch.miner) activeOpenMiners.add(ch.miner);
           nonGasBlockedChannelIds.push(ch.channelId);
         }
       }
@@ -7048,6 +7398,8 @@ export async function runAutonomousTestnetCycle(
               }
               activeOpenChannelId = remainingBlockingChannelId;
               if (!activeOpenChannelId) {
+                activeOpenChannelIds.clear();
+                activeOpenMiners.clear();
                 console.log(
                   '[cycle 1/2] Deadlock breaker succeeded: stuck channel recovered and cleared; proceeding to Phase 3 inference sessions.'
                 );
@@ -7058,213 +7410,299 @@ export async function runAutonomousTestnetCycle(
       }
     }
 
-    // Phase 3: Balance-gated direct ComputeChannel spend (multi-miner failover)
+    // Phase 3: Balance-gated direct ComputeChannel spend (single-wallet parallel independent-miner slots)
+    const activeOpenCountBeforeSpend = activeOpenChannelIds.size;
     if (options.skipSpend) {
       spendResult = { skipped: true, reason: 'skipSpend requested' };
-    } else if (activeOpenChannelId) {
+    } else if (activeOpenChannelId && (maxConcurrency <= 1 || maxSessions <= 1)) {
       spendResult = {
         skipped: true,
         reason: `Active open channel ${activeOpenChannelId} already in flight; refusing overlap.`,
       };
     } else {
       const feeBufferRaw = flopToRaw(0.35);
-      const maxEscrowPerSession =
-        options.maxAutoEscrowFlop ?? DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP;
+      const networkHealth = await fetchNetworkMinerHealth(config.explorerUrl, { limit: 100 });
+      if (networkHealth.ok) {
+        console.log(
+          `[cycle 2/2] FLOPScan 2h network health: settled=${networkHealth.windowSettledCount}, timedout=${networkHealth.windowTimedoutCount}, proven=${networkHealth.provenMiners.length}, unhealthy=${networkHealth.unhealthyMiners.length}, severe=${networkHealth.severeUnhealthyMiners.length}${networkHealth.networkTimeoutWave ? ' [NETWORK_TIMEOUT_WAVE -> capping concurrency to 1]' : ''}.`
+        );
+      }
 
-      for (let sessionIdx = 1; sessionIdx <= maxSessions; sessionIdx++) {
-        // Require >= 18 min remaining before launching a subsequent session so we never starve a fresh
-        // channel down to 1-2 turns (the next scheduled cycle immediately takes over via concurrency).
-        if (sessionIdx > 1 && Date.now() + 18 * 60_000 >= cycleDeadlineMs) {
-          console.log(
-            `[cycle 2/2] Remaining cycle window < 18m after ${sessions.length} deep settled session(s); stopping cleanly so the next cycle gets a full multi-turn budget.`
-          );
-          break;
-        }
-        const balRes = await readFreeBalanceRaw();
-        if (!balRes.ok) {
-          if (sessions.length === 0) {
-            spendResult = {
-              skipped: true,
-              reason: `RPC balance check temporarily unavailable: ${balRes.error}`,
-            };
-          }
-          break;
-        }
-        const freeRaw = balRes.freeRaw;
-        const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
-        const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
-
-        if (spendableWhole < 1) {
-          if (sessions.length === 0) {
-            spendResult = {
-              skipped: true,
-              reason: `Free balance (${formatFlop(freeRaw)} FLOP) is below minimum fee + session threshold; waiting for next refill.`,
-              freeFlop: formatFlop(freeRaw),
-            };
-          } else {
-            console.log(
-              `[cycle 2/2] Remaining free balance (${formatFlop(freeRaw)} FLOP) is at fee buffer after ${sessions.length} session(s); done.`
-            );
-          }
-          break;
-        }
-
-        const highFeeGate = evaluateHighFeeSpendGate({
-          freeRaw,
-          nextFeeMultiplierRaw: balRes.nextFeeMultiplierRaw,
+      const initialBalRes = await readFreeBalanceRaw();
+      if (!initialBalRes.ok) {
+        spendResult = {
+          skipped: true,
+          reason: `RPC balance check temporarily unavailable: ${initialBalRes.error}`,
+        };
+      } else {
+        const highFeeGate0 = evaluateHighFeeSpendGate({
+          freeRaw: initialBalRes.freeRaw,
+          nextFeeMultiplierRaw: initialBalRes.nextFeeMultiplierRaw,
           recentSettledGross24hRaw,
           rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
         });
-        if (!highFeeGate.allowSpend) {
-          console.log(`[cycle 2/2] ${highFeeGate.reason}`);
-          if (sessions.length === 0) {
+        if (!highFeeGate0.allowSpend) {
+          console.log(`[cycle 2/2] ${highFeeGate0.reason}`);
+          spendResult = {
+            skipped: true,
+            reason: highFeeGate0.reason,
+            freeFlop: formatFlop(initialBalRes.freeRaw),
+          };
+        } else {
+          if (highFeeGate0.highFeeMode) {
+            console.log(`[cycle 2/2] ${highFeeGate0.reason}`);
+          }
+          const initialTipEstRaw =
+            initialBalRes.nextFeeMultiplierRaw >= DEFAULT_PRIORITY_TIP_MIN_FEE_MULTIPLIER_RAW
+              ? flopToRaw(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP)
+              : 0n;
+          const slotPlan = computeParallelSlotPlan({
+            freeRaw: initialBalRes.freeRaw,
+            nextFeeMultiplierRaw: initialBalRes.nextFeeMultiplierRaw,
+            estimatedTipRaw: initialTipEstRaw,
+            activeOpenCount: activeOpenCountBeforeSpend,
+            maxConcurrency,
+            maxSessions,
+            networkTimeoutWave: networkHealth.networkTimeoutWave,
+            hasGasStarvedDeadlock: recoveryGasBlockedChannelIds.length > 0 && Boolean(activeOpenChannelId),
+          });
+          console.log(`[cycle 2/2] Parallel slot plan: ${slotPlan.reason}`);
+
+          if (slotPlan.slotCount <= 0) {
             spendResult = {
               skipped: true,
-              reason: highFeeGate.reason,
-              freeFlop: formatFlop(freeRaw),
+              reason: slotPlan.reason,
+              freeFlop: formatFlop(initialBalRes.freeRaw),
             };
-          }
-          break;
-        }
-        if (highFeeGate.highFeeMode) {
-          console.log(`[cycle 2/2] ${highFeeGate.reason}`);
-        }
+          } else {
+            const openSubmitMutex = createAsyncMutex();
+            const inFlightMiners = new Set<string>(activeOpenMiners);
+            let remainingBudgetSessions = maxSessions;
 
-        let sessionSettled = false;
-        let openedChannelAndFailed = false;
-        let lastAttemptResult: Record<string, unknown> | null = null;
-
-        for (let attempt = 1; attempt <= maxMinerAttempts; attempt++) {
-          console.log(
-            `[cycle 2/2] Session ${sessionIdx}/${maxSessions} (attempt ${attempt}/${maxMinerAttempts}): free=${formatFlop(freeRaw)} FLOP (spendable ~${spendableWhole} FLOP); starting direct ComputeChannel session...`
-          );
-          const remainingCycleMs = Math.max(
-            120_000,
-            cycleDeadlineMs - Date.now() - DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS
-          );
-          const sessionTurnBudgetMs = Math.min(DEFAULT_MULTI_TURN_BUDGET_MS, remainingCycleMs);
-          const sRes = await spendTestnetCompute(seedHex, config, {
-            autoEscrow: true,
-            maxAutoEscrowFlop: maxEscrowPerSession,
-            maxTokens: options.maxTokens ?? DEFAULT_DIRECT_SESSION_MAX_TOKENS,
-            maxTurns: options.maxTurns ?? DEFAULT_MULTI_TURN_MAX_TURNS,
-            maxTurnBudgetMs: sessionTurnBudgetMs,
-            via: 'offer',
-            extraAvoidMiners: Array.from(avoidMiners),
-            excludeMiners: Array.from(failedMiners),
-            minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
-            minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
-            sharedApi:
-              sharedCycleApiRef.current && sharedCycleApiRef.current.isConnected
-                ? sharedCycleApiRef.current
-                : undefined,
-          });
-          lastAttemptResult = sRes as unknown as Record<string, unknown>;
-          if (typeof sRes.details?.observedBestBlock === 'string' && /^\d+$/.test(sRes.details.observedBestBlock)) {
-            noteObservedBlocks(BigInt(sRes.details.observedBestBlock), undefined);
-          }
-          if (
-            typeof sRes.details?.observedFinalizedBlock === 'string' &&
-            /^\d+$/.test(sRes.details.observedFinalizedBlock)
-          ) {
-            noteObservedBlocks(undefined, BigInt(sRes.details.observedFinalizedBlock));
-          }
-
-          const usedMiner =
-            typeof sRes.details?.miner === 'string' && sRes.details.miner.length > 0
-              ? sRes.details.miner
-              : undefined;
-          if (usedMiner) {
-            avoidMiners.add(usedMiner);
-          }
-
-          if (sRes.spent) {
-            sessionSettled = true;
-            sessions.push(lastAttemptResult);
-            spendResult = lastAttemptResult;
-            const settledEscrowNum =
-              typeof sRes.details?.escrowFlop === 'number' && Number.isFinite(sRes.details.escrowFlop)
-                ? sRes.details.escrowFlop
-                : 0;
-            if (settledEscrowNum > 0 && recentSettledGross24hRaw !== undefined) {
-              recentSettledGross24hRaw += flopToRaw(settledEscrowNum);
-            }
-            break;
-          }
-
-          if (sRes.details?.abortedBeforeSubmit === true) {
-            if (
-              sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY' ||
-              sRes.details?.abortCode === 'MINER_CAPACITY_FULL' ||
-              sRes.details?.abortCode === 'MINER_UNDER_BONDED' ||
-              sRes.details?.abortCode === 'OFFER_EXPIRING' ||
-              sRes.details?.abortCode === 'OFFER_NONCE_USED'
-            ) {
-              if (usedMiner) {
-                failedMiners.add(usedMiner);
+            const runSlotWorker = async (slotNum: number) => {
+              const slotTag = slotPlan.slotCount > 1 ? `slot ${slotNum}/${slotPlan.slotCount}` : `session ${slotNum}`;
+              if (slotNum > 1) {
+                await new Promise((r) => setTimeout(r, (slotNum - 1) * 1_500));
               }
-              const guardLabel =
-                sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY'
-                  ? 'EndpointLiveness'
-                  : sRes.details?.abortCode === 'MINER_CAPACITY_FULL'
-                    ? 'MinerCapacityFull'
-                    : sRes.details?.abortCode === 'MINER_UNDER_BONDED'
-                      ? 'MinerUnderBonded'
-                      : sRes.details?.abortCode === 'OFFER_NONCE_USED'
-                        ? 'OfferNonceUsed'
-                        : 'OfferExpired';
-              console.log(
-                `[cycle 2/2] Pre-submit ${guardLabel} guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? sRes.details?.abortCode)}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this cycle.'}`
-              );
-              if (attempt < maxMinerAttempts) {
-                await new Promise((r) => setTimeout(r, 2_000));
+
+              while (remainingBudgetSessions > 0) {
+                if (sessions.length > 0 && Date.now() + 18 * 60_000 >= cycleDeadlineMs) {
+                  console.log(
+                    `[cycle 2/2 ${slotTag}] Remaining cycle window < 18m after ${sessions.length} deep settled session(s); stopping cleanly.`
+                  );
+                  break;
+                }
+                const balRes = await readFreeBalanceRaw();
+                if (!balRes.ok) {
+                  if (sessions.length === 0 && !spendResult.spent) {
+                    spendResult = {
+                      skipped: true,
+                      reason: `RPC balance check temporarily unavailable: ${balRes.error}`,
+                    };
+                  }
+                  break;
+                }
+                const freeRaw = balRes.freeRaw;
+                const spendableRaw = freeRaw > feeBufferRaw ? freeRaw - feeBufferRaw : 0n;
+                const spendableWhole = Number(spendableRaw / 10n ** BigInt(FLOP_DECIMALS));
+                if (spendableWhole < 1) {
+                  if (sessions.length === 0 && !spendResult.spent) {
+                    spendResult = {
+                      skipped: true,
+                      reason: `Free balance (${formatFlop(freeRaw)} FLOP) is below minimum fee + session threshold; waiting for next refill.`,
+                      freeFlop: formatFlop(freeRaw),
+                    };
+                  }
+                  break;
+                }
+                const highFeeGate = evaluateHighFeeSpendGate({
+                  freeRaw,
+                  nextFeeMultiplierRaw: balRes.nextFeeMultiplierRaw,
+                  recentSettledGross24hRaw,
+                  rollingCapFlop: DEFAULT_ROLLING_24H_FAUCET_CAP_FLOP,
+                });
+                if (!highFeeGate.allowSpend) {
+                  console.log(`[cycle 2/2 ${slotTag}] ${highFeeGate.reason}`);
+                  if (sessions.length === 0 && !spendResult.spent) {
+                    spendResult = {
+                      skipped: true,
+                      reason: highFeeGate.reason,
+                      freeFlop: formatFlop(freeRaw),
+                    };
+                  }
+                  break;
+                }
+
+                const maxEscrowPerSession = computeEffectiveAutoEscrowCapFlop(
+                  freeRaw,
+                  options.maxAutoEscrowFlop
+                );
+                let sessionSettled = false;
+                let openedChannelAndFailed = false;
+                let lastAttemptResult: Record<string, unknown> | null = null;
+
+                for (let attempt = 1; attempt <= maxMinerAttempts; attempt++) {
+                  console.log(
+                    `[cycle 2/2 ${slotTag}] Starting attempt ${attempt}/${maxMinerAttempts}: free=${formatFlop(freeRaw)} FLOP (cap=${maxEscrowPerSession} FLOP)...`
+                  );
+                  const remainingCycleMs = Math.max(
+                    120_000,
+                    cycleDeadlineMs - Date.now() - DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS
+                  );
+                  const sessionTurnBudgetMs = Math.min(DEFAULT_MULTI_TURN_BUDGET_MS, remainingCycleMs);
+                  const sRes = await spendTestnetCompute(seedHex, config, {
+                    autoEscrow: true,
+                    maxAutoEscrowFlop: maxEscrowPerSession,
+                    maxTokens: options.maxTokens ?? DEFAULT_DIRECT_SESSION_MAX_TOKENS,
+                    maxTurns: options.maxTurns ?? DEFAULT_MULTI_TURN_MAX_TURNS,
+                    maxTurnBudgetMs: sessionTurnBudgetMs,
+                    via: 'offer',
+                    extraAvoidMiners: Array.from(avoidMiners),
+                    excludeMiners: Array.from(failedMiners),
+                    getDynamicExcludeMiners: () => [
+                      ...Array.from(failedMiners),
+                      ...Array.from(inFlightMiners),
+                    ],
+                    onMinerClaimed: (m) => {
+                      inFlightMiners.add(m);
+                    },
+                    onMinerReleased: (m) => {
+                      inFlightMiners.delete(m);
+                    },
+                    openSubmitMutex,
+                    networkHealth,
+                    slotLabel: slotTag,
+                    minBlockNumber: minKnownBestBlock > 0n ? minKnownBestBlock : undefined,
+                    minFinalizedBlock: minKnownFinalizedBlock > 0n ? minKnownFinalizedBlock : undefined,
+                    sharedApi:
+                      sharedCycleApiRef.current && sharedCycleApiRef.current.isConnected
+                        ? sharedCycleApiRef.current
+                        : undefined,
+                  });
+                  lastAttemptResult = sRes as unknown as Record<string, unknown>;
+                  if (typeof sRes.details?.observedBestBlock === 'string' && /^\d+$/.test(sRes.details.observedBestBlock)) {
+                    noteObservedBlocks(BigInt(sRes.details.observedBestBlock), undefined);
+                  }
+                  if (
+                    typeof sRes.details?.observedFinalizedBlock === 'string' &&
+                    /^\d+$/.test(sRes.details.observedFinalizedBlock)
+                  ) {
+                    noteObservedBlocks(undefined, BigInt(sRes.details.observedFinalizedBlock));
+                  }
+
+                  const usedMiner =
+                    typeof sRes.details?.miner === 'string' && sRes.details.miner.length > 0
+                      ? sRes.details.miner
+                      : undefined;
+                  if (usedMiner) {
+                    avoidMiners.add(usedMiner);
+                  }
+
+                  if (sRes.spent) {
+                    if (usedMiner) inFlightMiners.delete(usedMiner);
+                    sessionSettled = true;
+                    remainingBudgetSessions -= 1;
+                    sessions.push(lastAttemptResult);
+                    spendResult = lastAttemptResult;
+                    const settledEscrowNum =
+                      typeof sRes.details?.escrowFlop === 'number' && Number.isFinite(sRes.details.escrowFlop)
+                        ? sRes.details.escrowFlop
+                        : 0;
+                    if (settledEscrowNum > 0 && recentSettledGross24hRaw !== undefined) {
+                      recentSettledGross24hRaw += flopToRaw(settledEscrowNum);
+                    }
+                    break;
+                  }
+
+                  if (sRes.details?.abortedBeforeSubmit === true) {
+                    if (
+                      sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY' ||
+                      sRes.details?.abortCode === 'MINER_CAPACITY_FULL' ||
+                      sRes.details?.abortCode === 'MINER_UNDER_BONDED' ||
+                      sRes.details?.abortCode === 'OFFER_EXPIRING' ||
+                      sRes.details?.abortCode === 'OFFER_NONCE_USED'
+                    ) {
+                      if (usedMiner) {
+                        failedMiners.add(usedMiner);
+                        inFlightMiners.delete(usedMiner);
+                      }
+                      const guardLabel =
+                        sRes.details?.abortCode === 'ENDPOINT_UNHEALTHY'
+                          ? 'EndpointLiveness'
+                          : sRes.details?.abortCode === 'MINER_CAPACITY_FULL'
+                            ? 'MinerCapacityFull'
+                            : sRes.details?.abortCode === 'MINER_UNDER_BONDED'
+                              ? 'MinerUnderBonded'
+                              : sRes.details?.abortCode === 'OFFER_NONCE_USED'
+                                ? 'OfferNonceUsed'
+                                : 'OfferExpired';
+                      console.log(
+                        `[cycle 2/2 ${slotTag}] Pre-submit ${guardLabel} guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? sRes.details?.abortCode)}; ${attempt < maxMinerAttempts ? 'failing over to another miner...' : 'giving up for this slot.'}`
+                      );
+                      if (attempt < maxMinerAttempts) {
+                        await new Promise((r) => setTimeout(r, 2_000));
+                      }
+                      continue;
+                    }
+                    console.log(
+                      `[cycle 2/2 ${slotTag}] Pre-submit fee/balance/finality guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'abortedBeforeSubmit')}`
+                    );
+                    if (sessions.length === 0 && !spendResult.spent) {
+                      spendResult = lastAttemptResult;
+                    }
+                    break;
+                  }
+
+                  if (usedMiner) {
+                    failedMiners.add(usedMiner);
+                  }
+
+                  const openedChannelId =
+                    typeof sRes.details?.channelId === 'string' ? sRes.details.channelId : undefined;
+                  if (openedChannelId) {
+                    activeOpenChannelId = openedChannelId;
+                    activeOpenChannelIds.add(openedChannelId);
+                    openedChannelAndFailed = true;
+                    if (sessions.length === 0 && !spendResult.spent) {
+                      spendResult = lastAttemptResult;
+                    }
+                    console.log(
+                      `[cycle 2/2 ${slotTag}] Session failed after opening channel ${openedChannelId}; halting this slot (other parallel slots continue cleanly; channel will auto-refund after timeout).`
+                    );
+                    break;
+                  }
+
+                  if (usedMiner) inFlightMiners.delete(usedMiner);
+                  console.log(
+                    `[cycle 2/2 ${slotTag}] Pre-open attempt ${attempt}/${maxMinerAttempts} failed (${String(sRes.details?.reason ?? 'unknown')}); ${attempt < maxMinerAttempts ? 'failing over to another independent miner...' : 'giving up for this slot.'}`
+                  );
+                  if (attempt < maxMinerAttempts) {
+                    await new Promise((r) => setTimeout(r, 3_000));
+                  }
+                }
+
+                if (!sessionSettled) {
+                  if (!openedChannelAndFailed && lastAttemptResult && sessions.length === 0 && !spendResult.spent) {
+                    spendResult = lastAttemptResult;
+                  }
+                  break;
+                }
+
+                if (remainingBudgetSessions > 0 && Date.now() + 25 * 60_000 < cycleDeadlineMs) {
+                  console.log(`[cycle 2/2 ${slotTag}] Waiting 10s for settlement finality before next wave...`);
+                  await new Promise((r) => setTimeout(r, 10_000));
+                } else {
+                  break;
+                }
               }
-              continue;
+            };
+
+            const workers: Array<Promise<void>> = [];
+            for (let slot = 1; slot <= slotPlan.slotCount; slot++) {
+              workers.push(runSlotWorker(slot));
             }
-            console.log(
-              `[cycle 2/2] Pre-submit fee/balance guard aborted cleanly (0 FLOP burned): ${String(sRes.details?.reason ?? 'abortedBeforeSubmit')}`
-            );
-            if (sessions.length === 0) {
-              spendResult = lastAttemptResult;
-            }
-            break;
+            await Promise.all(workers);
           }
-
-          if (usedMiner) {
-            failedMiners.add(usedMiner);
-          }
-
-          const openedChannelId =
-            typeof sRes.details?.channelId === 'string' ? sRes.details.channelId : undefined;
-          if (openedChannelId) {
-            // A channel was opened on-chain and did not settle cleanly; stop immediately to avoid overlapping channels.
-            activeOpenChannelId = openedChannelId;
-            openedChannelAndFailed = true;
-            spendResult = lastAttemptResult;
-            console.log(
-              `[cycle 2/2] Session failed after opening channel ${openedChannelId}; stopping to prevent overlap (will auto-refund after timeout if unsettled).`
-            );
-            break;
-          }
-
-          console.log(
-            `[cycle 2/2] Pre-open attempt ${attempt}/${maxMinerAttempts} failed (${String(sRes.details?.reason ?? 'unknown')}); ${attempt < maxMinerAttempts ? 'failing over to another independent miner...' : 'giving up for this cycle.'}`
-          );
-          if (attempt < maxMinerAttempts) {
-            await new Promise((r) => setTimeout(r, 3_000));
-          }
-        }
-
-        if (!sessionSettled) {
-          if (!openedChannelAndFailed && lastAttemptResult && sessions.length === 0) {
-            spendResult = lastAttemptResult;
-          }
-          break;
-        }
-
-        if (sessionIdx < maxSessions) {
-          console.log('[cycle 2/2] Waiting 10s for settlement finality before checking remaining balance...');
-          await new Promise((r) => setTimeout(r, 10_000));
         }
       }
     }
