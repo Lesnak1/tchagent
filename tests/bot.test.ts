@@ -97,6 +97,9 @@ import {
   DEFAULT_RECOVERY_ERA_RETRY_LAG_BLOCKS,
   DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP,
   DEFAULT_RECOVERY_TX_MAX_TIP_FLOP,
+  DEFAULT_HIGH_ESCROW_MIN_CAP_GFLOPS,
+  DEFAULT_HIGH_ESCROW_MIN_MAX_TURNS,
+  DEFAULT_HIGH_ESCROW_MIN_ROI_THRESHOLD_FLOP,
   DEFAULT_RECOVERY_TX_TIP_FLOP,
   DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP,
   DEFAULT_SCALED_OPEN_TIP_MAX_ESCROW_SHARE_BPS,
@@ -112,6 +115,7 @@ import {
   FLOP_TESTNET_BACKUP_RPC_URLS,
   FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES,
   FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS,
+  FLOP_TESTNET_EXCLUDED_ENDPOINT_SUFFIXES,
   FLOP_TESTNET_INDEXER_URL,
   FLOP_TESTNET_VOUCHER_PRICE_PER_GN_RAW,
   MIN_BEFORE_OPEN_EXPIRY_MARGIN_BLOCKS,
@@ -201,6 +205,7 @@ function makeOffer(overrides: {
   endpoint?: string | null;
   model?: string | null;
   minEscrowFlop?: number;
+  maxTurns?: number;
   maxDuration?: string;
   expiry?: string;
   capacityHint?: number;
@@ -213,7 +218,7 @@ function makeOffer(overrides: {
       precision: 1,
       enclaveKey: '0x' + 'bb'.repeat(32),
       minEscrow: flopToRaw(overrides.minEscrowFlop ?? 3).toString(),
-      maxTurns: 4,
+      maxTurns: overrides.maxTurns ?? 4,
       maxDuration: overrides.maxDuration ?? '1200',
       capacityHint: overrides.capacityHint ?? 1,
       expiry: overrides.expiry ?? '600000',
@@ -1849,7 +1854,7 @@ test('settlement throughput tuning: 96-token fast-reply 96-turn 80m deep default
     DEFAULT_CYCLE_BUDGET_MS - DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS >= DEFAULT_MULTI_TURN_BUDGET_MS,
     'Cycle budget minus close timeout must preserve the full 80m deep session turn budget'
   );
-  assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 148_000);
+  assert.equal(DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS, 124_000);
   assert.equal(DEFAULT_MAX_AUTO_ESCROW_PER_SESSION_FLOP, 10.5);
   assert.equal(DEFAULT_ADAPTIVE_CLEAR_DIVISOR, 48n);
   assert.equal(DEFAULT_PREFERRED_MAX_DURATION_BLOCKS, 1_800n);
@@ -2435,11 +2440,11 @@ test('settling non-overlap guard, 100 FLOP batch gate, runtime 1014057 reconcili
     true
   );
   assert.equal(
-    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 129_000 }).continueTurns,
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 120_000 }).continueTurns,
     true
   );
   assert.equal(
-    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 149_000 }).continueTurns,
+    computeMultiTurnContinuationDecision({ ...baseInput, nextContextChars: 125_000 }).continueTurns,
     false
   );
   assert.equal(
@@ -3356,15 +3361,17 @@ test('runtime 1014058 throughput & resilience: backup RPC failover, organic long
     calibratedCapGflops: 165_412n,
     offersInspected: 42,
   };
-  assert.equal(DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS, 104_000);
+  assert.equal(DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS, 54_000);
   const fullDossier = buildOrganicLongContextDossier(dossierInput, DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS);
   assert.ok(
-    fullDossier.length >= 90_000 && fullDossier.length <= DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
-    `Expected substantial organic dossier (90k-${DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS} chars), got ${fullDossier.length}`
+    fullDossier.length >= 44_000 && fullDossier.length <= DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
+    `Expected substantial organic dossier (44k-${DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS} chars), got ${fullDossier.length}`
   );
-  assert.ok(fullDossier.includes('### Module M01:') && fullDossier.includes('### Module M36:'));
-  assert.ok(fullDossier.includes('### Stress Matrix R6:') && fullDossier.includes('### Quantitative Scenario S12:'));
+  assert.ok(fullDossier.includes('### Module M01:') && fullDossier.includes('### Module M06:'));
   assert.ok(fullDossier.includes('## 6. Response Format Constraint') && fullDossier.includes('<= 75 words'));
+  const maxDossier = buildOrganicLongContextDossier(dossierInput, 104_000);
+  assert.ok(maxDossier.length >= 90_000 && maxDossier.length <= 104_000);
+  assert.ok(maxDossier.includes('### Module M36:') && maxDossier.includes('### Stress Matrix R6:') && maxDossier.includes('### Quantitative Scenario S12:'));
 
   // Adaptive 0.6x shrink trims cleanly on module boundaries without breaking the footer or minimum bound
   const shrunkDossier = buildOrganicLongContextDossier(dossierInput, 18_000);
@@ -4426,9 +4433,9 @@ test('runtime 1014062 (#6378 scaled tip priority), sdk@0.20.0, 10,000 FLOP compo
   assert.equal(SCALED_TIP_PRIORITY_MIN_SPEC_VERSION, 1_014_062);
   assert.equal(DEFAULT_SCALED_OPEN_TX_FALLBACK_TIP_FLOP, 0.35);
   assert.equal(DEFAULT_SCALED_OPEN_TX_MAX_TIP_FLOP, 1.0);
-  assert.equal(DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP, 0.16);
-  assert.equal(DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP, 0.35);
-  assert.equal(DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP, 0.45);
+  assert.equal(DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP, 0.55);
+  assert.equal(DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP, 1.0);
+  assert.equal(DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP, 1.2);
   assert.equal(DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP, 50);
 
   const mult100x = 100n * 10n ** 18n;
@@ -5050,4 +5057,180 @@ test('parallel multi-slot engine, AsyncMutex, 2h FLOPScan health scoring, finali
   );
   assert.equal(pickDeepSeek?.miner, mSolid);
   assert.equal(pickDeepSeek?.model, 'deepseek-ai/deepseek-v4.1-flash-1017');
+});
+
+test('pre-open /session/info-proof readiness, whitelist-domain exclusion, high-escrow ROI guard, and dual-feed health overlap', async () => {
+  // 1. Pre-open /session/info-proof rejects ready=false, model mismatch, and genesis mismatch with 0 FLOP burned
+  const makeMockFetch = (proofStatus: number, proofBody: unknown): typeof fetch => {
+    return (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/session/info')) {
+        return new Response('{"error":"unauthorized"}', {
+          status: 401,
+          headers: { 'x-flop-session-challenge': 'a'.repeat(64) },
+        });
+      }
+      if (url.endsWith('/session/info-proof')) {
+        return new Response(typeof proofBody === 'string' ? proofBody : JSON.stringify(proofBody), {
+          status: proofStatus,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+  };
+
+  const unreadyProbe = await probeMinerEndpointLiveness('https://unready.example.com', {
+    verifyInfoProof: true,
+    expectedModel: 'qwen/qwen3-8b',
+    fetchImpl: makeMockFetch(200, {
+      genesis_hash: '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
+      ready: false,
+      model_identity: { requested_slug: 'qwen/qwen3-8b' },
+    }),
+  });
+  assert.equal(unreadyProbe.alive, false);
+  assert.ok(unreadyProbe.reason?.includes('ready=false'));
+
+  const wrongModelProbe = await probeMinerEndpointLiveness('https://mismatch.example.com', {
+    verifyInfoProof: true,
+    expectedModel: 'qwen/qwen3-32b-fp8',
+    fetchImpl: makeMockFetch(200, {
+      genesis_hash: '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
+      ready: true,
+      model_identity: { requested_slug: 'qwen/qwen3-8b' },
+    }),
+  });
+  assert.equal(wrongModelProbe.alive, false);
+  assert.ok(wrongModelProbe.reason?.includes('model mismatch'));
+
+  const wrongGenesisProbe = await probeMinerEndpointLiveness('https://devnet.example.com', {
+    verifyInfoProof: true,
+    expectedModel: 'qwen/qwen3-32b-fp8',
+    expectedGenesisHash: '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
+    fetchImpl: makeMockFetch(200, {
+      genesis_hash: '0000000000000000000000000000000000000000000000000000000000000000',
+      ready: true,
+      model_identity: { requested_slug: 'qwen/qwen3-32b-fp8' },
+    }),
+  });
+  assert.equal(wrongGenesisProbe.alive, false);
+  assert.ok(wrongGenesisProbe.reason?.includes('genesis mismatch'));
+
+  const readyProbe = await probeMinerEndpointLiveness('https://healthy.example.com', {
+    verifyInfoProof: true,
+    expectedModel: 'qwen/qwen3-32b-fp8',
+    expectedGenesisHash: '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
+    fetchImpl: makeMockFetch(200, {
+      genesis_hash: '918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800',
+      ready: true,
+      model_identity: { requested_slug: 'qwen/qwen3-32b-fp8' },
+    }),
+  });
+  assert.equal(readyProbe.alive, true);
+
+  const legacy404Probe = await probeMinerEndpointLiveness('https://legacy.example.com', {
+    verifyInfoProof: true,
+    expectedModel: 'qwen/qwen3-14b',
+    fetchImpl: makeMockFetch(404, 'Not Found'),
+  });
+  assert.equal(legacy404Probe.alive, true);
+
+  // 2. Whitelist-gated dailyeveryone.net hard-excluded by default unless explicit minerUrl override
+  assert.ok(FLOP_TESTNET_EXCLUDED_ENDPOINT_SUFFIXES.includes('dailyeveryone.net'));
+  const agent = '5AgentSelf22222222222222222222222222222222222222';
+  const mDaily = '5DailyWhitelist111111111111111111111111111111111';
+  const mOpen = '5OpenHealthy111111111111111111111111111111111111';
+  const blk = 2_326_500n;
+  const pickNotDaily = selectDirectSessionOffer(
+    [
+      makeOffer({
+        miner: mDaily,
+        endpoint: 'https://daily03.dailyeveryone.net',
+        model: 'qwen/qwen3-32b-fp8',
+        minEscrowFlop: 4.0,
+        maxTurns: 64,
+        expiry: (blk + 900n).toString(),
+      }),
+      makeOffer({
+        miner: mOpen,
+        endpoint: 'https://open.example.org',
+        model: 'qwen/qwen3-14b',
+        minEscrowFlop: 4.5,
+        maxTurns: 64,
+        expiry: (blk + 900n).toString(),
+      }),
+    ],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10.5),
+      minExpiryBlock: blk,
+    }
+  );
+  assert.equal(pickNotDaily?.miner, mOpen);
+
+  // 3. High-escrow ROI guard blocks >= 7 FLOP on slow (< 8k G/s) or shallow (< 12 maxTurns) miners
+  assert.equal(DEFAULT_HIGH_ESCROW_MIN_ROI_THRESHOLD_FLOP, 7.0);
+  assert.equal(DEFAULT_HIGH_ESCROW_MIN_CAP_GFLOPS, 8_000n);
+  assert.equal(DEFAULT_HIGH_ESCROW_MIN_MAX_TURNS, 12);
+  const mSlow10 = '5SlowTenFlop111111111111111111111111111111111111';
+  const mShallow10 = '5ShallowTenFlop11111111111111111111111111111111';
+  const roiBlocked = selectDirectSessionOffer(
+    [
+      makeOffer({
+        miner: mSlow10,
+        endpoint: 'https://slow10.example.org',
+        model: 'qwen/qwen3-8b',
+        minEscrowFlop: 10.0,
+        maxTurns: 64,
+        expiry: (blk + 900n).toString(),
+      }),
+      makeOffer({
+        miner: mShallow10,
+        endpoint: 'https://shallow10.example.org',
+        model: 'qwen/qwen3-32b-fp8',
+        minEscrowFlop: 10.0,
+        maxTurns: 8,
+        expiry: (blk + 900n).toString(),
+      }),
+    ],
+    {
+      agentAddress: agent,
+      maxFlopRaw: flopToRaw(10.5),
+      minExpiryBlock: blk,
+      minerBurstCaps: {
+        [mSlow10]: 4_786n,
+        [mShallow10]: 20_647n,
+      },
+    }
+  );
+  assert.equal(roiBlocked, null);
+
+  // 4. Dual-feed FLOPScan health overlap detects real timeout waves without 50/50 limit cap distortion
+  const now = 1_798_895_000_000;
+  // 25 settled spread over 2h (only 3 in last 10m) + 25 timedout all inside last 10m -> inside 10m overlap: 25/(25+3)=89% -> wave!
+  const dualFeedRows = [
+    ...Array.from({ length: 22 }, (_, i) => ({
+      miner: `5SettledOld${i}`,
+      status: 'settled',
+      updatedAt: now - (20 + i * 4) * 60_000,
+    })),
+    ...Array.from({ length: 3 }, (_, i) => ({
+      miner: `5SettledRecent${i}`,
+      status: 'settled',
+      updatedAt: now - (i + 1) * 60_000,
+    })),
+    ...Array.from({ length: 25 }, (_, i) => ({
+      miner: `5TimeoutBurst${i}`,
+      status: 'timedout',
+      updatedAt: now - (i % 9 + 1) * 60_000,
+    })),
+  ];
+  const dualEval = evaluateNetworkMinerHealth(dualFeedRows, {
+    nowMs: now,
+    separateStatusFeeds: true,
+  });
+  assert.equal(dualEval.windowSettledCount, 25);
+  assert.equal(dualEval.windowTimedoutCount, 25);
+  assert.equal(dualEval.networkTimeoutWave, true);
 });

@@ -611,13 +611,15 @@ export const DEFAULT_NETWORK_MINER_HEALTH_WINDOW_MS = 2 * 3_600_000; // 2 hours
  */
 export function evaluateNetworkMinerHealth(
   rows: readonly NetworkMinerHealthRow[],
-  options: { nowMs?: number; windowMs?: number } = {}
+  options: { nowMs?: number; windowMs?: number; separateStatusFeeds?: boolean } = {}
 ): NetworkMinerHealthSummary {
   const nowMs = options.nowMs ?? Date.now();
   const windowMs = Math.max(60_000, options.windowMs ?? DEFAULT_NETWORK_MINER_HEALTH_WINDOW_MS);
   const cutoffMs = nowMs - windowMs;
 
   const stats = new Map<string, { settled: number; timedout: number }>();
+  const settledTimestamps: number[] = [];
+  const timedoutTimestamps: number[] = [];
   let windowSettledCount = 0;
   let windowTimedoutCount = 0;
 
@@ -641,9 +643,11 @@ export function evaluateNetworkMinerHealth(
     if (isSettled) {
       cur.settled += 1;
       windowSettledCount += 1;
+      settledTimestamps.push(ts);
     } else {
       cur.timedout += 1;
       windowTimedoutCount += 1;
+      timedoutTimestamps.push(ts);
     }
     stats.set(miner, cur);
   }
@@ -662,9 +666,32 @@ export function evaluateNetworkMinerHealth(
     }
   }
 
-  const totalTerminal = windowSettledCount + windowTimedoutCount;
+  // When combining separate `?status=settled&limit=N` and `?status=timedout&limit=N` feeds,
+  // compute the wave ratio strictly over the unbiased shared timestamp overlap `[max(minS, minT), now]`
+  // so equal per-status fetch limits never artificially cap the ratio at 50%.
+  let waveSettled = windowSettledCount;
+  let waveTimedout = windowTimedoutCount;
+  if (
+    options.separateStatusFeeds === true &&
+    settledTimestamps.length > 0 &&
+    timedoutTimestamps.length > 0
+  ) {
+    let minSettledTs = settledTimestamps[0];
+    for (const ts of settledTimestamps) {
+      if (ts < minSettledTs) minSettledTs = ts;
+    }
+    let minTimedoutTs = timedoutTimestamps[0];
+    for (const ts of timedoutTimestamps) {
+      if (ts < minTimedoutTs) minTimedoutTs = ts;
+    }
+    const overlapCutoff = minSettledTs > minTimedoutTs ? minSettledTs : minTimedoutTs;
+    waveSettled = settledTimestamps.filter((ts) => ts >= overlapCutoff).length;
+    waveTimedout = timedoutTimestamps.filter((ts) => ts >= overlapCutoff).length;
+  }
+
+  const totalTerminal = waveSettled + waveTimedout;
   const timedoutRatioBps =
-    totalTerminal > 0 ? Math.round((windowTimedoutCount * 10_000) / totalTerminal) : 0;
+    totalTerminal > 0 ? Math.round((waveTimedout * 10_000) / totalTerminal) : 0;
   const networkTimeoutWave = totalTerminal >= 20 && timedoutRatioBps >= 7_000;
 
   return {
@@ -679,8 +706,10 @@ export function evaluateNetworkMinerHealth(
 }
 
 /**
- * Fetches the latest 100 network-wide compute channels from FLOPScan in ONE request to compute
- * 2-hour per-miner settlement/timeout reliability and detect network-wide timeout waves.
+ * Fetches recent settled and timed-out network-wide compute channels from FLOPScan in parallel
+ * (`?status=settled` + `?status=timedout`, since unfiltered `?limit=100` returns only freshly
+ * opened `status=open` channels on high-volume Testnet blocks) to compute 2-hour per-miner
+ * reliability and detect unbiased network-wide timeout waves.
  */
 export async function fetchNetworkMinerHealth(
   explorerUrl: string,
@@ -688,10 +717,15 @@ export async function fetchNetworkMinerHealth(
 ): Promise<NetworkMinerHealthSummary> {
   const base = explorerUrl.replace(/\/+$/, '');
   const safeLimit = Math.min(Math.max(Math.floor(options.limit ?? 100), 10), 100);
-  const res = await fetchJsonWithRetry<{ data?: NetworkMinerHealthRow[] }>(
-    `${base}/api/compute-channels?limit=${safeLimit}`
-  );
-  if (!res.ok || !res.data) {
+  const [settledRes, timedoutRes] = await Promise.all([
+    fetchJsonWithRetry<{ data?: NetworkMinerHealthRow[] }>(
+      `${base}/api/compute-channels?status=settled&limit=${safeLimit}`
+    ),
+    fetchJsonWithRetry<{ data?: NetworkMinerHealthRow[] }>(
+      `${base}/api/compute-channels?status=timedout&limit=${safeLimit}`
+    ),
+  ]);
+  if ((!settledRes.ok || !settledRes.data) && (!timedoutRes.ok || !timedoutRes.data)) {
     return {
       ok: false,
       provenMiners: [],
@@ -700,11 +734,15 @@ export async function fetchNetworkMinerHealth(
       networkTimeoutWave: false,
       windowSettledCount: 0,
       windowTimedoutCount: 0,
-      error: res.error ?? `HTTP ${res.status}`,
+      error: settledRes.error ?? timedoutRes.error ?? `HTTP ${settledRes.status || timedoutRes.status}`,
     };
   }
-  const rows = Array.isArray(res.data.data) ? res.data.data : [];
-  return evaluateNetworkMinerHealth(rows, { windowMs: options.windowMs });
+  const settledRows = Array.isArray(settledRes.data?.data) ? settledRes.data.data : [];
+  const timedoutRows = Array.isArray(timedoutRes.data?.data) ? timedoutRes.data.data : [];
+  return evaluateNetworkMinerHealth([...settledRows, ...timedoutRows], {
+    windowMs: options.windowMs,
+    separateStatusFeeds: Boolean(settledRes.ok && timedoutRes.ok),
+  });
 }
 
 /**

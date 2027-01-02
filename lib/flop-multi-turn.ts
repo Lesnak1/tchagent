@@ -65,8 +65,8 @@ export const DEFAULT_SLIDING_WINDOW_RECENT_PAIRS = 6; // keep pinned system + do
 export const DEFAULT_MULTI_TURN_CLOSE_TIMEOUT_MS = 540_000; // 9 min bounded cooperative settlement window (~5.7m finalized scan headroom after 180s HTTP timeout + 409)
 export const DEFAULT_MULTI_TURN_CLOSE_HTTP_TIMEOUT_MS = 180_000; // 3 min HTTP timeout for /session/close so proof + settle finality never aborts early
 export const DEFAULT_MULTI_TURN_CLOSE_409_RETRY_DELAY_MS = 15_000; // 15s backoff when miner answers HTTP 409 retirement race (Issue #4290 / sdk@0.19.0)
-export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 148_000; // ~38k chars ceiling so 104k dossier + 30 concise follow-up turns stay safely inside 32k-40k Qwen3 models
-export const DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS = 104_000; // ~27k-28k genuine engineering tokens on turn #2; adapts down (0.6x) on smaller-context miners
+export const DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS = 124_000; // ~31.5k tokens ceiling so 54k dossier + 95 sliding-window follow-ups stay safely inside standard 32,768 Qwen3 models
+export const DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS = 54_000; // ~14.2k genuine engineering tokens on Turn #1; fits every 16,384-token vLLM batch budget cleanly without HTTP 500 OOM crashes
 export const DEFAULT_MULTI_TURN_MIN_DOSSIER_CHARS = 6_000;
 export const DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS = 48; // fast Turn #1 liveness + receipt lock-in before sending the full dossier
 export const DEFAULT_MULTI_TURN_SLOW_TURN_MS = 235_000; // close only right below the 255s SDK turn timeout so healthy ~120-180s heavy prefill turns never abort early
@@ -659,15 +659,20 @@ export function buildSessionRouteHeaders(
 }
 
 /**
- * Zero-burn pre-open endpoint liveness probe (`GET /session/info`).
- * Healthy Testnet miners answer either HTTP 200 or HTTP 401 carrying `x-flop-session-challenge`.
- * Unreachable, timed-out, 5xx, or challenge-less 401 endpoints are rejected BEFORE locking escrow or spending open gas.
+ * Zero-burn pre-open endpoint liveness + readiness probe (`GET /session/info` + optional
+ * unauthenticated `POST /session/info-proof`). Healthy Testnet miners answer `GET /session/info`
+ * with HTTP 200 or HTTP 401 carrying `x-flop-session-challenge`. When `verifyInfoProof` or
+ * `expectedModel` is set, also validates `POST /session/info-proof` so unready (`ready: false`),
+ * wrong-model, or wrong-genesis miners are rejected BEFORE locking escrow or spending open gas.
  */
 export async function probeMinerEndpointLiveness(
   endpoint: string,
   options: {
     timeoutMs?: number;
     sessionKeyHex?: string;
+    verifyInfoProof?: boolean;
+    expectedModel?: string;
+    expectedGenesisHash?: string;
     fetchImpl?: typeof fetch;
   } = {}
 ): Promise<MinerLivenessProbeResult> {
@@ -687,21 +692,99 @@ export async function probeMinerEndpointLiveness(
     const hasChallenge = challengeHeader.length > 0;
     await res.body?.cancel().catch(() => {});
 
-    if (res.status === 200) {
-      return { alive: true, status: res.status, hasChallenge };
+    const infoAlive = res.status === 200 || (res.status === 401 && hasChallenge);
+    if (!infoAlive) {
+      return {
+        alive: false,
+        status: res.status,
+        hasChallenge,
+        reason:
+          res.status === 401
+            ? 'HTTP 401 without x-flop-session-challenge header'
+            : `HTTP ${res.status} from /session/info`,
+      };
     }
-    if (res.status === 401 && hasChallenge) {
-      return { alive: true, status: res.status, hasChallenge: true };
+
+    if (options.verifyInfoProof === true || Boolean(options.expectedModel)) {
+      const challengeHex = u8aToHex(randomAsU8a(32)).slice(2);
+      const proofRes = await fetchFn(`${base}/session/info-proof`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(routeHeaders ?? {}),
+        },
+        body: JSON.stringify({ challenge: challengeHex }),
+        redirect: 'error',
+        credentials: 'omit',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (proofRes.status === 200) {
+        const text = await proofRes.text();
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          const json = JSON.parse(text) as unknown;
+          if (json && typeof json === 'object' && !Array.isArray(json)) {
+            parsed = json as Record<string, unknown>;
+          }
+        } catch {
+          parsed = null;
+        }
+        if (parsed) {
+          if (parsed.ready === false) {
+            return {
+              alive: false,
+              status: 200,
+              hasChallenge,
+              reason: 'miner /session/info-proof reported ready=false before open',
+            };
+          }
+          if (options.expectedGenesisHash && typeof parsed.genesis_hash === 'string') {
+            const normGot = parsed.genesis_hash.trim().replace(/^0x/i, '').toLowerCase();
+            const normExp = options.expectedGenesisHash.trim().replace(/^0x/i, '').toLowerCase();
+            if (normGot.length === 64 && normGot !== normExp) {
+              return {
+                alive: false,
+                status: 200,
+                hasChallenge,
+                reason: `miner /session/info-proof genesis mismatch (got 0x${normGot.slice(0, 12)}...)`,
+              };
+            }
+          }
+          if (options.expectedModel) {
+            const modelIdObj =
+              parsed.model_identity && typeof parsed.model_identity === 'object'
+                ? (parsed.model_identity as Record<string, unknown>)
+                : null;
+            const slug =
+              typeof modelIdObj?.requested_slug === 'string'
+                ? modelIdObj.requested_slug.trim()
+                : typeof modelIdObj?.registry_model === 'string'
+                  ? modelIdObj.registry_model.trim()
+                  : '';
+            if (slug && slug.toLowerCase() !== options.expectedModel.trim().toLowerCase()) {
+              return {
+                alive: false,
+                status: 200,
+                hasChallenge,
+                reason: `miner /session/info-proof model mismatch (got=${slug}, expected=${options.expectedModel})`,
+              };
+            }
+          }
+        }
+      } else if (proofRes.status === 404 || proofRes.status === 405) {
+        await proofRes.body?.cancel().catch(() => {});
+      } else {
+        await proofRes.body?.cancel().catch(() => {});
+        return {
+          alive: false,
+          status: proofRes.status,
+          hasChallenge,
+          reason: `HTTP ${proofRes.status} from /session/info-proof`,
+        };
+      }
     }
-    return {
-      alive: false,
-      status: res.status,
-      hasChallenge,
-      reason:
-        res.status === 401
-          ? 'HTTP 401 without x-flop-session-challenge header'
-          : `HTTP ${res.status} from /session/info`,
-    };
+
+    return { alive: true, status: res.status, hasChallenge };
   } catch (err: unknown) {
     return {
       alive: false,
@@ -3654,17 +3737,18 @@ export async function runMultiTurnDirectSession(
       }
     }
 
-    const useDossierMode =
+    const useWarmupDossierMode =
       Boolean(options.dossierInput) &&
-      (options.enableWarmupTurn ?? true) &&
+      (options.enableWarmupTurn ?? false) &&
       effectiveMaxTurns >= 2;
+    const useDirectDossierMode = Boolean(options.dossierInput) && !useWarmupDossierMode;
     const slowTurnCutoffMs = Math.max(
       30_000,
       options.slowTurnCutoffMs ?? DEFAULT_MULTI_TURN_SLOW_TURN_MS
     );
 
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> =
-      useDossierMode
+      useWarmupDossierMode || useDirectDossierMode
         ? [{ role: 'system', content: options.systemPrompt }]
         : [
             { role: 'system', content: options.systemPrompt },
@@ -3683,14 +3767,15 @@ export async function runMultiTurnDirectSession(
           : opened.currentCap
         : opened.snapshotCap ?? opened.currentCap;
 
-    // Scale initial dossier size by calibrated per-channel cap so >= 10,000 G_n/block miners run
-    // the full ~104k dossier (~26k-28k tokens), 6k-9.9k run 82k, 3.5k-5.9k run 56k, and < 3.5k run 28k.
+    // Scale initial dossier size by calibrated per-channel cap so >= 10k G_n/block miners run
+    // the safe universal ~54k dossier (~14.2k tokens, inside every 16,384-token vLLM batch budget)
+    // directly on Turn #1, preventing single-turn warmup capture and HTTP 500 prefill crashes.
     let activeDossierTargetChars = computeCapAdjustedDossierChars(
       options.dossierTargetChars ?? DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
       effectiveCap
     );
     let effectiveMaxContextChars = DEFAULT_MAX_MULTI_TURN_CONTEXT_CHARS;
-    const pinnedPrefixCount = useDossierMode ? 5 : 3; // system + warmup Q&A + dossier Q&A (or system + initial Q&A)
+    const pinnedPrefixCount = useWarmupDossierMode ? 5 : 3; // system + warmup Q&A + dossier Q&A (or system + Turn #1 dossier Q&A)
 
     const buildEnvelope = (
       msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
@@ -3714,8 +3799,9 @@ export async function runMultiTurnDirectSession(
     };
 
     for (let turnIdx = 0; turnIdx < effectiveMaxTurns; turnIdx++) {
-      const isWarmupTurn = useDossierMode && turnIdx === 0;
-      const isDossierTurn = useDossierMode && turnIdx === 1;
+      const isWarmupTurn = useWarmupDossierMode && turnIdx === 0;
+      const isDossierTurn =
+        (useWarmupDossierMode && turnIdx === 1) || (useDirectDossierMode && turnIdx === 0);
       const turnMaxTokens = isWarmupTurn ? DEFAULT_MULTI_TURN_WARMUP_MAX_TOKENS : options.maxTokens;
       let pendingFollowUpPrompt = '';
 
@@ -3726,14 +3812,20 @@ export async function runMultiTurnDirectSession(
           options.model
         );
         messages.push({ role: 'user', content: warmupPrompt });
+      } else if (useDirectDossierMode && turnIdx === 0) {
+        const firstDossier = buildOrganicLongContextDossier(
+          options.dossierInput!,
+          activeDossierTargetChars
+        );
+        messages.push({ role: 'user', content: firstDossier });
       } else if (turnIdx > 0) {
         const nextUserPrompt = isDossierTurn
           ? buildOrganicLongContextDossier(options.dossierInput!, activeDossierTargetChars)
           : buildMultiTurnFollowUpPrompt(
               options.topic,
-              useDossierMode ? turnIdx - 1 : turnIdx,
+              useWarmupDossierMode ? turnIdx - 1 : turnIdx,
               lastReply,
-              (useDossierMode ? turnIdx === 2 : turnIdx === 1)
+              (useWarmupDossierMode ? turnIdx === 2 : turnIdx === 1)
                 ? options.secondTurnPrompt
                 : undefined
             );

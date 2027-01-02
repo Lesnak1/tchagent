@@ -361,6 +361,14 @@ export const FLOP_TESTNET_BACKUP_INDEXER_URLS = [
 // High-contention static-nonce indexers and saturated endpoint host suffixes kept strictly as last-resort fallback.
 export const FLOP_TESTNET_DEPRIORITIZED_INDEXER_URLS = ['https://flopmesh.com'] as const;
 export const FLOP_TESTNET_DEPRIORITIZED_ENDPOINT_SUFFIXES = ['flopmesh.com'] as const;
+// Whitelist-gated private miner domains verified live to reject non-whitelisted wallets with HTTP 403
+// AFTER locking on-chain escrow ("the slots for wallets outside the list of this miner are taken").
+export const FLOP_TESTNET_EXCLUDED_ENDPOINT_SUFFIXES = ['dailyeveryone.net'] as const;
+// High-escrow ROI guard: refuse spending >= 7 FLOP escrow on slow (< 8,000 G_n/s) or shallow (< 12 maxTurns)
+// miners that physically cap out at ~0.02-0.03 vouchers per 10 FLOP paid.
+export const DEFAULT_HIGH_ESCROW_MIN_ROI_THRESHOLD_FLOP = 7.0;
+export const DEFAULT_HIGH_ESCROW_MIN_CAP_GFLOPS = 8_000n;
+export const DEFAULT_HIGH_ESCROW_MIN_MAX_TURNS = 12;
 export const DEFAULT_MAX_USED_OFFER_NONCE_CHECKS = 150;
 // Runtime 1014049/1014057 hard-caps nextFeeMultiplier at 100x (~1.12 FLOP open fee); keep SDK ceiling at 105x
 // and auto-spend ceiling at 102x so sustained 84x-100x fee regimes never freeze voucher earning or forfeit
@@ -1446,6 +1454,8 @@ export function selectDirectSessionOffer(
     deprioritizedIndexers?: readonly string[];
     /** High-contention endpoint hostname suffixes (e.g. `flopmesh.com` syndicated via third-party indexers) kept as last-resort fallback. */
     deprioritizedEndpointSuffixes?: readonly string[];
+    /** Whitelist-gated private endpoint hostname suffixes (e.g. `dailyeveryone.net`) hard-excluded unless explicit `minerUrl` is passed. */
+    excludeEndpointSuffixes?: readonly string[];
     /** Break ties among equal-value UNLEASED top-tier offers with cryptographic randomness (#4641-safe). */
     randomizeTies?: boolean;
     /** Optional deterministic RNG hook returning `[0, 1)` for testing `randomizeTies`. */
@@ -1484,6 +1494,12 @@ export function selectDirectSessionOffer(
   )
     .map((s) => s.trim().replace(/^\.+/, '').toLowerCase())
     .filter((s) => s.length > 0);
+  const excludeEndpointSuffixes = (
+    options.excludeEndpointSuffixes ?? FLOP_TESTNET_EXCLUDED_ENDPOINT_SUFFIXES
+  )
+    .map((s) => s.trim().replace(/^\.+/, '').toLowerCase())
+    .filter((s) => s.length > 0);
+  const highEscrowRoiThresholdRaw = flopToRaw(DEFAULT_HIGH_ESCROW_MIN_ROI_THRESHOLD_FLOP);
   const effectiveFloorRaw =
     options.minEffectiveEscrowRaw !== undefined && options.minEffectiveEscrowRaw >= 0n
       ? options.minEffectiveEscrowRaw
@@ -1536,6 +1552,21 @@ export function selectDirectSessionOffer(
         continue; // Hard-skip offers whose nonce is already consumed on-chain
       }
       if (!isValidDirectEndpoint(row.endpoint)) continue;
+      let endpointHostEarly = '';
+      try {
+        endpointHostEarly = new URL(row.endpoint.trim()).hostname.toLowerCase();
+      } catch {
+        endpointHostEarly = '';
+      }
+      if (
+        !options.minerUrl &&
+        endpointHostEarly.length > 0 &&
+        excludeEndpointSuffixes.some(
+          (suffix) => endpointHostEarly === suffix || endpointHostEarly.endsWith(`.${suffix}`)
+        )
+      ) {
+        continue; // Hard-skip known whitelist-gated private miner domains (403 after open)
+      }
 
       const rawModel =
         typeof row.model_slug === 'string' && row.model_slug.trim().length > 0
@@ -1595,6 +1626,20 @@ export function selectDirectSessionOffer(
       const rawBurstCap = capProfile?.burstCap ?? burstCaps[offer.miner] ?? 0n;
       const calibratedCap =
         capProfile && capProfile.perChannelCap > 0n ? capProfile.perChannelCap : rawBurstCap;
+      // High-escrow ROI guard: never lock >= 7 FLOP into a slow (< 8,000 G_n/s) or shallow (< 12 maxTurns)
+      // miner unless explicitly pinned by caller (`minerAddress`/`minerUrl`).
+      if (!options.minerAddress && !options.minerUrl && minEscrowRaw >= highEscrowRoiThresholdRaw) {
+        if (calibratedCap > 0n && calibratedCap < DEFAULT_HIGH_ESCROW_MIN_CAP_GFLOPS) {
+          continue;
+        }
+        if (
+          typeof offer.maxTurns === 'number' &&
+          offer.maxTurns > 0 &&
+          offer.maxTurns < DEFAULT_HIGH_ESCROW_MIN_MAX_TURNS
+        ) {
+          continue;
+        }
+      }
       const deepSessionDurationEligible =
         calibratedCap >= ELITE_PER_CHANNEL_CAP_GFLOPS &&
         (capProfile?.freeSlots ?? 0) >= 2 &&
@@ -1667,7 +1712,12 @@ export function selectDirectSessionOffer(
         modelGnTier: classifyModelGnTier(lowerModel),
         gnPerFlopScore,
         shortDurationPenalty,
-        multiTurnPenalty: typeof offer.maxTurns === 'number' && offer.maxTurns >= 4 ? 0 : 1,
+        multiTurnPenalty:
+          typeof offer.maxTurns === 'number' && offer.maxTurns >= 32
+            ? 0
+            : typeof offer.maxTurns === 'number' && offer.maxTurns >= 12
+              ? 1
+              : 2,
         provenRank: provenSet.size > 0 ? (provenSet.has(offer.miner) ? 0 : 1) : 0,
         unhealthyPenalty: unhealthySet.has(offer.miner) ? 1 : 0,
         avoidPenalty: avoidSet.has(offer.miner) ? 1 : 0,
@@ -3429,6 +3479,8 @@ export async function submitFinalizedExtrinsic(
     tipRaw?: bigint;
     bumpTipRaw?: bigint;
     maxTipRaw?: bigint;
+    escrowRaw?: bigint;
+    maxEscrowShareBps?: bigint;
     eraLagBlocks?: number;
     retryEraLagBlocks?: number;
     eraPeriod?: number;
@@ -3448,6 +3500,7 @@ export async function submitFinalizedExtrinsic(
         let txRefTime = 0n;
         let partialFeeRaw = 0n;
         let blockMaxRefTime = 0n;
+        let affordableTipCeilingRaw: bigint | undefined;
         try {
           if (typeof tx.paymentInfo === 'function' && pair?.address) {
             const pinfo = await tx.paymentInfo(pair.address);
@@ -3461,6 +3514,20 @@ export async function submitFinalizedExtrinsic(
               }
             )?.maxBlock?.refTime?.toString() ?? '0'
           );
+          if (pair?.address && partialFeeRaw > 0n) {
+            const acctSnap = await readAccountBalanceSnapshot(
+              options.api as unknown as QueryApi,
+              pair.address
+            ).catch(() => null);
+            const edRaw = readExistentialDepositRaw(options.api as unknown as QueryApi);
+            if (acctSnap) {
+              const bufferedFee =
+                (partialFeeRaw * (10_000n + DEFAULT_RECOVERY_FEE_HEADROOM_BPS) + 9_999n) / 10_000n;
+              const minKeep = bufferedFee + edRaw + flopToRaw(0.05);
+              affordableTipCeilingRaw =
+                acctSnap.freeRaw > minKeep ? acctSnap.freeRaw - minKeep : 0n;
+            }
+          }
         } catch {
           // Fall back to calibrated DEFAULT_RECOVERY_TX_TIP_FLOP
         }
@@ -3470,11 +3537,14 @@ export async function submitFinalizedExtrinsic(
             ? ['computeChannel.finalize']
             : ['computeChannel.timeout', 'computeChannel.expireForceOpen'];
           const recentSample = await sampleRecentBlockCallTipsRaw(options.api, sampleMethods);
-          const scaledMaxCap =
+          let scaledMaxCap =
             options.maxTipRaw ??
             flopToRaw(
               isFinalize ? DEFAULT_FINALIZE_TX_MAX_TIP_FLOP : DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP
             );
+          if (affordableTipCeilingRaw !== undefined && affordableTipCeilingRaw < scaledMaxCap) {
+            scaledMaxCap = affordableTipCeilingRaw;
+          }
           const computed = computeScaledPriorityTipRaw({
             feeMultiplierRaw: multRaw,
             specVersion,
@@ -3482,8 +3552,10 @@ export async function submitFinalizedExtrinsic(
             estimatedFeeRaw: partialFeeRaw,
             txRefTime,
             blockMaxRefTime,
-            percentileBps: 2_500, // 256-block recovery window needs p25, not top-of-block open auction
-            marginBps: 11_500n,
+            escrowRaw: options.escrowRaw,
+            maxEscrowShareBps: options.maxEscrowShareBps ?? 2_500n,
+            percentileBps: 4_000, // Match 1014062 p40 inclusion band so timeout/refund clears in 1-3 blocks
+            marginBps: 11_000n,
             legacyMaxCapRaw: maxTipCapRaw,
             legacyFallbackTipRaw: flopToRaw(DEFAULT_RECOVERY_TX_TIP_FLOP),
             scaledMaxCapRaw: scaledMaxCap,
@@ -3492,17 +3564,23 @@ export async function submitFinalizedExtrinsic(
             ),
           });
           initialTipRaw = computed.tipRaw;
+          if (affordableTipCeilingRaw !== undefined && initialTipRaw > affordableTipCeilingRaw) {
+            initialTipRaw = affordableTipCeilingRaw;
+          }
           if (options.bumpTipRaw === undefined) {
-            const scaledBumpCap = flopToRaw(
+            let scaledBumpCap = flopToRaw(
               isFinalize
                 ? DEFAULT_FINALIZE_TX_MAX_TIP_FLOP
                 : DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP
             );
+            if (affordableTipCeilingRaw !== undefined && affordableTipCeilingRaw < scaledBumpCap) {
+              scaledBumpCap = affordableTipCeilingRaw;
+            }
             bumpTipRaw =
               initialTipRaw > 0n
-                ? (initialTipRaw * 150n) / 100n > scaledBumpCap
+                ? (initialTipRaw * 135n) / 100n > scaledBumpCap
                   ? scaledBumpCap
-                  : (initialTipRaw * 150n) / 100n
+                  : (initialTipRaw * 135n) / 100n
                 : scaledBumpCap;
           }
         } else {
@@ -3762,7 +3840,7 @@ export async function refundExpiredChannel(
         identity.pair,
         'computeChannel.timeout',
         120_000,
-        { api }
+        { api, escrowRaw }
       );
       return {
         refunded: true,
@@ -3805,7 +3883,7 @@ export async function refundExpiredChannel(
         identity.pair,
         'computeChannel.expireForceOpen',
         120_000,
-        { api }
+        { api, escrowRaw }
       );
       return {
         refunded: true,
@@ -3888,10 +3966,12 @@ export const DEFAULT_RECOVERY_FEE_HEADROOM_BPS = 1_000n; // +10% next-block mult
 export const DEFAULT_RECOVERY_TX_TIP_FLOP = 0.085; // fallback recovery tip saturating u64::MAX for timeout (> 0.0686 FLOP, <= 1014058)
 export const DEFAULT_RECOVERY_TX_BUMP_TIP_FLOP = 0.11; // legacy bump tip on 1014 (<= 1014058)
 export const DEFAULT_RECOVERY_TX_MAX_TIP_FLOP = 0.15; // legacy hard ceiling on dynamic timeout/expire priority tip (<= 1014058)
-// Runtime 1014062 (#6378 scaled tip priority) recovery tip envelope for 256-block timeout/expire windows.
-export const DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP = 0.16;
-export const DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP = 0.35;
-export const DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP = 0.45;
+// Runtime 1014062 (#6378 scaled tip priority) recovery tip envelope for timeout/expire windows:
+// Live 1014062 mempool tips clear at p25-p50 ~0.80-1.00 FLOP; capped dynamically by 25% of recovered
+// escrow AND live available balance surplus so tight balances recover cleanly on the first block.
+export const DEFAULT_SCALED_RECOVERY_TX_FALLBACK_TIP_FLOP = 0.55;
+export const DEFAULT_SCALED_RECOVERY_TX_MAX_TIP_FLOP = 1.0;
+export const DEFAULT_SCALED_RECOVERY_TX_BUMP_TIP_FLOP = 1.2;
 // Compounding refill batch target under the Dec 31 2026 10,000 FLOP rolling-24h cap:
 // unlock qualifying 2x refills once 50 FLOP gross spend has settled (instead of waiting for 5,000 FLOP).
 export const DEFAULT_REFILL_BATCH_GROSS_TARGET_FLOP = 50;
@@ -6149,7 +6229,7 @@ export async function spendTestnetCompute(
               `[direct-channel] Filtered ${usedOfferKeys.size} already-consumed offer nonce(s) on-chain before selection.`
             );
           }
-          return selectDirectSessionOffer(offersPool, {
+          const selection = selectDirectSessionOffer(offersPool, {
             agentAddress: identity.ss58Address,
             maxFlopRaw,
             minExpiryBlock: liveRefBlock,
@@ -6168,6 +6248,44 @@ export async function spendTestnetCompute(
             usedOfferKeys,
             randomizeTies: true,
           });
+          if (selection || usedOfferKeys.size === 0) {
+            return selection;
+          }
+          // Direct POST /session/offer recovery: if all eligible cached indexer nonces were already
+          // consumed by competing buyers, select a healthy miner with >= 2 free capacity slots so
+          // runMultiTurnDirectSession can mint a fresh uncontested signed quote directly from the miner.
+          const staleNonceHeadroomPool = offersPool.filter((row) => {
+            const prof = minerCapacityProfiles[row.offer?.miner ?? ''];
+            return Boolean(prof && !prof.isFull && !prof.isUnderCapacityBonded && prof.freeSlots >= 2);
+          });
+          if (staleNonceHeadroomPool.length === 0) {
+            return null;
+          }
+          const directRefreshCandidate = selectDirectSessionOffer(staleNonceHeadroomPool, {
+            agentAddress: identity.ss58Address,
+            maxFlopRaw,
+            minExpiryBlock: liveRefBlock,
+            modelId: targetModel,
+            minerAddress: targetMiner,
+            minerUrl: targetEndpoint,
+            avoidMiners: recentMiners,
+            excludeMiners: liveExcludeMiners,
+            preferredProvenMiners: provenRes.ok ? provenRes.miners : undefined,
+            unhealthyMiners: networkHealth.ok ? networkHealth.unhealthyMiners : undefined,
+            severeUnhealthyMiners: networkHealth.ok ? networkHealth.severeUnhealthyMiners : undefined,
+            minerBurstCaps,
+            minerCapacityProfiles,
+            minEffectiveEscrowRaw: adaptiveEffectiveFloorRaw,
+            estimatedOpenFeeRaw,
+            usedOfferKeys: undefined,
+            randomizeTies: true,
+          });
+          if (directRefreshCandidate) {
+            console.log(
+              `[direct-channel] All cached indexer nonces consumed; routing ${directRefreshCandidate.miner} (${directRefreshCandidate.endpoint}) to direct POST /session/offer fresh quote.`
+            );
+          }
+          return directRefreshCandidate;
         };
 
         let selected = await profileAndSelectOffers(mergedOffers);
@@ -6277,13 +6395,15 @@ export async function spendTestnetCompute(
         };
       }
 
-      // Zero-burn pre-open endpoint liveness check: verify `/session/info` answers 200 or 401+challenge
-      // before signing or locking escrow so dead/502/503/timed-out miners fail over with 0 FLOP burned.
-      // Pass `x-flop-session-key` (SDK 0.18.0 public session key routing) when the selected offer advertises one.
-      const liveness = await probeMinerEndpointLiveness(
-        targetEndpoint,
-        targetEnclaveKey ? { sessionKeyHex: targetEnclaveKey } : undefined
-      );
+      // Zero-burn pre-open endpoint liveness + readiness check: verify `/session/info` answers 200 or
+      // 401+challenge AND `/session/info-proof` confirms `ready: true` + model/genesis parity before
+      // signing or locking escrow so unready/dead/wrong-model miners fail over with 0 FLOP burned.
+      const liveness = await probeMinerEndpointLiveness(targetEndpoint, {
+        ...(targetEnclaveKey ? { sessionKeyHex: targetEnclaveKey } : {}),
+        verifyInfoProof: true,
+        expectedModel: targetModel,
+        expectedGenesisHash: config.network === 'testnet' ? D10_FAUCET_GENESIS_HASH : undefined,
+      });
       if (!liveness.alive) {
         const reason = `Pre-open liveness probe failed for ${targetEndpoint} (${liveness.reason ?? `HTTP ${liveness.status}`}); aborted before submit (0 FLOP burned).`;
         console.log(`[direct-channel] ${reason}`);
@@ -6531,7 +6651,7 @@ export async function spendTestnetCompute(
             secondTurnPrompt: directTaskSpec.turns[1],
             dossierInput,
             dossierTargetChars: DEFAULT_MULTI_TURN_DOSSIER_TARGET_CHARS,
-            enableWarmupTurn: true,
+            enableWarmupTurn: false,
             slowTurnCutoffMs: DEFAULT_MULTI_TURN_SLOW_TURN_MS,
             preferredOpenTipRaw:
               liveSpecVersion >= SCALED_TIP_PRIORITY_MIN_SPEC_VERSION
